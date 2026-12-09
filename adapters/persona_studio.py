@@ -17,7 +17,7 @@ import sys
 import tkinter as tk
 import tkinter.font as tkfont
 from pathlib import Path
-from tkinter import filedialog, messagebox, scrolledtext, simpledialog
+from tkinter import filedialog, scrolledtext
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -61,6 +61,7 @@ class VoltTheme:
 
     DANGER_BORDER = "#7f3838"
     DANGER_TEXT = "#e08080"
+    WARN = "#f0a840"
 
 
 def _pick_font(candidates: List[str], fallback: str) -> str:
@@ -95,15 +96,49 @@ def _rounded_rect_points(x1: float, y1: float, x2: float, y2: float, r: float) -
 def _apply_win_dark_titlebar(win: tk.Misc) -> None:
     if sys.platform != "win32":
         return
+
+    def _apply() -> None:
+        try:
+            if not win.winfo_exists():
+                return
+            win.update_idletasks()
+            user32 = ctypes.windll.user32
+            dwmapi = ctypes.windll.dwmapi
+            # GA_ROOT = 2 returns the true top-level frame HWND even for transient Toplevel modals
+            hwnd = user32.GetAncestor(win.winfo_id(), 2) or user32.GetParent(win.winfo_id()) or win.winfo_id()
+            dark = ctypes.c_int(1)
+            res = dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+            if res != 0:
+                dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(dark), ctypes.sizeof(dark))
+            # Win11 exact caption color (#101010 -> BGR 0x00101010) & border (#3d3a39 -> BGR 0x00393a3d)
+            cap = ctypes.c_int(0x00101010)
+            bdr = ctypes.c_int(0x00393A3D)
+            dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(cap), ctypes.sizeof(cap))
+            dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(bdr), ctypes.sizeof(bdr))
+            # Force non-client frame repaint immediately (SWP_NOMOVE|SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED)
+            user32.SetWindowPos(hwnd, 0, 0, 0, 0, 0, 0x0037)
+        except Exception:
+            pass
+
+    _apply()
     try:
-        win.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
-        val = ctypes.c_int(1)
-        res = ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val), ctypes.sizeof(val))
-        if res != 0:
-            ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, 19, ctypes.byref(val), ctypes.sizeof(val))
+        win.after(15, _apply)
     except Exception:
         pass
+
+
+def _center_over_parent(win: tk.Toplevel, parent: tk.Misc, width: int, height: int) -> None:
+    try:
+        parent.update_idletasks()
+        px = parent.winfo_rootx()
+        py = parent.winfo_rooty()
+        pw = max(parent.winfo_width(), 400)
+        ph = max(parent.winfo_height(), 300)
+        x = max(20, px + (pw - width) // 2)
+        y = max(20, py + (ph - height) // 2)
+        win.geometry(f"{width}x{height}+{x}+{y}")
+    except Exception:
+        win.geometry(f"{width}x{height}")
 
 
 # =====================================================================
@@ -484,7 +519,8 @@ class PersonaStudioApp:
         VoltButton(side_actions, text="+ 새 페르소나 추가", command=self.create_new_persona, variant="ghost", font=self.f_btn, padx=12, pady=7).pack(
             fill=tk.X, pady=(0, 6)
         )
-        if self._hotswap_addons():
+        has_hotswap = bool(self._hotswap_addons())
+        if has_hotswap:
             VoltButton(
                 side_actions,
                 text="⚡ 이 페르소나로 즉시 핫스왑",
@@ -495,17 +531,19 @@ class PersonaStudioApp:
                 pady=7,
             ).pack(fill=tk.X, pady=(0, 6))
 
-        row_a = tk.Frame(side_actions, bg=VoltTheme.CANVAS)
-        row_a.pack(fill=tk.X, pady=(0, 6))
         importable = self._importable_addons()
-        VoltButton(row_a, text="기본 지정", command=self.set_current_as_default, variant="outline", font=self.f_sm_bold, padx=10, pady=6).pack(
-            side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6 if importable else 0)
-        )
-        if importable:
-            imp_label = f"{importable[0].display_name} 가져오기" if len(importable) == 1 else "외부 앱 가져오기"
-            VoltButton(row_a, text=imp_label, command=self._trigger_import, variant="outline", font=self.f_sm_bold, padx=10, pady=6).pack(
-                side=tk.LEFT, fill=tk.X, expand=True
-            )
+        if not has_hotswap or importable:
+            row_a = tk.Frame(side_actions, bg=VoltTheme.CANVAS)
+            row_a.pack(fill=tk.X, pady=(0, 6))
+            if not has_hotswap:
+                VoltButton(row_a, text="기본 지정", command=self.set_current_as_default, variant="outline", font=self.f_sm_bold, padx=10, pady=6).pack(
+                    side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6 if importable else 0)
+                )
+            if importable:
+                imp_label = f"{importable[0].display_name} 가져오기" if len(importable) == 1 else "외부 앱 가져오기"
+                VoltButton(row_a, text=imp_label, command=self._trigger_import, variant="outline", font=self.f_sm_bold, padx=10, pady=6).pack(
+                    side=tk.LEFT, fill=tk.X, expand=True
+                )
 
         VoltButton(side_actions, text="선택 페르소나 삭제", command=self.delete_current, variant="danger", font=self.f_sm_bold, padx=10, pady=6).pack(
             fill=tk.X
@@ -629,7 +667,173 @@ class PersonaStudioApp:
         if readonly:
             ent.configure(state="readonly")
         ent.pack(fill=tk.X, expand=True)
+        box._entry = ent  # type: ignore[attr-defined]
         return box
+
+    # =====================================================================
+    # 3B. Voltagent Custom Dark Dialogs (replaces OS white messageboxes)
+    # =====================================================================
+    def _create_volt_dialog(self, title: str, width: int, height: int, *, accent: str = VoltTheme.PRIMARY) -> Tuple[tk.Toplevel, tk.Frame]:
+        win = tk.Toplevel(self.root)
+        win.title(title)
+        win.configure(bg=VoltTheme.CANVAS)
+        win.resizable(False, False)
+        win.transient(self.root)
+        _center_over_parent(win, self.root, width, height)
+        _apply_win_dark_titlebar(win)
+
+        tk.Frame(win, bg=accent, height=2).pack(fill=tk.X)
+        body = tk.Frame(win, bg=VoltTheme.CANVAS, padx=24, pady=18)
+        body.pack(fill=tk.BOTH, expand=True)
+        return win, body
+
+    def _volt_alert(self, title: str, message: str, *, eyebrow: str = "S T A T U S", tone: str = "primary") -> None:
+        accent = {
+            "primary": VoltTheme.PRIMARY,
+            "warn": VoltTheme.WARN,
+            "danger": VoltTheme.DANGER_TEXT,
+        }.get(tone, VoltTheme.PRIMARY)
+
+        line_count = sum(max(1, (len(ln) // 46) + 1) for ln in str(message).splitlines() or [""])
+        height = min(460, max(210, 148 + line_count * 22))
+        win, body = self._create_volt_dialog(title, 490, height, accent=accent)
+
+        tk.Label(body, text=eyebrow, bg=VoltTheme.CANVAS, fg=accent, font=self.f_eyebrow).pack(anchor="w")
+        tk.Label(body, text=title, bg=VoltTheme.CANVAS, fg=VoltTheme.INK_STRONG, font=self.f_section).pack(
+            anchor="w", pady=(4, 10)
+        )
+        DashedDivider(body).pack(fill=tk.X, pady=(0, 12))
+        tk.Label(
+            body,
+            text=message,
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.INK,
+            font=self.f_body,
+            justify=tk.LEFT,
+            wraplength=436,
+            anchor="w",
+        ).pack(fill=tk.X, expand=True, anchor="nw")
+
+        btn_row = tk.Frame(body, bg=VoltTheme.CANVAS)
+        btn_row.pack(fill=tk.X, pady=(16, 0))
+        VoltButton(btn_row, text="확인", command=win.destroy, variant="primary", font=self.f_sm_bold, padx=20, pady=6).pack(
+            side=tk.RIGHT
+        )
+
+        win.bind("<Return>", lambda _e: win.destroy())
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.grab_set()
+        win.focus_force()
+        self.root.wait_window(win)
+
+    def _volt_confirm(
+        self,
+        title: str,
+        message: str,
+        *,
+        eyebrow: str = "C O N F I R M",
+        confirm_text: str = "확인",
+        danger: bool = False,
+    ) -> bool:
+        accent = VoltTheme.DANGER_TEXT if danger else VoltTheme.PRIMARY
+        line_count = sum(max(1, (len(ln) // 46) + 1) for ln in str(message).splitlines() or [""])
+        height = min(420, max(215, 152 + line_count * 22))
+        win, body = self._create_volt_dialog(title, 490, height, accent=accent)
+
+        result = {"ok": False}
+
+        def _accept() -> None:
+            result["ok"] = True
+            win.destroy()
+
+        tk.Label(body, text=eyebrow, bg=VoltTheme.CANVAS, fg=accent, font=self.f_eyebrow).pack(anchor="w")
+        tk.Label(body, text=title, bg=VoltTheme.CANVAS, fg=VoltTheme.INK_STRONG, font=self.f_section).pack(
+            anchor="w", pady=(4, 10)
+        )
+        DashedDivider(body).pack(fill=tk.X, pady=(0, 12))
+        tk.Label(
+            body,
+            text=message,
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.INK,
+            font=self.f_body,
+            justify=tk.LEFT,
+            wraplength=436,
+            anchor="w",
+        ).pack(fill=tk.X, expand=True, anchor="nw")
+
+        btn_row = tk.Frame(body, bg=VoltTheme.CANVAS)
+        btn_row.pack(fill=tk.X, pady=(16, 0))
+        VoltButton(
+            btn_row,
+            text=confirm_text,
+            command=_accept,
+            variant="danger" if danger else "primary",
+            font=self.f_sm_bold,
+            padx=18,
+            pady=6,
+        ).pack(side=tk.RIGHT)
+        VoltButton(btn_row, text="취소", command=win.destroy, variant="outline", font=self.f_sm_bold, padx=16, pady=6).pack(
+            side=tk.RIGHT, padx=(0, 8)
+        )
+
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.grab_set()
+        win.focus_force()
+        self.root.wait_window(win)
+        return result["ok"]
+
+    def _volt_ask_text(
+        self,
+        title: str,
+        prompt: str,
+        *,
+        eyebrow: str = "N E W  P E R S O N A",
+        confirm_text: str = "생성",
+    ) -> Optional[str]:
+        win, body = self._create_volt_dialog(title, 480, 236, accent=VoltTheme.PRIMARY)
+        var = tk.StringVar()
+        result: Dict[str, Optional[str]] = {"value": None}
+
+        def _submit() -> None:
+            val = var.get().strip()
+            if not val:
+                return
+            result["value"] = val
+            win.destroy()
+
+        tk.Label(body, text=eyebrow, bg=VoltTheme.CANVAS, fg=VoltTheme.PRIMARY, font=self.f_eyebrow).pack(anchor="w")
+        tk.Label(body, text=title, bg=VoltTheme.CANVAS, fg=VoltTheme.INK_STRONG, font=self.f_section).pack(
+            anchor="w", pady=(4, 10)
+        )
+        DashedDivider(body).pack(fill=tk.X, pady=(0, 12))
+        tk.Label(
+            body,
+            text=prompt,
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.BODY,
+            font=self.f_sm,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 8))
+
+        inp = self._make_input_frame(body, var, mono=True)
+        inp.pack(fill=tk.X)
+
+        btn_row = tk.Frame(body, bg=VoltTheme.CANVAS)
+        btn_row.pack(fill=tk.X, pady=(18, 0))
+        VoltButton(btn_row, text=confirm_text, command=_submit, variant="primary", font=self.f_sm_bold, padx=20, pady=6).pack(
+            side=tk.RIGHT
+        )
+        VoltButton(btn_row, text="취소", command=win.destroy, variant="outline", font=self.f_sm_bold, padx=16, pady=6).pack(
+            side=tk.RIGHT, padx=(0, 8)
+        )
+
+        win.bind("<Return>", lambda _e: _submit())
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.grab_set()
+        inp._entry.focus_set()  # type: ignore[attr-defined]
+        self.root.wait_window(win)
+        return result["value"]
 
     def _make_code_editor(self, parent: tk.Misc, *, height: int = 12, font: Optional[tuple] = None) -> scrolledtext.ScrolledText:
         frame = tk.Frame(
@@ -1088,7 +1292,7 @@ class PersonaStudioApp:
             return False
         name = self.var_name.get().strip()
         if not name:
-            messagebox.showwarning("입력 필요", "표시 이름을 입력해 주십시오.", parent=self.root)
+            self._volt_alert("입력 필요", "표시 이름을 입력해 주십시오.", eyebrow="V A L I D A T I O N", tone="warn")
             return False
 
         existing = self.store.get_persona(self.current_id) or {}
@@ -1131,16 +1335,17 @@ class PersonaStudioApp:
         return True
 
     def create_new_persona(self) -> None:
-        raw = simpledialog.askstring(
+        raw = self._volt_ask_text(
             "새 페르소나 추가",
             "영문 소문자 ID 또는 이름을 입력하십시오 (예: aria, nova):",
-            parent=self.root,
+            eyebrow="N E W  P E R S O N A",
+            confirm_text="생성",
         )
         if not raw or not raw.strip():
             return
         pid = slugify_persona_id(raw)
         if self.store.get_persona(pid):
-            messagebox.showinfo("이미 존재", f"'{pid}' 페르소나가 이미 존재합니다.", parent=self.root)
+            self._volt_alert("이미 존재하는 페르소나", f"'{pid}' 페르소나가 이미 존재합니다.", eyebrow="D U P L I C A T E", tone="warn")
             self.load_persona(pid)
             return
         default_targets = ["loci_db"] + [a.id for a in self._opt_in_addons()]
@@ -1197,22 +1402,25 @@ class PersonaStudioApp:
             res = self.engine.sync_all()
             lines = self._format_sync_lines(res["results"])
             self._set_status(f"HOTSWAPPED — '{self.current_id}'로 전환 및 전체 애드온 동기화 완료")
-            messagebox.showinfo(
+            self._volt_alert(
                 "핫스왑 완료",
                 f"활성 페르소나가 '{self.current_id}'(으)로 즉시 전환되었습니다.\n\n" + "\n".join(lines),
-                parent=self.root,
+                eyebrow="H O T S W A P  L I V E",
+                tone="primary",
             )
         except Exception as exc:
-            messagebox.showerror("핫스왑 오류", str(exc), parent=self.root)
+            self._volt_alert("핫스왑 오류", str(exc), eyebrow="E R R O R", tone="danger")
 
     def delete_current(self) -> None:
         if not self.current_id:
             return
-        if not messagebox.askyesno(
+        if not self._volt_confirm(
             "페르소나 삭제",
             f"'{self.current_id}' 페르소나 정의를 SSOT에서 삭제하시겠습니까?\n"
-            "(palace.db에 저장된 과거 기억 서랍은 유지됩니다.)",
-            parent=self.root,
+            "palace.db에 저장된 과거 기억 서랍은 삭제되지 않고 유지됩니다.",
+            eyebrow="D A N G E R  Z O N E",
+            confirm_text="삭제",
+            danger=True,
         ):
             return
         pid = self.current_id
@@ -1229,16 +1437,7 @@ class PersonaStudioApp:
             self.import_from_addon(importable[0])
             return
 
-        win = tk.Toplevel(self.root)
-        win.title("가져올 애드온 선택")
-        win.geometry("380x220")
-        win.configure(bg=VoltTheme.CANVAS)
-        win.transient(self.root)
-        win.grab_set()
-        _apply_win_dark_titlebar(win)
-
-        body = tk.Frame(win, bg=VoltTheme.CANVAS, padx=20, pady=18)
-        body.pack(fill=tk.BOTH, expand=True)
+        win, body = self._create_volt_dialog("가져올 애드온 선택", 390, max(200, 124 + len(importable) * 44), accent=VoltTheme.PRIMARY)
         tk.Label(body, text="I M P O R T  S O U R C E", bg=VoltTheme.CANVAS, fg=VoltTheme.MUTE, font=self.f_eyebrow).pack(
             anchor="w", pady=(0, 12)
         )
@@ -1252,6 +1451,8 @@ class PersonaStudioApp:
                 padx=12,
                 pady=7,
             ).pack(fill=tk.X, pady=(0, 8))
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.grab_set()
 
     def import_from_addon(self, addon: AddonPlugin) -> None:
         addon_cfg = self.store.get_addon_config(addon.id)
@@ -1282,13 +1483,14 @@ class PersonaStudioApp:
             self.refresh_list(select_id=self.current_id, select_first=not self.current_id)
             count = res.get("imported_count", 0)
             self._set_status(f"IMPORTED — {addon.display_name}에서 {count}개 페르소나 가져오기 완료")
-            messagebox.showinfo(
+            self._volt_alert(
                 "가져오기 완료",
                 f"{addon.display_name}에서 {count}개의 페르소나를 SSOT로 가져왔습니다.",
-                parent=self.root,
+                eyebrow="I M P O R T  C O M P L E T E",
+                tone="primary",
             )
         except Exception as exc:
-            messagebox.showerror("가져오기 실패", str(exc), parent=self.root)
+            self._volt_alert("가져오기 실패", str(exc), eyebrow="E R R O R", tone="danger")
 
     def sync_all_apps(self) -> None:
         if self.current_id and not self.save_current():
@@ -1297,9 +1499,9 @@ class PersonaStudioApp:
             res = self.engine.sync_all()
             lines = self._format_sync_lines(res["results"])
             self._set_status("SYNCED — 전체 앱 동기화 완료")
-            messagebox.showinfo("동기화 완료", "\n".join(lines), parent=self.root)
+            self._volt_alert("동기화 완료", "\n".join(lines), eyebrow="S Y N C  C O M P L E T E", tone="primary")
         except Exception as exc:
-            messagebox.showerror("동기화 오류", str(exc), parent=self.root)
+            self._volt_alert("동기화 오류", str(exc), eyebrow="E R R O R", tone="danger")
 
     def _open_preview_modal(self) -> None:
         if not self.current_id:
@@ -1307,10 +1509,12 @@ class PersonaStudioApp:
         self.save_current()
         win = tk.Toplevel(self.root)
         win.title(f"합성 프롬프트 미리보기 — {self.current_id}")
-        win.geometry("820x640")
         win.configure(bg=VoltTheme.CANVAS)
+        win.transient(self.root)
+        _center_over_parent(win, self.root, 820, 640)
         _apply_win_dark_titlebar(win)
 
+        tk.Frame(win, bg=VoltTheme.PRIMARY, height=2).pack(fill=tk.X)
         hdr = tk.Frame(win, bg=VoltTheme.CANVAS, padx=20, pady=14)
         hdr.pack(fill=tk.X)
         tk.Label(hdr, text="C O M P O S E D  P R E V I E W", bg=VoltTheme.CANVAS, fg=VoltTheme.MUTE, font=self.f_eyebrow).pack(
@@ -1357,6 +1561,7 @@ class PersonaStudioApp:
         ).pack(side=tk.LEFT)
 
         show_target(addon_list[0].id if addon_list else None)
+        win.bind("<Escape>", lambda _e: win.destroy())
 
     def _open_targets_modal(self) -> None:
         cfg = self.store.load_config()
@@ -1367,17 +1572,10 @@ class PersonaStudioApp:
             for spec in addon.config_fields():
                 fields_to_render.append((addon, spec))
 
-        win = tk.Toplevel(self.root)
-        win.title("애드온 경로 및 엔드포인트 설정")
-        win_h = max(240, 150 + len(fields_to_render) * 76)
-        win.geometry(f"720x{min(680, win_h)}")
-        win.configure(bg=VoltTheme.CANVAS)
-        win.transient(self.root)
+        win_h = min(680, max(250, 160 + len(fields_to_render) * 76))
+        win, body = self._create_volt_dialog("애드온 경로 및 엔드포인트 설정", 720, win_h, accent=VoltTheme.PRIMARY)
+        win.bind("<Escape>", lambda _e: win.destroy())
         win.grab_set()
-        _apply_win_dark_titlebar(win)
-
-        body = tk.Frame(win, bg=VoltTheme.CANVAS, padx=24, pady=20)
-        body.pack(fill=tk.BOTH, expand=True)
 
         tk.Label(body, text="A D D O N  E N D P O I N T S", bg=VoltTheme.CANVAS, fg=VoltTheme.MUTE, font=self.f_eyebrow).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 14)

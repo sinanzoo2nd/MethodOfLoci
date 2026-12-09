@@ -16,7 +16,7 @@ addons/*
 !addons/antigravity/**
 
 # Backups, local promo drafts & error logs
-docs/arca_overview.html
+docs/arca_*.html
 *.bak
 *_error.log
 
