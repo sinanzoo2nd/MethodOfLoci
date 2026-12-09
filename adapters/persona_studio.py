@@ -379,12 +379,29 @@ class PersonaStudioApp:
         self.root.geometry("1180x780")
         self.root.minsize(960, 640)
         self.root.configure(bg=VoltTheme.CANVAS)
+        self._apply_app_icon()
         _apply_win_dark_titlebar(self.root)
 
         self._init_fonts()
         self._build_layout()
         self._bind_shortcuts()
         self.refresh_list(select_first=True)
+
+    def _apply_app_icon(self) -> None:
+        assets_dir = ROOT_DIR / "assets"
+        ico_path = assets_dir / "icon.ico"
+        png_path = assets_dir / "icon.png"
+        if sys.platform == "win32" and ico_path.is_file():
+            try:
+                self.root.iconbitmap(default=str(ico_path))
+            except Exception:
+                pass
+        if png_path.is_file():
+            try:
+                self._icon_photo = tk.PhotoImage(file=str(png_path))
+                self.root.iconphoto(True, self._icon_photo)
+            except Exception:
+                self._icon_photo = None
 
     def _init_fonts(self) -> None:
         sans = _pick_font(["Inter", "Pretendard", "Segoe UI", "Malgun Gothic"], "Malgun Gothic")
@@ -1647,6 +1664,10 @@ class PersonaStudioApp:
 
 def main() -> int:
     if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MethodOfLoci.PersonaStudio")
+        except Exception:
+            pass
         try:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:

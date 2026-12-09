@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -151,13 +152,19 @@ class AntigravityAddon(AddonPlugin):
 
         plugin_json_path = plugin_dir / "plugin.json"
         kebab_name = slugify_persona_id(plugin_name).replace("_", "-")
-        plugin_meta = {
+        plugin_meta: Dict[str, Any] = {
             "name": kebab_name,
             "displayName": plugin_name,
             "version": "1.0.0",
             "description": display_title
             or f"Method of Loci — {plugin_name} 단일 핫스왑 슬롯 (현재 활성: {record['display_name']})",
         }
+        logo_src = BASE_DIR / "assets" / "icon.png"
+        if logo_src.is_file():
+            logo_dst = plugin_dir / "assets" / "logo.png"
+            logo_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(logo_src, logo_dst)
+            plugin_meta["logo"] = "assets/logo.png"
         _atomic_write_json(plugin_json_path, plugin_meta)
 
         agents_md = self.compose_prompt(store, record["id"])

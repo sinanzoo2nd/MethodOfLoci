@@ -15,6 +15,9 @@ addons/*
 !addons/antigravity/
 !addons/antigravity/**
 
+# High-res local source artwork (keep optimized icon.png / icon.ico tracked)
+assets/angela.png
+
 # Backups, local promo drafts & error logs
 docs/arca_*.html
 *.bak
