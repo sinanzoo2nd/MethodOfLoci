@@ -502,6 +502,30 @@ class TestPersonaHubAndDynamicAddons(unittest.TestCase):
         self.assertIsNone(self.store.get_avatar_path("nova"))
         self.assertFalse(self.store.remove_avatar("nova"))
 
+    def test_bundled_personas_example_bootstraps_angela_default(self) -> None:
+        import shutil
+
+        repo_root = Path(__file__).resolve().parent.parent
+        fresh_root = self.root / "bundled_bootstrap"
+        fresh_root.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(repo_root / "personas.example", fresh_root / "personas.example")
+
+        store = PersonaStore(fresh_root / "personas")
+        store.ensure_initialized()
+        cfg = store.load_config()
+        self.assertEqual(cfg["default_persona"], "angela")
+        self.assertEqual(store.list_ids(), ["angela", "assistant"])
+
+        angela = store.get_persona("angela")
+        self.assertIsNotNone(angela)
+        self.assertEqual(angela["targets"], ["loci_db"])
+        self.assertEqual(angela["addon_meta"], {})
+        self.assertIn("사용자는 형식상 주인님이다.", angela["prompt"])
+        self.assertNotIn("연모하는 주인님", angela["prompt"])
+        av = store.get_avatar_path("angela")
+        self.assertIsNotNone(av)
+        self.assertEqual(av.name, "avatar.gif")
+
 
 if __name__ == "__main__":
     unittest.main()

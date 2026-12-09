@@ -89,7 +89,7 @@ py -3 adapters/persona_studio.py
 python3 adapters/persona_studio.py
 ```
 
-1. **자동 초기 부트스트랩**: 처음 실행 시 `personas/`가 없으면 `personas.example/`의 기본 `assistant` 템플릿을 자동으로 복사해 준비합니다.
+1. **자동 초기 부트스트랩**: 처음 실행 시 `personas/`가 없으면 `personas.example/`의 기본 페르소나(`angela` 기본 지정 + 중립 `assistant` 템플릿)를 자동으로 복사해 준비합니다.
 2. **Antigravity 원클릭 연동**: 상단 `전체 앱 동기화` 또는 좌측 `⚡ 이 페르소나로 즉시 핫스왑`을 누르면 `~/.gemini/config/plugins/Persona-Studio/` 경로가 자동 감지되어 `plugin.json`, `rules/AGENTS.md`, 그리고 `mcp_config.json`이 한 번에 생성됩니다.
 3. **글로벌 MCP 충돌 방지**: 사용자의 글로벌 `~/.gemini/config/mcp_config.json`에 이미 `method-of-loci` 서버가 수동 등록되어 있으면 중복 생성을 자동으로 건너뜁니다.
 4. **무재기동 핫스왑**: 페르소나를 편집하거나 다른 페르소나로 전환하면 `Persona-Studio` 단일 슬롯과 MCP 기본 스코프가 즉시 갱신되어 앱 재실행 없이 다음 턴부터 적용됩니다.

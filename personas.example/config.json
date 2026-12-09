@@ -1,6 +1,6 @@
 {
   "version": 3,
-  "default_persona": "assistant",
+  "default_persona": "angela",
   "shared_scope": "shared",
   "addons": {
     "antigravity": {
