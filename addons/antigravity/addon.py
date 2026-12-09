@@ -159,11 +159,15 @@ class AntigravityAddon(AddonPlugin):
             "description": display_title
             or f"Method of Loci — {plugin_name} 단일 핫스왑 슬롯 (현재 활성: {record['display_name']})",
         }
-        logo_src = BASE_DIR / "assets" / "icon.png"
-        if logo_src.is_file():
-            logo_dst = plugin_dir / "assets" / "logo.png"
-            logo_dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(logo_src, logo_dst)
+        logo_dst = plugin_dir / "assets" / "logo.png"
+        has_logo = store.export_avatar_png(record["id"], logo_dst)
+        if not has_logo:
+            logo_src = BASE_DIR / "assets" / "icon.png"
+            if logo_src.is_file():
+                logo_dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(logo_src, logo_dst)
+                has_logo = True
+        if has_logo:
             plugin_meta["logo"] = "assets/logo.png"
         _atomic_write_json(plugin_json_path, plugin_meta)
 

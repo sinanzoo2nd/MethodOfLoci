@@ -452,6 +452,56 @@ class TestPersonaHubAndDynamicAddons(unittest.TestCase):
         self.assertTrue(res3["ok"])
         self.assertTrue(res3["skipped"])
 
+    def test_per_persona_avatar_ssot_and_antigravity_logo_sync(self) -> None:
+        import base64
+
+        self.store.save_persona(persona_id="nova", display_name="노바", prompt="# Role: Nova")
+        self.assertIsNone(self.store.get_avatar_path("nova"))
+
+        # Minimal valid 1x1 PNG & 1x1 GIF bytes (zero external test fixture dependency)
+        tiny_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
+        )
+        tiny_gif = base64.b64decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+
+        src_png = self.root / "sample.png"
+        src_png.write_bytes(tiny_png)
+        saved_png = self.store.set_avatar("nova", src_png)
+        self.assertEqual(saved_png.name, "avatar.png")
+        self.assertTrue(saved_png.is_file())
+        self.assertEqual(self.store.get_avatar_path("nova"), saved_png)
+        self.assertEqual(self.store.get_persona("nova")["avatar_path"], str(saved_png))
+
+        # Syncing Antigravity slot copies the persona's own avatar into assets/logo.png
+        plugins_dir = self.root / "agy_avatar_plugins"
+        plugins_dir.mkdir(parents=True, exist_ok=True)
+        self.store.set_default_persona("nova")
+        agy = AntigravityAddon()
+        res = agy.sync(
+            store=self.store,
+            addon_cfg={"plugins_dir": str(plugins_dir), "slot_plugin": "Persona-Studio"},
+            db_path=self.db_path,
+            legacy_json_path=self.legacy_json,
+        )
+        self.assertTrue(res["ok"])
+        logo_dst = plugins_dir / "Persona-Studio" / "assets" / "logo.png"
+        self.assertTrue(logo_dst.is_file())
+        self.assertEqual(logo_dst.read_bytes(), saved_png.read_bytes())
+
+        # Replacing with GIF cleans up old avatar.png so only one SSOT portrait exists
+        src_gif = self.root / "sample.gif"
+        src_gif.write_bytes(tiny_gif)
+        saved_gif = self.store.set_avatar("nova", src_gif)
+        self.assertEqual(saved_gif.name, "avatar.gif")
+        self.assertTrue(saved_gif.is_file())
+        self.assertFalse(saved_png.exists())
+        self.assertEqual(self.store.get_avatar_path("nova"), saved_gif)
+
+        # Removing avatar cleans up completely
+        self.assertTrue(self.store.remove_avatar("nova"))
+        self.assertIsNone(self.store.get_avatar_path("nova"))
+        self.assertFalse(self.store.remove_avatar("nova"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -343,6 +343,333 @@ class VoltToggle(tk.Frame):
             self.box.create_line(4, 8, 7, 11, 12, 5, fill=VoltTheme.ON_PRIMARY, width=2, capstyle=tk.ROUND, joinstyle=tk.ROUND)
 
 
+class VoltPortraitCard(tk.Frame):
+    """Zero-dependency per-persona portrait card (animated GIF, static PNG, or placeholder)."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        font_mono: tuple,
+        font_display: tuple,
+        font_sm: tuple,
+        on_pick: Callable[[], None],
+        on_clear: Callable[[], None],
+        size: int = 168,
+        frame_delay_ms: int = 83,
+    ) -> None:
+        super().__init__(
+            parent,
+            bg=VoltTheme.CANVAS,
+            highlightbackground=VoltTheme.HAIRLINE,
+            highlightthickness=1,
+            cursor="hand2",
+        )
+        self._font_mono = font_mono
+        self._font_display = font_display
+        self._font_sm = font_sm
+        self._on_pick = on_pick
+        self._on_clear = on_clear
+        self._size = size
+        self._frame_delay_ms = frame_delay_ms
+
+        self._persona_id: Optional[str] = None
+        self._display_name: str = ""
+        self._avatar_path: Optional[Path] = None
+        self._mode: str = "empty"  # "empty" | "png" | "gif"
+        self._frames: List[tk.PhotoImage] = []
+        self._all_loaded: bool = True
+        self._playing: bool = False
+        self._frame_idx: int = 0
+        self._after_id: Optional[str] = None
+        self._hovered: bool = False
+        # Cache by (path_str, mtime_ns) -> [frames, all_loaded]
+        self._cache: Dict[Tuple[str, int], Tuple[List[tk.PhotoImage], bool]] = {}
+
+        stage_wrap = tk.Frame(self, bg=VoltTheme.CANVAS, cursor="hand2")
+        stage_wrap.pack(fill=tk.X, padx=6, pady=(6, 4))
+        self._canvas = tk.Canvas(
+            stage_wrap,
+            width=size,
+            height=size,
+            bg=VoltTheme.CANVAS,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+        )
+        self._canvas.pack(anchor="center")
+
+        tk.Frame(self, bg=VoltTheme.HAIRLINE, height=1).pack(fill=tk.X)
+
+        bar = tk.Frame(self, bg=VoltTheme.CANVAS, padx=10, pady=5)
+        bar.pack(fill=tk.X)
+        self._dot = tk.Canvas(bar, width=7, height=7, bg=VoltTheme.CANVAS, highlightthickness=0)
+        self._dot_id = self._dot.create_oval(1, 1, 6, 6, fill=VoltTheme.HAIRLINE_HOVER, outline="")
+        self._dot.pack(side=tk.LEFT, padx=(0, 6))
+
+        self._state_lbl = tk.Label(
+            bar,
+            text="NO AVATAR",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.MUTE,
+            font=font_mono,
+        )
+        self._state_lbl.pack(side=tk.LEFT)
+
+        self._clear_lbl = tk.Label(
+            bar,
+            text="제거",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.MUTE,
+            font=font_mono,
+            cursor="hand2",
+        )
+        self._sep_lbl = tk.Label(
+            bar,
+            text="·",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.HAIRLINE,
+            font=font_mono,
+        )
+        self._pick_lbl = tk.Label(
+            bar,
+            text="등록",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.BODY,
+            font=font_mono,
+            cursor="hand2",
+        )
+        self._pick_lbl.pack(side=tk.RIGHT)
+
+        for w in (self, stage_wrap, self._canvas):
+            w.bind("<Button-1>", self._on_stage_click)
+            w.bind("<Enter>", self._on_enter)
+            w.bind("<Leave>", self._on_leave)
+
+        self._pick_lbl.bind("<Button-1>", lambda _e: self._on_pick())
+        self._pick_lbl.bind("<Enter>", lambda _e: self._pick_lbl.configure(fg=VoltTheme.PRIMARY_SOFT))
+        self._pick_lbl.bind("<Leave>", lambda _e: self._pick_lbl.configure(fg=VoltTheme.BODY))
+
+        self._clear_lbl.bind("<Button-1>", lambda _e: self._on_clear())
+        self._clear_lbl.bind("<Enter>", lambda _e: self._clear_lbl.configure(fg=VoltTheme.DANGER_TEXT))
+        self._clear_lbl.bind("<Leave>", lambda _e: self._clear_lbl.configure(fg=VoltTheme.MUTE))
+
+        self.bind("<Destroy>", self._on_destroy)
+
+    def _on_enter(self, _e: tk.Event) -> None:
+        self._hovered = True
+        self.configure(highlightbackground=VoltTheme.PRIMARY_SOFT)
+        if self._mode == "empty":
+            self._draw_placeholder()
+
+    def _on_leave(self, _e: tk.Event) -> None:
+        self._hovered = False
+        border = VoltTheme.PRIMARY if self._playing else VoltTheme.HAIRLINE
+        self.configure(highlightbackground=border)
+        if self._mode == "empty":
+            self._draw_placeholder()
+
+    def _on_stage_click(self, _e: tk.Event) -> None:
+        if not self._persona_id:
+            return
+        if self._mode == "gif":
+            self.play(restart=True)
+        else:
+            self._on_pick()
+
+    def _on_destroy(self, _e: tk.Event) -> None:
+        self._cancel_timer()
+
+    def _cancel_timer(self) -> None:
+        if self._after_id is not None:
+            try:
+                self.after_cancel(self._after_id)
+            except Exception:
+                pass
+            self._after_id = None
+
+    def _update_bar_actions(self, has_avatar: bool) -> None:
+        self._clear_lbl.pack_forget()
+        self._sep_lbl.pack_forget()
+        self._pick_lbl.pack_forget()
+        if not self._persona_id:
+            return
+        if has_avatar:
+            self._clear_lbl.pack(side=tk.RIGHT)
+            self._sep_lbl.pack(side=tk.RIGHT, padx=4)
+            self._pick_lbl.configure(text="교체")
+            self._pick_lbl.pack(side=tk.RIGHT)
+        else:
+            self._pick_lbl.configure(text="등록")
+            self._pick_lbl.pack(side=tk.RIGHT)
+
+    def _draw_placeholder(self) -> None:
+        c = self._canvas
+        c.delete("all")
+        s = self._size
+        pad = 6
+        border = VoltTheme.PRIMARY_SOFT if self._hovered else VoltTheme.DASHED
+        c.create_rectangle(pad, pad, s - pad, s - pad, outline=border, dash=(3, 4), width=1, fill="#141414")
+
+        initial = (self._display_name.strip() or self._persona_id or "?")[0].upper()
+        cx, cy = s // 2, s // 2 - 14
+        r = 28
+        ring_color = VoltTheme.PRIMARY_SOFT if self._hovered else VoltTheme.HAIRLINE_HOVER
+        c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=ring_color, fill=VoltTheme.CANVAS_SOFT, width=1)
+        c.create_text(cx, cy, text=initial, fill=VoltTheme.INK_STRONG, font=self._font_display)
+        c.create_text(
+            cx,
+            cy + 46,
+            text="+ 아바타 등록" if self._persona_id else "페르소나 없음",
+            fill=VoltTheme.INK if self._hovered else VoltTheme.BODY,
+            font=self._font_sm,
+        )
+        c.create_text(
+            cx,
+            cy + 64,
+            text="GIF · PNG · JPG",
+            fill=VoltTheme.MUTE,
+            font=self._font_mono,
+        )
+
+    def _draw_image(self, photo: tk.PhotoImage) -> None:
+        c = self._canvas
+        c.delete("all")
+        c.create_image(self._size // 2, self._size // 2, image=photo, anchor="center")
+
+    def _fit_photo(self, photo: tk.PhotoImage) -> tk.PhotoImage:
+        w, h = photo.width(), photo.height()
+        if w <= self._size and h <= self._size:
+            return photo
+        factor = max(1, (max(w, h) + self._size - 1) // self._size)
+        return photo.subsample(factor, factor)
+
+    def _get_frame(self, idx: int) -> Optional[tk.PhotoImage]:
+        if idx < len(self._frames):
+            return self._frames[idx]
+        if self._all_loaded or not self._avatar_path or self._mode != "gif":
+            return None
+        try:
+            raw = tk.PhotoImage(file=str(self._avatar_path), format=f"gif -index {idx}")
+            frame = self._fit_photo(raw)
+            self._frames.append(frame)
+            return frame
+        except tk.TclError:
+            self._all_loaded = True
+            self._sync_cache()
+            return None
+
+    def _sync_cache(self) -> None:
+        if not self._avatar_path:
+            return
+        try:
+            key = (str(self._avatar_path), self._avatar_path.stat().st_mtime_ns)
+            self._cache[key] = (self._frames, self._all_loaded)
+        except OSError:
+            pass
+
+    def set_persona(
+        self,
+        persona_id: Optional[str],
+        display_name: str,
+        avatar_path: Optional[Path],
+        *,
+        auto_play: bool = True,
+    ) -> None:
+        self._cancel_timer()
+        self._playing = False
+        self._persona_id = persona_id
+        self._display_name = display_name
+        self._avatar_path = avatar_path if (avatar_path and avatar_path.is_file()) else None
+        self.configure(highlightbackground=VoltTheme.HAIRLINE)
+
+        if not self._persona_id or not self._avatar_path:
+            self._mode = "empty"
+            self._frames = []
+            self._all_loaded = True
+            self._dot.itemconfigure(self._dot_id, fill=VoltTheme.HAIRLINE_HOVER)
+            self._state_lbl.configure(text="NO AVATAR", fg=VoltTheme.MUTE)
+            self._update_bar_actions(has_avatar=False)
+            self._draw_placeholder()
+            return
+
+        ext = self._avatar_path.suffix.lower()
+        try:
+            cache_key = (str(self._avatar_path), self._avatar_path.stat().st_mtime_ns)
+        except OSError:
+            cache_key = (str(self._avatar_path), 0)
+
+        cached = self._cache.get(cache_key)
+        if cached is not None:
+            self._frames, self._all_loaded = cached
+            self._mode = "gif" if ext == ".gif" else "png"
+        else:
+            try:
+                if ext == ".gif":
+                    first = self._fit_photo(tk.PhotoImage(file=str(self._avatar_path), format="gif -index 0"))
+                    self._mode = "gif"
+                    self._frames = [first]
+                    self._all_loaded = False
+                else:
+                    img = self._fit_photo(tk.PhotoImage(file=str(self._avatar_path)))
+                    self._mode = "png"
+                    self._frames = [img]
+                    self._all_loaded = True
+                self._cache[cache_key] = (self._frames, self._all_loaded)
+            except Exception:
+                self._avatar_path = None
+                self._mode = "empty"
+                self._frames = []
+                self._all_loaded = True
+                self._dot.itemconfigure(self._dot_id, fill=VoltTheme.HAIRLINE_HOVER)
+                self._state_lbl.configure(text="NO AVATAR", fg=VoltTheme.MUTE)
+                self._update_bar_actions(has_avatar=False)
+                self._draw_placeholder()
+                return
+
+        self._update_bar_actions(has_avatar=True)
+        if self._mode == "gif":
+            self._draw_image(self._frames[0])
+            self._dot.itemconfigure(self._dot_id, fill=VoltTheme.PRIMARY_DEEP)
+            self._state_lbl.configure(text="GIF · READY", fg=VoltTheme.MUTE)
+            if auto_play:
+                self.play(restart=True)
+        else:
+            self._draw_image(self._frames[0])
+            self._dot.itemconfigure(self._dot_id, fill=VoltTheme.PRIMARY_DEEP)
+            self._state_lbl.configure(text="PNG · STATIC", fg=VoltTheme.MUTE)
+
+    def play(self, *, restart: bool = True) -> None:
+        if not self.winfo_exists() or self._mode != "gif" or not self._frames:
+            return
+        if self._playing and not restart:
+            return
+        self._cancel_timer()
+        self._playing = True
+        self._frame_idx = 0
+        self.configure(highlightbackground=VoltTheme.PRIMARY)
+        self._dot.itemconfigure(self._dot_id, fill=VoltTheme.PRIMARY)
+        self._state_lbl.configure(text="GIF · PLAYING", fg=VoltTheme.PRIMARY_SOFT)
+        self._step()
+
+    def _step(self) -> None:
+        if not self.winfo_exists():
+            return
+        frame = self._get_frame(self._frame_idx)
+        if frame is None:
+            self._playing = False
+            self._after_id = None
+            border = VoltTheme.PRIMARY_SOFT if self._hovered else VoltTheme.HAIRLINE
+            self.configure(highlightbackground=border)
+            self._dot.itemconfigure(self._dot_id, fill=VoltTheme.PRIMARY_DEEP)
+            label = "GIF · STATIC" if len(self._frames) <= 1 else "GIF · READY"
+            self._state_lbl.configure(text=label, fg=VoltTheme.MUTE)
+            return
+        self._draw_image(frame)
+        self._frame_idx += 1
+        self._after_id = self.after(self._frame_delay_ms, self._step)
+
+
 # =====================================================================
 # 3. Persona Studio Main Application (100% Addon-Driven)
 # =====================================================================
@@ -368,6 +695,8 @@ class PersonaStudioApp:
         self.current_id: Optional[str] = None
         self.persona_ids: List[str] = []
         self.active_tab: str = "meta"
+        self.portrait_card: Optional[VoltPortraitCard] = None
+        self._initial_load_pending: bool = True
 
         # Dynamic addon bindings
         self.addon_field_specs: List[Tuple[AddonPlugin, FieldSpec]] = []
@@ -386,6 +715,72 @@ class PersonaStudioApp:
         self._build_layout()
         self._bind_shortcuts()
         self.refresh_list(select_first=True)
+        self._initial_load_pending = False
+        if self.portrait_card is not None:
+            self.root.after(140, lambda: self._play_portrait(restart=True))
+
+    def _play_portrait(self, *, restart: bool = True) -> None:
+        if self.portrait_card is not None:
+            try:
+                self.portrait_card.play(restart=restart)
+            except Exception:
+                pass
+
+    def _refresh_portrait(self, record: Optional[Dict[str, Any]], *, auto_play: bool = True) -> None:
+        if self.portrait_card is None:
+            return
+        if not record:
+            self.portrait_card.set_persona(None, "", None, auto_play=False)
+            return
+        pid = record["id"]
+        av_path = self.store.get_avatar_path(pid)
+        self.portrait_card.set_persona(
+            pid,
+            record.get("display_name") or pid,
+            av_path,
+            auto_play=auto_play and not self._initial_load_pending,
+        )
+
+    def _pick_persona_avatar(self) -> None:
+        if not self.current_id:
+            return
+        picked = filedialog.askopenfilename(
+            title=f"'{self.current_id}' 페르소나 아바타 선택 (GIF / PNG / JPG)",
+            filetypes=[
+                ("Avatar Images", "*.gif;*.png;*.jpg;*.jpeg;*.webp;*.bmp"),
+                ("Animated GIF", "*.gif"),
+                ("PNG Images", "*.png"),
+                ("All files", "*.*"),
+            ],
+            parent=self.root,
+        )
+        if not picked:
+            return
+        try:
+            saved = self.store.set_avatar(self.current_id, picked)
+            rec = self.store.get_persona(self.current_id)
+            self._refresh_portrait(rec, auto_play=True)
+            self._set_status(f"AVATAR — personas/{self.current_id}/{saved.name} 등록 완료")
+        except Exception as exc:
+            self._volt_alert("아바타 등록 실패", str(exc), eyebrow="E R R O R", tone="danger")
+
+    def _clear_persona_avatar(self) -> None:
+        if not self.current_id:
+            return
+        if not self.store.get_avatar_path(self.current_id):
+            return
+        if not self._volt_confirm(
+            "아바타 제거",
+            f"'{self.current_id}' 페르소나에 연결된 아바타 파일을 제거하시겠습니까?",
+            eyebrow="P O R T R A I T",
+            confirm_text="제거",
+            danger=True,
+        ):
+            return
+        self.store.remove_avatar(self.current_id)
+        rec = self.store.get_persona(self.current_id)
+        self._refresh_portrait(rec, auto_play=False)
+        self._set_status(f"AVATAR — {self.current_id} 아바타 제거 완료")
 
     def _apply_app_icon(self) -> None:
         assets_dir = ROOT_DIR / "assets"
@@ -528,6 +923,18 @@ class PersonaStudioApp:
         )
         self.rows_canvas.configure(yscrollcommand=self.rows_scroll.set)
         self.rows_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        portrait_wrap = tk.Frame(sidebar, bg=VoltTheme.CANVAS)
+        self.portrait_card = VoltPortraitCard(
+            portrait_wrap,
+            font_mono=self.f_mono_sm,
+            font_display=self.f_display,
+            font_sm=self.f_sm_bold,
+            on_pick=self._pick_persona_avatar,
+            on_clear=self._clear_persona_avatar,
+        )
+        self.portrait_card.pack(fill=tk.X)
+        portrait_wrap.pack(fill=tk.X, padx=14, pady=(2, 10))
 
         DashedDivider(sidebar).pack(fill=tk.X, padx=16)
 
@@ -1259,6 +1666,7 @@ class PersonaStudioApp:
             self.current_id = None
             self.lbl_title.configure(text="페르소나 없음")
             self.scope_pill.set_text("scope: -")
+            self._refresh_portrait(None, auto_play=False)
             self._rebuild_sidebar_rows()
 
     def select_persona(self, persona_id: str) -> None:
@@ -1300,11 +1708,12 @@ class PersonaStudioApp:
 
         self._update_counters()
         self._rebuild_sidebar_rows()
+        self._refresh_portrait(record, auto_play=True)
 
     # =====================================================================
     # 5. Commands & Modals
     # =====================================================================
-    def save_current(self) -> bool:
+    def save_current(self, *, play_portrait: bool = True) -> bool:
         if not self.current_id:
             return False
         name = self.var_name.get().strip()
@@ -1349,6 +1758,8 @@ class PersonaStudioApp:
         self.lbl_title.configure(text=name)
         self._rebuild_sidebar_rows()
         self._set_status(f"SAVED — personas/{self.current_id}/ 저장 완료")
+        if play_portrait:
+            self._play_portrait(restart=True)
         return True
 
     def create_new_persona(self) -> None:
@@ -1411,7 +1822,7 @@ class PersonaStudioApp:
     def hotswap_current_persona(self) -> None:
         if not self.current_id:
             return
-        if not self.save_current():
+        if not self.save_current(play_portrait=False):
             return
         self.store.set_default_persona(self.current_id)
         self._rebuild_sidebar_rows()
@@ -1419,6 +1830,7 @@ class PersonaStudioApp:
             res = self.engine.sync_all()
             lines = self._format_sync_lines(res["results"])
             self._set_status(f"HOTSWAPPED — '{self.current_id}'로 전환 및 전체 애드온 동기화 완료")
+            self._play_portrait(restart=True)
             self._volt_alert(
                 "핫스왑 완료",
                 f"활성 페르소나가 '{self.current_id}'(으)로 즉시 전환되었습니다.\n\n" + "\n".join(lines),
@@ -1510,12 +1922,13 @@ class PersonaStudioApp:
             self._volt_alert("가져오기 실패", str(exc), eyebrow="E R R O R", tone="danger")
 
     def sync_all_apps(self) -> None:
-        if self.current_id and not self.save_current():
+        if self.current_id and not self.save_current(play_portrait=False):
             return
         try:
             res = self.engine.sync_all()
             lines = self._format_sync_lines(res["results"])
             self._set_status("SYNCED — 전체 앱 동기화 완료")
+            self._play_portrait(restart=True)
             self._volt_alert("동기화 완료", "\n".join(lines), eyebrow="S Y N C  C O M P L E T E", tone="primary")
         except Exception as exc:
             self._volt_alert("동기화 오류", str(exc), eyebrow="E R R O R", tone="danger")
@@ -1523,7 +1936,7 @@ class PersonaStudioApp:
     def _open_preview_modal(self) -> None:
         if not self.current_id:
             return
-        self.save_current()
+        self.save_current(play_portrait=False)
         win = tk.Toplevel(self.root)
         win.title(f"합성 프롬프트 미리보기 — {self.current_id}")
         win.configure(bg=VoltTheme.CANVAS)

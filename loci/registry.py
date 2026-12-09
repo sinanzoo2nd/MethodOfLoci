@@ -6,6 +6,7 @@ Directory SSOT layout (preferred):
       <id>/
         meta.json           # display_name, aliases, description, l0_summary, targets, addon_meta
         prompt.md           # shared core persona prompt
+        avatar.gif|png      # optional per-persona portrait (animated GIF or static PNG)
         addons/
           <addon_id>.md     # optional app-specific prompt addon
 
@@ -28,6 +29,42 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_PERSONAS_DIR = BASE_DIR / "personas"
 DEFAULT_EXAMPLE_DIR = BASE_DIR / "personas.example"
 DEFAULT_PERSONAS_PATH = BASE_DIR / "personas.json"
+AVATAR_FILENAMES: Tuple[str, ...] = ("avatar.gif", "avatar.png")
+SUPPORTED_IMAGE_EXTS: Tuple[str, ...] = (".gif", ".png", ".jpg", ".jpeg", ".webp", ".bmp")
+
+
+def _is_standalone_opaque_gif(path: Path, expected_size: int) -> bool:
+    """Checks if a GIF already matches target size and has full-frame opaque frames for Tkinter."""
+    try:
+        from PIL import Image
+    except ImportError:
+        return True
+    try:
+        with Image.open(path) as im:
+            if im.size != (expected_size, expected_size):
+                return False
+            n_frames = getattr(im, "n_frames", 1)
+            for idx in range(n_frames):
+                im.seek(idx)
+                if "transparency" in im.info:
+                    return False
+                if getattr(im, "tile", None):
+                    ext = im.tile[0][1]
+                    if ext != (0, 0, expected_size, expected_size):
+                        return False
+            return True
+    except Exception:
+        return False
+
+
+def _center_square_crop(im: Any) -> Any:
+    w, h = im.size
+    if w == h:
+        return im
+    side = min(w, h)
+    left = (w - side) // 2
+    top = (h - side) // 2
+    return im.crop((left, top, left + side, top + side))
 
 
 def _normalize_key(text: str) -> str:
@@ -393,6 +430,7 @@ class PersonaStore:
             for af in sorted(addons_dir.glob("*.md")):
                 addons_prompts[af.stem] = af.read_text(encoding="utf-8")
 
+        avatar_path = self.get_avatar_path(pid)
         return {
             "id": pid,
             "display_name": str(meta.get("display_name") or pid),
@@ -403,7 +441,134 @@ class PersonaStore:
             "addon_meta": _extract_addon_meta(meta),
             "prompt": prompt,
             "addons": addons_prompts,
+            "avatar_path": str(avatar_path) if avatar_path else "",
         }
+
+    def get_avatar_path(self, persona_id: str) -> Optional[Path]:
+        """Returns the persona's SSOT portrait file (`avatar.gif` preferred over `avatar.png`)."""
+        pdir = self.persona_dir(persona_id)
+        for fname in AVATAR_FILENAMES:
+            cand = pdir / fname
+            if cand.is_file():
+                return cand
+        return None
+
+    def remove_avatar(self, persona_id: str) -> bool:
+        """Removes any stored portrait file (`avatar.gif` / `avatar.png`) for the persona."""
+        pdir = self.persona_dir(persona_id)
+        removed = False
+        for fname in AVATAR_FILENAMES:
+            cand = pdir / fname
+            if cand.is_file():
+                cand.unlink()
+                removed = True
+        return removed
+
+    def set_avatar(self, persona_id: str, source_path: Path | str, *, size: int = 168) -> Path:
+        """Imports and normalizes a persona portrait into `personas/<id>/avatar.(gif|png)`."""
+        src = Path(source_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"Avatar source not found: {src}")
+        ext = src.suffix.lower()
+        if ext not in SUPPORTED_IMAGE_EXTS:
+            raise ValueError(f"Unsupported avatar format '{ext}'. Supported: {', '.join(SUPPORTED_IMAGE_EXTS)}")
+
+        pid = slugify_persona_id(persona_id)
+        pdir = self.persona_dir(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+
+        target_name = "avatar.gif" if ext == ".gif" else "avatar.png"
+        dest = pdir / target_name
+        tmp = pdir / f".{target_name}.tmp"
+
+        try:
+            from PIL import Image
+            has_pil = True
+        except ImportError:
+            has_pil = False
+
+        if ext == ".gif":
+            if src.resolve() == dest.resolve() and _is_standalone_opaque_gif(src, size):
+                pass
+            elif not has_pil or _is_standalone_opaque_gif(src, size):
+                if src.resolve() != dest.resolve():
+                    shutil.copy2(src, tmp)
+                    os.replace(tmp, dest)
+            else:
+                # Composite delta/transparent GIF frames into standalone opaque square frames for Tkinter
+                frames_out: List[Any] = []
+                durations: List[int] = []
+                with Image.open(src) as im:
+                    n_frames = getattr(im, "n_frames", 1)
+                    canvas = Image.new("RGBA", im.size, (16, 16, 16, 255))
+                    prev_disposal = 0
+                    for idx in range(n_frames):
+                        im.seek(idx)
+                        dur = int(im.info.get("duration") or 83)
+                        durations.append(max(20, dur))
+                        if prev_disposal == 2:
+                            canvas = Image.new("RGBA", im.size, (16, 16, 16, 255))
+                        frame_rgba = im.convert("RGBA")
+                        canvas = Image.alpha_composite(canvas, frame_rgba)
+                        sq = _center_square_crop(canvas.convert("RGB")).resize((size, size), Image.Resampling.LANCZOS)
+                        frames_out.append(sq.quantize(colors=256, dither=Image.Dither.NONE))
+                        prev_disposal = int(im.info.get("disposal", 0) or 0)
+                if not frames_out:
+                    raise ValueError(f"No readable frames in GIF: {src}")
+                frames_out[0].save(
+                    tmp,
+                    format="GIF",
+                    save_all=True,
+                    append_images=frames_out[1:],
+                    duration=durations,
+                    loop=0,
+                    disposal=2,
+                    optimize=False,
+                )
+                os.replace(tmp, dest)
+        else:
+            if not has_pil:
+                if ext != ".png":
+                    raise ValueError("JPG/WEBP 변환에는 Pillow가 필요합니다. PNG 또는 GIF 파일을 선택하십시오.")
+                if src.resolve() != dest.resolve():
+                    shutil.copy2(src, tmp)
+                    os.replace(tmp, dest)
+            else:
+                with Image.open(src) as im:
+                    rgba = _center_square_crop(im.convert("RGBA"))
+                    if rgba.size != (size, size):
+                        rgba = rgba.resize((size, size), Image.Resampling.LANCZOS)
+                    rgba.save(tmp, format="PNG")
+                os.replace(tmp, dest)
+
+        # Keep only one active portrait file per persona
+        for fname in AVATAR_FILENAMES:
+            if fname != target_name:
+                other = pdir / fname
+                if other.is_file():
+                    other.unlink()
+        return dest
+
+    def export_avatar_png(self, persona_id: str, dest_path: Path | str) -> bool:
+        """Exports the persona's avatar as a static PNG (for plugin logos). Returns False if none."""
+        av = self.get_avatar_path(persona_id)
+        if av is None:
+            return False
+        dst = Path(dest_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if av.suffix.lower() == ".png":
+            shutil.copy2(av, dst)
+            return True
+        # Animated GIF: extract final representative frame when Pillow is available
+        try:
+            from PIL import Image
+            with Image.open(av) as im:
+                last_idx = max(0, getattr(im, "n_frames", 1) - 1)
+                im.seek(last_idx)
+                im.convert("RGBA").save(dst, format="PNG")
+            return True
+        except Exception:
+            return False
 
     def list_all(self) -> List[Dict[str, Any]]:
         items: List[Dict[str, Any]] = []
