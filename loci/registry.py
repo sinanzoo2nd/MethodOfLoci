@@ -1,0 +1,522 @@
+"""App-neutral Persona SSOT store, hot-reload registry, and prompt layer composer.
+
+Directory SSOT layout (preferred):
+    personas/
+      config.json           # default_persona, shared_scope, addons.{<addon_id>: {...}}
+      <id>/
+        meta.json           # display_name, aliases, description, l0_summary, targets, addon_meta
+        prompt.md           # shared core persona prompt
+        addons/
+          <addon_id>.md     # optional app-specific prompt addon
+
+Fallback order for zero-config portability:
+    1. personas/ directory
+    2. legacy personas.json file
+    3. personas.example/ template directory
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_PERSONAS_DIR = BASE_DIR / "personas"
+DEFAULT_EXAMPLE_DIR = BASE_DIR / "personas.example"
+DEFAULT_PERSONAS_PATH = BASE_DIR / "personas.json"
+
+
+def _normalize_key(text: str) -> str:
+    return re.sub(r"\s+", " ", str(text or "").strip().lower())
+
+
+def slugify_persona_id(raw: str) -> str:
+    cleaned = re.sub(r"^persona:", "", str(raw or "").strip().lower())
+    cleaned = re.sub(r"[^a-z0-9가-힣_-]+", "_", cleaned).strip("_")
+    return cleaned or "default"
+
+
+def _atomic_write_text(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(content, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def _atomic_write_json(path: Path, data: Any) -> None:
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def _extract_addon_meta(raw_meta: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """Reads generic per-addon metadata from `meta.json -> addon_meta`."""
+    out: Dict[str, Dict[str, Any]] = {}
+    raw_am = raw_meta.get("addon_meta")
+    if isinstance(raw_am, dict):
+        for aid, vals in raw_am.items():
+            if isinstance(vals, dict):
+                out[str(aid)] = dict(vals)
+    return out
+
+
+def _normalize_config(raw_cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalizes config.json to the v3 app-neutral `addons` schema."""
+    cfg: Dict[str, Any] = {
+        "version": 3,
+        "default_persona": "assistant",
+        "shared_scope": "shared",
+        "addons": {},
+    }
+    cfg.update({k: v for k, v in raw_cfg.items() if k not in ("addons", "sync_targets")})
+    cfg["version"] = 3
+
+    addons_map: Dict[str, Dict[str, Any]] = {}
+    if isinstance(raw_cfg.get("addons"), dict):
+        for aid, aval in raw_cfg["addons"].items():
+            if isinstance(aval, dict):
+                addons_map[str(aid)] = dict(aval)
+
+    cfg["addons"] = addons_map
+    return cfg
+
+
+class PersonaRegistry:
+    """Loads persona metadata with mtime-based hot reload and strict scope resolution."""
+
+    def __init__(
+        self,
+        personas_path: Path | str = DEFAULT_PERSONAS_PATH,
+        personas_dir: Optional[Path | str] = None,
+    ) -> None:
+        self.personas_path = Path(personas_path)
+        if personas_dir is not None:
+            self.personas_dir = Path(personas_dir)
+        elif self.personas_path.is_dir():
+            self.personas_dir = self.personas_path
+            self.personas_path = self.personas_dir.parent / "personas.json"
+        else:
+            self.personas_dir = self.personas_path.parent / "personas"
+        self.example_dir = self.personas_dir.parent / "personas.example"
+        self._sig: Tuple[Any, ...] = ()
+        self.data: Dict[str, Any] = {}
+        self.reload(force=True)
+
+    def _compute_signature(self) -> Tuple[Any, ...]:
+        sig_items: List[Any] = []
+        active_dir = self._active_ssot_dir()
+        if active_dir is not None:
+            sig_items.append(("dir", str(active_dir)))
+            cfg = active_dir / "config.json"
+            if cfg.exists():
+                sig_items.append(("cfg", cfg.stat().st_mtime_ns))
+            try:
+                for child in sorted(active_dir.iterdir()):
+                    if child.is_dir() and not child.name.startswith("."):
+                        meta = child / "meta.json"
+                        if meta.exists():
+                            sig_items.append((child.name, meta.stat().st_mtime_ns))
+            except OSError:
+                pass
+        elif self.personas_path.exists():
+            sig_items.append(("file", str(self.personas_path), self.personas_path.stat().st_mtime_ns))
+        return tuple(sig_items)
+
+    def _active_ssot_dir(self) -> Optional[Path]:
+        if self.personas_dir.is_dir() and any(
+            p.is_dir() and (p / "meta.json").exists() for p in self.personas_dir.iterdir()
+        ):
+            return self.personas_dir
+        if not self.personas_path.exists() and self.example_dir.is_dir():
+            return self.example_dir
+        return None
+
+    def reload(self, *, force: bool = False) -> bool:
+        sig = self._compute_signature()
+        if not force and sig == self._sig and self.data:
+            return False
+        self._sig = sig
+        self.data = self._load_data()
+        return True
+
+    def _load_data(self) -> Dict[str, Any]:
+        base: Dict[str, Any] = {
+            "version": 3,
+            "default_persona": "assistant",
+            "shared_scope": "shared",
+            "addons": {},
+            "personas": {},
+        }
+
+        active_dir = self._active_ssot_dir()
+        if active_dir is not None:
+            cfg_path = active_dir / "config.json"
+            if cfg_path.exists():
+                try:
+                    loaded_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded_cfg, dict):
+                        base.update(_normalize_config(loaded_cfg))
+                except Exception:
+                    pass
+            personas: Dict[str, Dict[str, Any]] = {}
+            for child in sorted(active_dir.iterdir()):
+                if not child.is_dir() or child.name.startswith("."):
+                    continue
+                meta_path = child / "meta.json"
+                if not meta_path.exists():
+                    continue
+                try:
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    if isinstance(meta, dict):
+                        pid = slugify_persona_id(meta.get("id") or child.name)
+                        meta["id"] = pid
+                        meta["addon_meta"] = _extract_addon_meta(meta)
+                        personas[pid] = meta
+                except Exception:
+                    continue
+            base["personas"] = personas
+            if personas and base.get("default_persona") not in personas:
+                base["default_persona"] = next(iter(personas.keys()))
+            return base
+
+        # Fallback to legacy personas.json
+        try:
+            if self.personas_path.exists():
+                loaded = json.loads(self.personas_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    base.update(loaded)
+                    return base
+        except Exception:
+            pass
+
+        base["personas"] = {
+            "assistant": {
+                "id": "assistant",
+                "display_name": "Assistant",
+                "aliases": ["assistant", "default"],
+                "addon_meta": {},
+            }
+        }
+        return base
+
+    @property
+    def default_persona(self) -> str:
+        self.reload()
+        env_default = os.environ.get("LOCI_DEFAULT_PERSONA", "").strip()
+        if env_default:
+            return self.resolve_persona_id(env_default)
+        return str(self.data.get("default_persona") or "assistant")
+
+    @property
+    def shared_scope(self) -> str:
+        self.reload()
+        return str(self.data.get("shared_scope") or "shared")
+
+    def resolve_persona_id(self, value: Optional[str]) -> str:
+        self.reload()
+        if not value or not str(value).strip():
+            env_default = os.environ.get("LOCI_DEFAULT_PERSONA", "").strip()
+            if env_default:
+                value = env_default
+            else:
+                return str(self.data.get("default_persona") or "assistant")
+        raw = str(value).strip()
+        stripped = raw[8:].strip() if raw.lower().startswith("persona:") else raw
+        norm = _normalize_key(stripped)
+        shared = str(self.data.get("shared_scope") or "shared")
+        if norm in ("shared", "common", "public"):
+            return shared
+
+        personas = self.data.get("personas") or {}
+        for pid, meta in personas.items():
+            if _normalize_key(pid) == norm:
+                return pid
+            if isinstance(meta, dict):
+                disp = meta.get("display_name")
+                if disp and _normalize_key(disp) == norm:
+                    return pid
+                for alias in meta.get("aliases") or []:
+                    if _normalize_key(alias) == norm:
+                        return pid
+                # Match any addon-specific export key dynamically
+                addon_meta = _extract_addon_meta(meta)
+                for vals in addon_meta.values():
+                    for kname in ("export_key", "key", "name"):
+                        val = vals.get(kname)
+                        if val and _normalize_key(val) == norm:
+                            return pid
+
+        return slugify_persona_id(stripped)
+
+    def display_name_for(self, persona_or_scope: Optional[str]) -> str:
+        self.reload()
+        scope = self.to_scope(persona_or_scope)
+        if scope == self.shared_scope:
+            return "공용 프로필"
+        pid = scope[8:] if scope.startswith("persona:") else scope
+        meta = (self.data.get("personas") or {}).get(pid)
+        if isinstance(meta, dict) and meta.get("display_name"):
+            return str(meta["display_name"])
+        return pid
+
+    def to_scope(self, persona_or_scope: Optional[str]) -> str:
+        self.reload()
+        raw = str(persona_or_scope or "").strip()
+        if not raw:
+            return f"persona:{self.default_persona}"
+        if raw.lower() in ("shared", "common", "public"):
+            return self.shared_scope
+        pid = self.resolve_persona_id(raw)
+        return self.shared_scope if pid == self.shared_scope else f"persona:{pid}"
+
+    def allowed_scopes(self, persona: Optional[str], scope_mode: str = "default") -> List[str]:
+        self.reload()
+        pid = self.resolve_persona_id(persona)
+        if pid == self.shared_scope or scope_mode == "shared":
+            return [self.shared_scope]
+        p_scope = f"persona:{pid}"
+        if scope_mode == "private":
+            return [p_scope]
+        return [self.shared_scope, p_scope]
+
+    def list_personas(self) -> Dict[str, Dict[str, Any]]:
+        self.reload()
+        personas = self.data.get("personas") or {}
+        return {k: dict(v) for k, v in personas.items() if isinstance(v, dict)}
+
+
+class PersonaStore:
+    """App-neutral CRUD & prompt-layer manager for the `personas/` SSOT directory."""
+
+    def __init__(self, personas_dir: Path | str = DEFAULT_PERSONAS_DIR) -> None:
+        self.personas_dir = Path(personas_dir)
+        self.config_path = self.personas_dir / "config.json"
+
+    def ensure_initialized(self, *, bootstrap_example: bool = True) -> None:
+        self.personas_dir.mkdir(parents=True, exist_ok=True)
+        if not self.config_path.exists():
+            example_dir = self.personas_dir.parent / "personas.example"
+            if bootstrap_example and not self.list_ids() and example_dir.is_dir():
+                self._bootstrap_from_example(example_dir)
+                if self.config_path.exists():
+                    return
+            _atomic_write_json(
+                self.config_path,
+                {
+                    "version": 3,
+                    "default_persona": "assistant",
+                    "shared_scope": "shared",
+                    "addons": {},
+                },
+            )
+
+    def _bootstrap_from_example(self, example_dir: Path) -> None:
+        """Seeds a brand-new empty personas/ folder from personas.example/ on first run."""
+        ex_cfg = example_dir / "config.json"
+        if ex_cfg.is_file():
+            try:
+                loaded = json.loads(ex_cfg.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    _atomic_write_json(self.config_path, _normalize_config(loaded))
+            except Exception:
+                pass
+        for child in sorted(example_dir.iterdir()):
+            if not child.is_dir() or child.name.startswith("."):
+                continue
+            if not (child / "meta.json").is_file():
+                continue
+            dest = self.personas_dir / child.name
+            if not dest.exists():
+                shutil.copytree(child, dest)
+
+    def load_config(self) -> Dict[str, Any]:
+        if self.config_path.exists():
+            try:
+                loaded = json.loads(self.config_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    return _normalize_config(loaded)
+            except Exception:
+                pass
+        return _normalize_config({})
+
+    def save_config(self, cfg: Dict[str, Any]) -> Dict[str, Any]:
+        self.personas_dir.mkdir(parents=True, exist_ok=True)
+        normalized = _normalize_config(cfg)
+        _atomic_write_json(self.config_path, normalized)
+        return normalized
+
+    def get_addon_config(self, addon_id: str) -> Dict[str, Any]:
+        cfg = self.load_config()
+        val = (cfg.get("addons") or {}).get(addon_id)
+        return dict(val) if isinstance(val, dict) else {}
+
+    def set_addon_config(self, addon_id: str, values: Dict[str, Any]) -> Dict[str, Any]:
+        cfg = self.load_config()
+        cfg.setdefault("addons", {})[addon_id] = dict(values)
+        self.save_config(cfg)
+        return dict(values)
+
+    def set_default_persona(self, persona_id: str) -> str:
+        pid = slugify_persona_id(persona_id)
+        cfg = self.load_config()
+        cfg["default_persona"] = pid
+        self.save_config(cfg)
+        return pid
+
+    def persona_dir(self, persona_id: str) -> Path:
+        return self.personas_dir / slugify_persona_id(persona_id)
+
+    def list_ids(self) -> List[str]:
+        if not self.personas_dir.is_dir():
+            return []
+        ids: List[str] = []
+        for child in sorted(self.personas_dir.iterdir()):
+            if child.is_dir() and not child.name.startswith(".") and (child / "meta.json").exists():
+                ids.append(child.name)
+        return ids
+
+    def get_persona(self, persona_id: str) -> Optional[Dict[str, Any]]:
+        pid = slugify_persona_id(persona_id)
+        pdir = self.persona_dir(pid)
+        meta_path = pdir / "meta.json"
+        if not meta_path.exists():
+            return None
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        prompt_path = pdir / "prompt.md"
+        prompt = prompt_path.read_text(encoding="utf-8") if prompt_path.exists() else ""
+
+        addons_prompts: Dict[str, str] = {}
+        addons_dir = pdir / "addons"
+        if addons_dir.is_dir():
+            for af in sorted(addons_dir.glob("*.md")):
+                addons_prompts[af.stem] = af.read_text(encoding="utf-8")
+
+        return {
+            "id": pid,
+            "display_name": str(meta.get("display_name") or pid),
+            "aliases": list(meta.get("aliases") or [pid]),
+            "description": str(meta.get("description") or ""),
+            "l0_summary": str(meta.get("l0_summary") or ""),
+            "targets": list(meta.get("targets") or ["loci_db"]),
+            "addon_meta": _extract_addon_meta(meta),
+            "prompt": prompt,
+            "addons": addons_prompts,
+        }
+
+    def list_all(self) -> List[Dict[str, Any]]:
+        items: List[Dict[str, Any]] = []
+        for pid in self.list_ids():
+            p = self.get_persona(pid)
+            if p is not None:
+                items.append(p)
+        return items
+
+    def save_persona(
+        self,
+        *,
+        persona_id: str,
+        display_name: str,
+        prompt: str = "",
+        aliases: Optional[List[str]] = None,
+        description: str = "",
+        l0_summary: str = "",
+        targets: Optional[List[str]] = None,
+        addon_meta: Optional[Dict[str, Dict[str, Any]]] = None,
+        addons: Optional[Dict[str, str]] = None,
+    ) -> Dict[str, Any]:
+        self.ensure_initialized()
+        pid = slugify_persona_id(persona_id)
+        pdir = self.persona_dir(pid)
+        pdir.mkdir(parents=True, exist_ok=True)
+
+        existing = self.get_persona(pid)
+        clean_name = str(display_name or pid).strip() or pid
+
+        merged_addon_meta: Dict[str, Dict[str, Any]] = dict((existing or {}).get("addon_meta") or {})
+        if addon_meta is not None:
+            for aid, vals in addon_meta.items():
+                if isinstance(vals, dict):
+                    cleaned_vals = {k: str(v).strip() for k, v in vals.items() if str(v or "").strip()}
+                    if cleaned_vals:
+                        merged_addon_meta[str(aid)] = cleaned_vals
+                    else:
+                        merged_addon_meta.pop(str(aid), None)
+
+        alias_pool: List[str] = [pid, clean_name]
+        for vals in merged_addon_meta.values():
+            for kname in ("export_key", "key"):
+                if vals.get(kname):
+                    alias_pool.append(str(vals[kname]))
+        if aliases:
+            alias_pool.extend(str(a).strip() for a in aliases if str(a).strip())
+
+        dedup_aliases: List[str] = []
+        seen = set()
+        for a in alias_pool:
+            key = _normalize_key(a)
+            if key and key not in seen:
+                seen.add(key)
+                dedup_aliases.append(a)
+
+        clean_targets = list(
+            dict.fromkeys(targets if targets is not None else ((existing or {}).get("targets") or ["loci_db"]))
+        )
+        if "loci_db" not in clean_targets:
+            clean_targets.insert(0, "loci_db")
+
+        meta = {
+            "id": pid,
+            "display_name": clean_name,
+            "aliases": dedup_aliases,
+            "description": str(description or "").strip(),
+            "l0_summary": str(l0_summary or "").strip(),
+            "targets": clean_targets,
+            "addon_meta": merged_addon_meta,
+        }
+        _atomic_write_json(pdir / "meta.json", meta)
+        _atomic_write_text(pdir / "prompt.md", str(prompt or "").rstrip() + ("\n" if str(prompt or "").strip() else ""))
+
+        if addons is not None:
+            addons_dir = pdir / "addons"
+            addons_dir.mkdir(parents=True, exist_ok=True)
+            for app_name, content in addons.items():
+                app_slug = slugify_persona_id(app_name)
+                addon_file = addons_dir / f"{app_slug}.md"
+                text = str(content or "").strip()
+                if text:
+                    _atomic_write_text(addon_file, text + "\n")
+                elif addon_file.exists():
+                    addon_file.unlink()
+
+        return self.get_persona(pid) or meta
+
+    def delete_persona(self, persona_id: str) -> bool:
+        pid = slugify_persona_id(persona_id)
+        pdir = self.persona_dir(pid)
+        if not pdir.is_dir():
+            return False
+        shutil.rmtree(pdir)
+        cfg = self.load_config()
+        if cfg.get("default_persona") == pid:
+            remaining = self.list_ids()
+            cfg["default_persona"] = remaining[0] if remaining else "assistant"
+            self.save_config(cfg)
+        return True
+
+    def compose_prompt(self, persona_id: str, addon_id: Optional[str] = None) -> str:
+        """Composes core prompt.md + optional addon-specific prompt layer."""
+        record = self.get_persona(persona_id)
+        if not record:
+            raise ValueError(f"Persona '{persona_id}' not found")
+        parts: List[str] = []
+        core = record["prompt"].strip()
+        if core:
+            parts.append(core)
+        if addon_id:
+            app_key = slugify_persona_id(addon_id)
+            addon = (record.get("addons") or {}).get(app_key, "").strip()
+            if addon:
+                parts.append(addon)
+        return "\n\n".join(parts)

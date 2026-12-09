@@ -1,0 +1,468 @@
+"""Token-efficient CLI adapter for Method of Loci memory & persona hub."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+from typing import Any, List, Optional
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from loci import (
+    DEFAULT_ADDONS_DIR,
+    DEFAULT_DB_PATH,
+    DEFAULT_PERSONAS_DIR,
+    MemoryPalace,
+    PersonaStore,
+    PersonaSyncEngine,
+)
+
+
+def _configure_stdio() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8")
+            except Exception:
+                pass
+
+
+def _print_result(data: Any, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=2))
+        return
+    if isinstance(data, str):
+        print(data)
+        return
+    print(json.dumps(data, ensure_ascii=False))
+
+
+def _format_drawers_compact(rows: List[dict]) -> str:
+    if not rows:
+        return "(no matching memories)"
+    lines = []
+    for r in rows:
+        sc = "S" if r["scope"] == "shared" else "P"
+        pin = "*" if r.get("pinned") else ""
+        header = f"#{r['id']}[{sc}{pin}|{r['wing']}/{r['room']}|{r['hall']}|imp={r['importance']}|by={r['author']}] {r['title']}"
+        if r.get("tags"):
+            header += f" ({r['tags']})"
+        lines.append(header)
+        if r.get("body"):
+            lines.append(f"  {r['body']}")
+    return "\n".join(lines)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="loci", description="Method of Loci memory & persona CLI")
+    p.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to palace.db")
+    p.add_argument("--personas-dir", default=str(DEFAULT_PERSONAS_DIR), help="Path to personas SSOT dir")
+    p.add_argument("--addons-dir", default=str(DEFAULT_ADDONS_DIR), help="Path to addons plugin dir")
+    p.add_argument("--persona", "-p", default=None, help="Active persona id or alias (default: registry default)")
+    p.add_argument("--json", action="store_true", help="Output raw JSON")
+
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s_wake = sub.add_parser("wakeup", help="Load compact L0+L1 memory bundle")
+    s_wake.add_argument("--max-chars", type=int, default=1400)
+    s_wake.add_argument("--max-highlights", type=int, default=12)
+    s_wake.add_argument("--lounge-limit", type=int, default=3)
+    s_wake.add_argument("--no-map", action="store_true")
+
+    s_map = sub.add_parser("map", help="Show wing/room structure counts")
+    s_map.add_argument("--scope-mode", choices=["default", "private", "shared"], default="default")
+
+    s_room = sub.add_parser("room", help="List drawers inside a wing/room (L2)")
+    s_room.add_argument("--wing", default=None)
+    s_room.add_argument("--room", default=None)
+    s_room.add_argument("--scope-mode", choices=["default", "private", "shared"], default="default")
+    s_room.add_argument("--limit", type=int, default=15)
+    s_room.add_argument("--with-body", action="store_true")
+
+    s_recall = sub.add_parser("recall", help="Hybrid FTS5+LIKE search (L3)")
+    s_recall.add_argument("query", nargs="?", default="")
+    s_recall.add_argument("--wing", default=None)
+    s_recall.add_argument("--room", default=None)
+    s_recall.add_argument("--hall", default=None)
+    s_recall.add_argument("--scope-mode", choices=["default", "private", "shared"], default="default")
+    s_recall.add_argument("--limit", type=int, default=5)
+    s_recall.add_argument("--max-body-chars", type=int, default=280)
+
+    s_get = sub.add_parser("get", help="Read full drawer body by ID")
+    s_get.add_argument("id", type=int)
+
+    s_rem = sub.add_parser("remember", help="Store a memory drawer")
+    s_rem.add_argument("--title", "-t", required=True)
+    s_rem.add_argument("--body", "-b", default="")
+    s_rem.add_argument("--scope", default=None, help="Explicit scope: shared or persona:<id>")
+    s_rem.add_argument("--wing", default="general")
+    s_rem.add_argument("--room", default="notes")
+    s_rem.add_argument("--hall", default="fact")
+    s_rem.add_argument("--author", default=None)
+    s_rem.add_argument("--source-app", default="cli")
+    s_rem.add_argument("--tags", default="")
+    s_rem.add_argument("--importance", "-i", type=int, default=3)
+    s_rem.add_argument("--pinned", action="store_true")
+    s_rem.add_argument("--no-dedupe", action="store_true")
+
+    s_lounge = sub.add_parser("lounge", help="Post to shared multi-persona lounge")
+    s_lounge.add_argument("body")
+    s_lounge.add_argument("--channel", default="main")
+    s_lounge.add_argument("--author", default=None)
+    s_lounge.add_argument("--title", default=None)
+    s_lounge.add_argument("--tags", default="")
+    s_lounge.add_argument("--source-app", default="cli")
+    s_lounge.add_argument("--importance", type=int, default=2)
+
+    s_sup = sub.add_parser("supersede", help="Supersede an outdated drawer with a new fact")
+    s_sup.add_argument("old_id", type=int)
+    s_sup.add_argument("--title", default=None)
+    s_sup.add_argument("--body", required=True)
+    s_sup.add_argument("--tags", default=None)
+    s_sup.add_argument("--importance", type=int, default=None)
+    s_sup.add_argument("--pinned", action="store_true", default=None)
+
+    s_arch = sub.add_parser("archive", help="Archive or delete a drawer")
+    s_arch.add_argument("id", type=int)
+    s_arch.add_argument("--delete", action="store_true")
+
+    s_id = sub.add_parser("identity", help="Set or view L0 identity summary")
+    s_id.add_argument("--scope", default=None)
+    s_id.add_argument("--display-name", default=None)
+    s_id.add_argument("--set", dest="summary", default=None)
+
+    sub.add_parser("stats", help="Show DB size and compression stats")
+    sub.add_parser("compact", help="Checkpoint WAL and VACUUM database")
+
+    # Persona SSOT & Dynamic Addon Sync management commands
+    s_per = sub.add_parser("persona", help="Manage unified SSOT personas & installed addons")
+    psub = s_per.add_subparsers(dest="pcmd", required=True)
+
+    psub.add_parser("addons", help="List installed external app addons discovered under addons/")
+    psub.add_parser("list", help="List all SSOT personas")
+
+    p_show = psub.add_parser("show", help="Show details of a persona")
+    p_show.add_argument("id")
+    p_show.add_argument("--target", default=None, help="Compose prompt for an installed addon id")
+
+    p_save = psub.add_parser("save", help="Create or update a persona")
+    p_save.add_argument("id")
+    p_save.add_argument("--name", required=True)
+    p_save.add_argument("--aliases", default="")
+    p_save.add_argument("--description", default="")
+    p_save.add_argument("--l0", default="")
+    p_save.add_argument("--prompt", default="")
+    p_save.add_argument("--prompt-file", default=None)
+    p_save.add_argument("--targets", default=None, help="Comma-separated sync targets (default: loci_db + existing)")
+    p_save.add_argument("--addon-meta", default=None, help="JSON object of per-addon metadata, e.g. '{\"app\":{\"export_key\":\"X\"}}'")
+
+    p_del = psub.add_parser("delete", help="Delete a persona from SSOT")
+    p_del.add_argument("id")
+
+    p_def = psub.add_parser("set-default", help="Set default persona ID")
+    p_def.add_argument("id")
+
+    p_sw = psub.add_parser("switch", help="Hotswap default persona and sync all installed addons immediately")
+    p_sw.add_argument("id")
+
+    p_sync = psub.add_parser("sync", help="Sync SSOT personas to loci_db and installed addons")
+    p_sync.add_argument("--targets", default="", help="Comma-separated subset of target/addon IDs")
+
+    p_imp = psub.add_parser("import", help="Import personas from an import-capable addon into SSOT")
+    p_imp.add_argument("addon_id", help="Installed addon id that supports import")
+    p_imp.add_argument("--source", default=None, help="Optional source file/path override")
+    p_imp.add_argument("--keep-existing", action="store_true", help="Keep existing prompt.md contents")
+
+    return p
+
+
+def _handle_persona_cmd(args: argparse.Namespace) -> int:
+    store = PersonaStore(args.personas_dir)
+    engine = PersonaSyncEngine(
+        personas_dir=args.personas_dir,
+        db_path=args.db,
+        addons_dir=args.addons_dir,
+    )
+
+    if args.pcmd == "addons":
+        addons = engine.get_addons()
+        rows = [
+            {
+                "id": a.id,
+                "display_name": a.display_name,
+                "description": a.description,
+                "opt_in_per_persona": a.opt_in_per_persona,
+                "supports_import": a.supports_import,
+                "supports_hotswap": a.supports_hotswap,
+            }
+            for a in addons.values()
+        ]
+        if args.json:
+            _print_result(rows, True)
+        else:
+            if not rows:
+                print("(no addons installed)")
+            for row in rows:
+                caps = []
+                if row["supports_hotswap"]:
+                    caps.append("hotswap")
+                if row["supports_import"]:
+                    caps.append("import")
+                if row["opt_in_per_persona"]:
+                    caps.append("opt-in")
+                cap_str = ",".join(caps) or "sync"
+                print(f"- {row['id']:<16} {row['display_name']:<16} [{cap_str}] {row['description']}")
+        return 0
+
+    if args.pcmd == "list":
+        cfg = store.load_config()
+        default_id = cfg.get("default_persona")
+        items = store.list_all()
+        if args.json:
+            _print_result({"default_persona": default_id, "personas": items}, True)
+        else:
+            if not items:
+                print("(no SSOT personas configured)")
+            for item in items:
+                star = "*" if item["id"] == default_id else " "
+                tg = ",".join(item.get("targets") or [])
+                print(f"{star} {item['id']:<16} {item['display_name']:<14} [{tg}] (prompt={len(item['prompt'])} chars)")
+        return 0
+
+    if args.pcmd == "show":
+        item = store.get_persona(args.id)
+        if not item:
+            print(f"Persona '{args.id}' not found.", file=sys.stderr)
+            return 1
+        if args.target:
+            composed = engine.compose_for_addon(args.id, args.target)
+            _print_result(
+                {"id": item["id"], "target": args.target, "prompt": composed} if args.json else composed,
+                args.json,
+            )
+            return 0
+        _print_result(item, True)
+        return 0
+
+    if args.pcmd == "save":
+        prompt_text = args.prompt
+        if args.prompt_file:
+            prompt_text = Path(args.prompt_file).read_text(encoding="utf-8")
+        aliases = [x.strip() for x in args.aliases.split(",") if x.strip()]
+        targets = [x.strip() for x in args.targets.split(",") if x.strip()] if args.targets is not None else None
+        addon_meta = None
+        if args.addon_meta:
+            parsed_meta = json.loads(args.addon_meta)
+            if not isinstance(parsed_meta, dict):
+                print("--addon-meta must be a JSON object.", file=sys.stderr)
+                return 1
+            addon_meta = parsed_meta
+        saved = store.save_persona(
+            persona_id=args.id,
+            display_name=args.name,
+            aliases=aliases,
+            description=args.description,
+            l0_summary=args.l0,
+            prompt=prompt_text,
+            targets=targets,
+            addon_meta=addon_meta,
+        )
+        _print_result(saved if args.json else f"saved persona:{saved['id']} ({saved['display_name']})", args.json)
+        return 0
+
+    if args.pcmd == "delete":
+        ok = store.delete_persona(args.id)
+        _print_result({"ok": ok, "id": args.id}, args.json)
+        return 0 if ok else 1
+
+    if args.pcmd == "set-default":
+        pid = store.set_default_persona(args.id)
+        _print_result({"default_persona": pid}, args.json)
+        return 0
+
+    if args.pcmd == "switch":
+        if not store.get_persona(args.id):
+            print(f"Persona '{args.id}' not found.", file=sys.stderr)
+            return 1
+        pid = store.set_default_persona(args.id)
+        res = engine.sync_all()
+        _print_result({"switched_to": pid, "sync": res}, True)
+        return 0 if res.get("ok") else 1
+
+    if args.pcmd == "sync":
+        only = [x.strip() for x in args.targets.split(",") if x.strip()] or None
+        res = engine.sync_all(only_targets=only)
+        _print_result(res, True)
+        return 0 if res.get("ok") else 1
+
+    if args.pcmd == "import":
+        try:
+            res = engine.import_from_addon(
+                args.addon_id,
+                source_override=args.source,
+                overwrite_existing_prompts=not args.keep_existing,
+            )
+        except Exception as exc:
+            print(f"Import failed: {exc}", file=sys.stderr)
+            return 1
+        _print_result(res, True)
+        return 0
+
+    return 0
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    _configure_stdio()
+    args = build_parser().parse_args(argv)
+
+    if args.cmd == "persona":
+        return _handle_persona_cmd(args)
+
+    with MemoryPalace(db_path=args.db, personas_dir=args.personas_dir) as palace:
+        if args.cmd == "wakeup":
+            res = palace.wakeup(
+                persona=args.persona,
+                max_chars=args.max_chars,
+                max_highlights=args.max_highlights,
+                lounge_limit=args.lounge_limit,
+                include_map=not args.no_map,
+            )
+            _print_result(res if args.json else res["text"], args.json)
+            return 0
+
+        if args.cmd == "map":
+            rows = palace.map_palace(persona=args.persona, scope_mode=args.scope_mode)
+            if args.json:
+                _print_result(rows, True)
+            else:
+                if not rows:
+                    print("(palace empty)")
+                else:
+                    for r in rows:
+                        sc = "S" if r["scope"] == "shared" else "P"
+                        print(f"[{sc}] {r['wing']}/{r['room']} : {r['count']}")
+            return 0
+
+        if args.cmd == "room":
+            rows = palace.list_room(
+                persona=args.persona,
+                wing=args.wing,
+                room=args.room,
+                scope_mode=args.scope_mode,
+                limit=args.limit,
+                include_body=args.with_body,
+            )
+            _print_result(rows if args.json else _format_drawers_compact(rows), args.json)
+            return 0
+
+        if args.cmd == "recall":
+            rows = palace.recall(
+                persona=args.persona,
+                query=args.query,
+                wing=args.wing,
+                room=args.room,
+                hall=args.hall,
+                scope_mode=args.scope_mode,
+                limit=args.limit,
+                max_body_chars=args.max_body_chars,
+            )
+            _print_result(rows if args.json else _format_drawers_compact(rows), args.json)
+            return 0
+
+        if args.cmd == "get":
+            row = palace.get_drawer(args.id, persona=args.persona)
+            if not row:
+                print(f"Drawer #{args.id} not found or access denied.", file=sys.stderr)
+                return 1
+            if args.json:
+                _print_result(row, True)
+            else:
+                print(
+                    f"#{row['id']} [{row['scope']}|{row['wing']}/{row['room']}|{row['hall']}|imp={row['importance']}|by={row['author']}|app={row['source_app']}]\n"
+                    f"TITLE: {row['title']}\n"
+                    f"TAGS: {row['tags']}\n"
+                    f"BODY:\n{row['body']}"
+                )
+            return 0
+
+        if args.cmd == "remember":
+            res = palace.remember(
+                persona=args.persona,
+                scope=args.scope,
+                wing=args.wing,
+                room=args.room,
+                hall=args.hall,
+                author=args.author,
+                source_app=args.source_app,
+                title=args.title,
+                body=args.body,
+                tags=args.tags,
+                importance=args.importance,
+                pinned=args.pinned,
+                dedupe=not args.no_dedupe,
+            )
+            _print_result(res, args.json)
+            return 0
+
+        if args.cmd == "lounge":
+            res = palace.post_lounge(
+                body=args.body,
+                channel=args.channel,
+                author=args.author or args.persona,
+                source_app=args.source_app,
+                title=args.title,
+                tags=args.tags,
+                importance=args.importance,
+            )
+            _print_result(res, args.json)
+            return 0
+
+        if args.cmd == "supersede":
+            res = palace.supersede(
+                old_id=args.old_id,
+                persona=args.persona,
+                title=args.title,
+                body=args.body,
+                tags=args.tags,
+                importance=args.importance,
+                pinned=args.pinned,
+            )
+            _print_result(res, args.json)
+            return 0
+
+        if args.cmd == "archive":
+            res = palace.archive(args.id, persona=args.persona, hard_delete=args.delete)
+            _print_result(res, args.json)
+            return 0 if res.get("ok") else 1
+
+        if args.cmd == "identity":
+            target = args.scope or args.persona or palace.registry.default_persona
+            if args.summary is not None:
+                res = palace.set_identity(
+                    args.summary,
+                    scope=args.scope,
+                    persona=args.persona,
+                    display_name=args.display_name,
+                )
+            else:
+                res = palace.get_identity(target) or {"scope": target, "summary": ""}
+            _print_result(res, args.json)
+            return 0
+
+        if args.cmd == "stats":
+            _print_result(palace.stats(), True)
+            return 0
+
+        if args.cmd == "compact":
+            _print_result(palace.compact(), True)
+            return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,10 @@
+{
+  "version": 3,
+  "default_persona": "assistant",
+  "shared_scope": "shared",
+  "addons": {
+    "antigravity": {
+      "slot_plugin": "Persona-Studio"
+    }
+  }
+}

@@ -1,0 +1,397 @@
+"""Zero-dependency JSON-RPC 2.0 stdio MCP server for Method of Loci.
+
+Designed specifically for low-token tiers (e.g., PRO):
+- Exposes only 6 compact tools to minimize system-prompt schema overhead.
+- Supports both standard MCP newline-delimited JSON and Content-Length framed stdio.
+- Uses pure Python stdlib; shares palace.db safely across apps via SQLite WAL.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+from loci import DEFAULT_DB_PATH, MemoryPalace
+
+SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+
+MCP_TOOLS: List[Dict[str, Any]] = [
+    {
+        "name": "loci_wakeup",
+        "description": "Load compact L0 identity, L1 anchor titles, recent shared lounge, and room map (~350 tokens).",
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "persona": {"type": "string", "description": "Active persona id/alias (omit to use default_persona)"},
+                "max_chars": {"type": "integer", "description": "Character budget cap (default: 1400)"},
+            },
+        },
+    },
+    {
+        "name": "loci_recall",
+        "description": "Search memories (L2 room list or L3 hybrid Korean/English query) strictly within shared + active persona scopes.",
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search keywords; omit to list a wing/room"},
+                "persona": {"type": "string", "description": "Active persona id/alias (omit to use default_persona)"},
+                "wing": {"type": "string", "description": "Optional wing filter (e.g., master, coding, projects, lounge)"},
+                "room": {"type": "string", "description": "Optional room filter"},
+                "scope_mode": {"type": "string", "enum": ["default", "private", "shared"]},
+                "limit": {"type": "integer", "description": "Max items (default: 5)"},
+            },
+        },
+    },
+    {
+        "name": "loci_get",
+        "description": "Read the complete uncompressed body and links of a single drawer by numeric ID.",
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "description": "Drawer ID"},
+                "persona": {"type": "string", "description": "Active persona id/alias (omit to use default_persona)"},
+            },
+            "required": ["id"],
+        },
+    },
+    {
+        "name": "loci_remember",
+        "description": "Save a concise distilled memory to shared scope, persona-private scope, or shared lounge.",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "Short 1-line summary (shown in L1/L2)"},
+                "body": {"type": "string", "description": "Compact details (zlib-compressed on disk)"},
+                "persona": {"type": "string", "description": "Active persona id/alias (omit to use default_persona)"},
+                "scope": {"type": "string", "description": "'shared' for common facts/lounge, or omit for persona-private"},
+                "wing": {"type": "string", "description": "Domain wing (master, coding, projects, lounge, private)"},
+                "room": {"type": "string", "description": "Topic room or lounge channel"},
+                "hall": {"type": "string", "enum": ["fact", "preference", "decision", "episode", "chat", "emotion", "rule"]},
+                "author": {"type": "string", "description": "Speaker/author (user, assistant, persona id)"},
+                "tags": {"type": "string", "description": "Comma-separated keywords"},
+                "importance": {"type": "integer", "description": "1-5 (4-5 surface in wakeup)"},
+                "pinned": {"type": "boolean", "description": "Pin in L1 wakeup"},
+            },
+            "required": ["title"],
+        },
+    },
+    {
+        "name": "loci_supersede",
+        "description": "Replace an outdated drawer with an updated fact while preserving temporal history.",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "old_id": {"type": "integer", "description": "ID of drawer to expire"},
+                "title": {"type": "string", "description": "Updated title (optional)"},
+                "body": {"type": "string", "description": "Updated fact content"},
+                "persona": {"type": "string", "description": "Active persona id/alias (omit to use default_persona)"},
+                "tags": {"type": "string", "description": "Updated tags (optional)"},
+                "importance": {"type": "integer", "description": "Updated importance 1-5 (optional)"},
+            },
+            "required": ["old_id", "body"],
+        },
+    },
+    {
+        "name": "loci_identity",
+        "description": "Read or update L0 compact identity summary for shared profile or a persona.",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scope": {"type": "string", "description": "'shared' or persona id/alias"},
+                "summary": {"type": "string", "description": "New compact L0 summary; omit to read current"},
+            },
+            "required": ["scope"],
+        },
+    },
+]
+
+
+def _format_recall_compact(rows: List[Dict[str, Any]]) -> str:
+    if not rows:
+        return "(no matching memories)"
+    lines: List[str] = []
+    for r in rows:
+        sc = "S" if r["scope"] == "shared" else "P"
+        pin = "*" if r.get("pinned") else ""
+        head = f"#{r['id']}[{sc}{pin}|{r['wing']}/{r['room']}|{r['hall']}|imp={r['importance']}|by={r['author']}] {r['title']}"
+        if r.get("tags"):
+            head += f" ({r['tags']})"
+        lines.append(head)
+        if r.get("body"):
+            lines.append(f"  {r['body']}")
+    return "\n".join(lines)
+
+
+class LociMCPServer:
+    """Stateless-per-call handler backed by a single WAL SQLite MemoryPalace."""
+
+    def __init__(
+        self,
+        db_path: Path | str = DEFAULT_DB_PATH,
+        default_persona: Optional[str] = None,
+        personas_dir: Optional[Path | str] = None,
+    ) -> None:
+        self.db_path = str(db_path)
+        self.default_persona = default_persona
+        self.palace = MemoryPalace(db_path=self.db_path, personas_dir=personas_dir)
+
+    def close(self) -> None:
+        self.palace.close()
+
+    def call_tool(self, name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
+        args = args or {}
+        persona = args.get("persona") or self.default_persona or self.palace.registry.default_persona
+
+        try:
+            if name == "loci_wakeup":
+                res = self.palace.wakeup(
+                    persona=persona,
+                    max_chars=int(args.get("max_chars") or 1400),
+                )
+                return res["text"], False
+
+            if name == "loci_recall":
+                rows = self.palace.recall(
+                    persona=persona,
+                    query=str(args.get("query") or ""),
+                    wing=args.get("wing"),
+                    room=args.get("room"),
+                    scope_mode=str(args.get("scope_mode") or "default"),
+                    limit=int(args.get("limit") or 5),
+                )
+                return _format_recall_compact(rows), False
+
+            if name == "loci_get":
+                drawer_id = int(args["id"])
+                row = self.palace.get_drawer(drawer_id, persona=persona)
+                if not row:
+                    return f"Drawer #{drawer_id} not found or access denied for persona={persona}.", True
+                text = (
+                    f"#{row['id']} [{row['scope']}|{row['wing']}/{row['room']}|{row['hall']}|imp={row['importance']}|by={row['author']}|app={row['source_app']}]\n"
+                    f"TITLE: {row['title']}\n"
+                    f"TAGS: {row['tags']}\n"
+                    f"BODY:\n{row['body']}"
+                )
+                if row.get("relations"):
+                    rels = ", ".join(f"{x['from_id']}-{x['rel_type']}->{x['to_id']}" for x in row["relations"])
+                    text += f"\nRELATIONS: {rels}"
+                return text, False
+
+            if name == "loci_remember":
+                wing = str(args.get("wing") or "general")
+                room = str(args.get("room") or "notes")
+                scope = args.get("scope")
+                if wing == "lounge" and not scope:
+                    scope = "shared"
+                res = self.palace.remember(
+                    persona=persona,
+                    scope=scope,
+                    wing=wing,
+                    room=room,
+                    hall=str(args.get("hall") or ("chat" if wing == "lounge" else "fact")),
+                    author=args.get("author"),
+                    source_app="antigravity",
+                    title=str(args["title"]),
+                    body=str(args.get("body") or ""),
+                    tags=args.get("tags") or "",
+                    importance=int(args.get("importance") or 3),
+                    pinned=bool(args.get("pinned", False)),
+                )
+                return (
+                    f"{res['action']} #{res['id']} [{res['scope']}|{res['wing']}/{res['room']}] {res['title']}",
+                    False,
+                )
+
+            if name == "loci_supersede":
+                res = self.palace.supersede(
+                    old_id=int(args["old_id"]),
+                    persona=persona,
+                    title=args.get("title"),
+                    body=str(args.get("body") or ""),
+                    tags=args.get("tags"),
+                    importance=args.get("importance"),
+                    source_app="antigravity",
+                )
+                return (
+                    f"superseded #{res['old_id']} -> #{res['new_id']} [{res['scope']}|{res['wing']}/{res['room']}] {res['title']}",
+                    False,
+                )
+
+            if name == "loci_identity":
+                scope = str(args["scope"])
+                summary = args.get("summary")
+                if summary is not None:
+                    res = self.palace.set_identity(str(summary), scope=scope)
+                    return f"updated L0[{res['scope']}]: {res['summary']}", False
+                cur = self.palace.get_identity(scope)
+                if not cur:
+                    return f"L0[{scope}] is empty.", False
+                return f"L0[{cur['scope']}]: {cur['summary']}", False
+
+            return f"Unknown tool: {name}", True
+        except Exception as exc:
+            return f"Error in {name}: {exc}", True
+
+    def handle_request(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        method = msg.get("method")
+        req_id = msg.get("id")
+        params = msg.get("params") or {}
+
+        # Notifications have no id and expect no response.
+        if req_id is None:
+            return None
+
+        if method == "initialize":
+            req_ver = str(params.get("protocolVersion") or SUPPORTED_PROTOCOLS[0])
+            ver = req_ver if req_ver in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": ver,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "method-of-loci", "version": "1.0.0"},
+                    "instructions": (
+                        "Call loci_wakeup once at session start for compact L0+L1 memory. "
+                        "Use loci_recall on demand and loci_remember only for distilled durable facts."
+                    ),
+                },
+            }
+
+        if method == "ping":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+        if method == "tools/list":
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": MCP_TOOLS}}
+
+        if method == "tools/call":
+            tool_name = str(params.get("name") or "")
+            tool_args = params.get("arguments") or {}
+            text, is_error = self.call_tool(tool_name, tool_args)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": text}],
+                    "isError": is_error,
+                },
+            }
+
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "error": {"code": -32601, "message": f"Method not found: {method}"},
+        }
+
+
+def _read_message(stdin_buf) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Reads either Content-Length framed or newline-delimited JSON-RPC message."""
+    while True:
+        raw_line = stdin_buf.readline()
+        if not raw_line:
+            return None, "ndjson"
+        stripped = raw_line.strip()
+        if not stripped:
+            continue
+
+        lower = stripped.lower()
+        if lower.startswith(b"content-length:"):
+            length = int(stripped.split(b":", 1)[1].strip())
+            while True:
+                hdr = stdin_buf.readline()
+                if not hdr or hdr in (b"\r\n", b"\n"):
+                    break
+            body = stdin_buf.read(length)
+            if not body:
+                return None, "content-length"
+            return json.loads(body.decode("utf-8")), "content-length"
+
+        return json.loads(stripped.decode("utf-8")), "ndjson"
+
+
+def _write_message(stdout_buf, payload: Dict[str, Any], framing: str) -> None:
+    encoded = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if framing == "content-length":
+        header = f"Content-Length: {len(encoded)}\r\n\r\n".encode("ascii")
+        stdout_buf.write(header + encoded)
+    else:
+        stdout_buf.write(encoded + b"\n")
+    stdout_buf.flush()
+
+
+def serve_stdio(db_path: Path | str = DEFAULT_DB_PATH, default_persona: Optional[str] = None) -> None:
+    server = LociMCPServer(db_path=db_path, default_persona=default_persona)
+    stdin_buf = sys.stdin.buffer
+    stdout_buf = sys.stdout.buffer
+    try:
+        while True:
+            try:
+                msg, framing = _read_message(stdin_buf)
+            except json.JSONDecodeError as exc:
+                sys.stderr.write(f"[loci_mcp] JSON decode error: {exc}\n")
+                sys.stderr.flush()
+                continue
+            if msg is None:
+                break
+            reply = server.handle_request(msg)
+            if reply is not None:
+                _write_message(stdout_buf, reply, framing)
+    finally:
+        server.close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Method of Loci stdio MCP server")
+    parser.add_argument("--db", default=os.environ.get("LOCI_DB_PATH", str(DEFAULT_DB_PATH)))
+    parser.add_argument("--persona", default=os.environ.get("LOCI_DEFAULT_PERSONA") or None)
+    args = parser.parse_args()
+    serve_stdio(db_path=args.db, default_persona=args.persona)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

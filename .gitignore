@@ -1,0 +1,38 @@
+# Local memory database (NEVER commit personal memories)
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.db-journal
+
+# Personal persona SSOT & generated compatibility registry (keep personas.example/ tracked)
+personas/
+personas.json
+
+# Personal/custom app addons (track only official built-in addons and guide)
+addons/*
+!addons/__init__.py
+!addons/README.md
+!addons/antigravity/
+!addons/antigravity/**
+
+# Backups, local promo drafts & error logs
+docs/arca_overview.html
+*.bak
+*_error.log
+
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Environment & local secrets
+.env
+.env.*
+*.local.json
+
+# OS / Editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

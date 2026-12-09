@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" width="960" height="470" role="img" aria-label="Method of Loci CLI wakeup and stats output">
+  <defs>
+    <style>
+      .mono { font-family: 'Cascadia Mono', 'JetBrains Mono', 'SF Mono', Consolas, monospace; font-size: 13px; }
+      .title { font-family: 'Inter', 'Segoe UI', system-ui, sans-serif; font-size: 12px; font-weight: 600; letter-spacing: 0.08em; }
+      .badge { font-family: 'Cascadia Mono', Consolas, monospace; font-size: 11px; font-weight: 600; }
+    </style>
+  </defs>
+
+  <!-- Outer frame -->
+  <rect x="0.5" y="0.5" width="959" height="469" rx="10" fill="#101010" stroke="#3d3a39" stroke-width="1"/>
+
+  <!-- Top terminal header -->
+  <path d="M 1 10 Q 1 1 10 1 L 950 1 Q 959 1 959 10 L 959 40 L 1 40 Z" fill="#1a1a1a"/>
+  <line x1="1" y1="40.5" x2="959" y2="40.5" stroke="#3d3a39" stroke-width="1"/>
+
+  <!-- Window dots -->
+  <circle cx="22" cy="20" r="5" fill="#3d3a39"/>
+  <circle cx="38" cy="20" r="5" fill="#3d3a39"/>
+  <circle cx="54" cy="20" r="5" fill="#00d992"/>
+
+  <text x="74" y="24" fill="#8b949e" class="title">METHOD OF LOCI  //  CLI RUNTIME OUTPUT</text>
+
+  <!-- Token pill -->
+  <rect x="752" y="10" width="188" height="22" rx="11" fill="#101010" stroke="#3d3a39" stroke-width="1"/>
+  <circle cx="766" cy="21" r="3.5" fill="#00d992"/>
+  <text x="776" y="25" fill="#2fd6a1" class="badge">~280 TOKENS · WAL DB</text>
+
+  <!-- Command 1: wakeup -->
+  <text x="24" y="72" class="mono">
+    <tspan fill="#00d992" font-weight="700">PS&gt;</tspan>
+    <tspan fill="#f2f2f2"> py -3 adapters/cli.py wakeup</tspan>
+  </text>
+
+  <text x="24" y="100" fill="#2fd6a1" class="mono" font-weight="700">[LOCI WAKEUP | persona=assistant]</text>
+  <text x="24" y="122" class="mono">
+    <tspan fill="#8b949e">L0[shared]:</tspan>
+    <tspan fill="#f2f2f2"> 실무 개발자 공용 프로필. 무의존성 로컬 도구와 저토큰 워크플로우 선호.</tspan>
+  </text>
+  <text x="24" y="144" class="mono">
+    <tspan fill="#8b949e">L0[assistant]:</tspan>
+    <tspan fill="#f2f2f2"> 간결하고 실용적인 AI 어시스턴트. L0~L3 계층 메모리로 저토큰 운용.</tspan>
+  </text>
+  <text x="24" y="168" fill="#8b949e" class="mono">L1[anchors]:</text>
+  <text x="24" y="190" class="mono">
+    <tspan fill="#00d992">- #1[S*|coding/decisions]</tspan>
+    <tspan fill="#f2f2f2"> Method of Loci v1.0: Pure Python + SQLite WAL + Dynamic Addons</tspan>
+  </text>
+  <text x="24" y="212" class="mono">
+    <tspan fill="#00d992">- #2[S*|master/workflow]</tspan>
+    <tspan fill="#f2f2f2"> Antigravity Single-Slot Hotswap Policy</tspan>
+  </text>
+  <text x="24" y="234" class="mono">
+    <tspan fill="#2fd6a1">- #3[P|private/notes]</tspan>
+    <tspan fill="#f2f2f2"> Persona Scope Isolation Verified</tspan>
+  </text>
+  <text x="24" y="258" fill="#8b949e" class="mono">L1[lounge]:</text>
+  <text x="24" y="280" class="mono">
+    <tspan fill="#00d992">- #4[main|architect]</tspan>
+    <tspan fill="#f2f2f2"> v1.0 Prototype Ready</tspan>
+  </text>
+  <text x="24" y="304" class="mono">
+    <tspan fill="#8b949e">MAP:</tspan>
+    <tspan fill="#bdbdbd"> P:private/notes(1), S:coding/decisions(1), S:lounge/main(1), S:master/workflow(1)</tspan>
+  </text>
+
+  <!-- Dashed separator -->
+  <line x1="24" y1="328" x2="936" y2="328" stroke="#353c4a" stroke-width="1" stroke-dasharray="4 4"/>
+
+  <!-- Command 2: persona addons & stats -->
+  <text x="24" y="356" class="mono">
+    <tspan fill="#00d992" font-weight="700">PS&gt;</tspan>
+    <tspan fill="#f2f2f2"> py -3 adapters/cli.py persona addons</tspan>
+  </text>
+  <text x="24" y="380" class="mono">
+    <tspan fill="#00d992">- antigravity</tspan>
+    <tspan fill="#8b949e">      Antigravity      </tspan>
+    <tspan fill="#2fd6a1">[hotswap]</tspan>
+    <tspan fill="#bdbdbd"> Antigravity 단일 핫스왑 슬롯(rules/AGENTS.md + MCP 자동 번들링)</tspan>
+  </text>
+
+  <text x="24" y="414" class="mono">
+    <tspan fill="#00d992" font-weight="700">PS&gt;</tspan>
+    <tspan fill="#f2f2f2"> py -3 adapters/cli.py stats</tspan>
+  </text>
+  <text x="24" y="438" class="mono">
+    <tspan fill="#8b949e">sqlite:</tspan>
+    <tspan fill="#f2f2f2"> 3.50.4   </tspan>
+    <tspan fill="#8b949e">python:</tspan>
+    <tspan fill="#f2f2f2"> 3.14.5   </tspan>
+    <tspan fill="#8b949e">db_size:</tspan>
+    <tspan fill="#00d992"> 278 KB   </tspan>
+    <tspan fill="#8b949e">scopes:</tspan>
+    <tspan fill="#f2f2f2"> shared(3), persona:assistant(1)</tspan>
+  </text>
+</svg>

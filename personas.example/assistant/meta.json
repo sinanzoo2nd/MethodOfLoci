@@ -1,0 +1,9 @@
+{
+  "id": "assistant",
+  "display_name": "Assistant",
+  "aliases": ["assistant", "default", "어시스턴트"],
+  "description": "범용 AI 어시스턴트 예시 템플릿",
+  "l0_summary": "사용자의 워크스페이스와 장기 기억을 돕는 간결하고 실용적인 AI 어시스턴트.",
+  "targets": ["loci_db"],
+  "addon_meta": {}
+}
