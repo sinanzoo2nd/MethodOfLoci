@@ -120,8 +120,9 @@ py -3 adapters/cli.py wakeup
 py -3 adapters/cli.py remember -t "기억 궁전 첫 가동" -b "외장 해마 구축 완료." --wing private --room episodes --hall episode -i 4
 py -3 adapters/cli.py recall "아키텍처"
 
-# DB 용량 확인 및 정리
+# DB 용량 확인, 건강 진단 및 정리
 py -3 adapters/cli.py stats
+py -3 adapters/cli.py doctor
 py -3 adapters/cli.py compact
 ```
 

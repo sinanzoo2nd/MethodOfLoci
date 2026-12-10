@@ -57,6 +57,37 @@ def _format_drawers_compact(rows: List[dict]) -> str:
     return "\n".join(lines)
 
 
+def _format_doctor_report(rep: dict) -> str:
+    c = rep["counts"]
+    a = rep["l1_anchors"]
+    w = rep["wakeup_budget"]
+    r = rep["rooms"]
+    s = rep["search_hygiene"]
+    st = rep["storage"]
+
+    lines = [
+        f"[LOCI DOCTOR | {rep['grade']} | persona={rep['persona']}]",
+        f"  SQLite integrity : {rep['sqlite_integrity']}",
+        f"  Drawers          : active={c['active_scoped']} (global active={c['active_global']}, superseded={c['superseded_global']}, archived={c['archived_global']})",
+        f"  L1 anchors       : pinned={a['pinned_count']}/{a['max_pinned']} · high_imp={a['high_importance_count']}/{a['max_highlights']} (overflow={a['overflow_count']})",
+        f"  Wakeup budget    : {w['raw_chars']}/{w['max_chars']} chars ({w['usage_pct']}%, ~{w['est_tokens']} tok, truncated={w['truncated']})",
+        f"  Room map         : {r['count']}/{r['max_rooms']} rooms (singleton={r['singleton_count']})",
+        f"  Search hygiene   : untagged={s['untagged_active_count']} · dup_groups={len(s['duplicate_title_groups'])} · body_scan_overflow={s['body_scan_overflow']}",
+        f"  Storage          : {st['db_file_bytes'] / 1024:.1f} KB (compression={st['compression_ratio']}, reclaimable={st['reclaimable_bytes'] / 1024:.1f} KB)",
+    ]
+    findings = rep.get("findings") or []
+    if not findings:
+        lines.append("  Findings         : (none — all checks passed)")
+    else:
+        lines.append("  Findings:")
+        for f in findings:
+            lvl = str(f.get("level", "info")).upper()
+            lines.append(f"    - [{lvl}] {f.get('code')}: {f.get('message')}")
+            if f.get("hint"):
+                lines.append(f"      hint: {f['hint']}")
+    return "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="loci", description="Method of Loci memory & persona CLI")
     p.add_argument("--db", default=str(DEFAULT_DB_PATH), help="Path to palace.db")
@@ -137,6 +168,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("stats", help="Show DB size and compression stats")
     sub.add_parser("compact", help="Checkpoint WAL and VACUUM database")
+
+    s_doc = sub.add_parser("doctor", help="Run read-only memory health & scaling diagnostics")
+    s_doc.add_argument("--max-chars", type=int, default=1400)
+    s_doc.add_argument("--max-highlights", type=int, default=12)
+    s_doc.add_argument("--max-pinned", type=int, default=5)
+    s_doc.add_argument("--max-rooms", type=int, default=20)
+    s_doc.add_argument("--strict", action="store_true", help="Exit non-zero on WARN findings as well as CRITICAL")
 
     # Persona SSOT & Dynamic Addon Sync management commands
     s_per = sub.add_parser("persona", help="Manage unified SSOT personas & installed addons")
@@ -459,6 +497,21 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         if args.cmd == "compact":
             _print_result(palace.compact(), True)
+            return 0
+
+        if args.cmd == "doctor":
+            rep = palace.doctor(
+                persona=args.persona,
+                max_chars=args.max_chars,
+                max_highlights=args.max_highlights,
+                max_pinned=args.max_pinned,
+                max_rooms=args.max_rooms,
+            )
+            _print_result(rep if args.json else _format_doctor_report(rep), args.json)
+            if rep["grade"] == "CRITICAL":
+                return 2
+            if args.strict and rep["grade"] != "HEALTHY":
+                return 1
             return 0
 
     return 0

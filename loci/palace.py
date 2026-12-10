@@ -640,3 +640,291 @@ class MemoryPalace:
 
     def compact(self) -> Dict[str, Any]:
         return self.storage.compact()
+
+    # ------------------------------------------------------------------
+    # Read-Only Health Diagnostics (Scaling & Hygiene Audit)
+    # ------------------------------------------------------------------
+
+    def doctor(
+        self,
+        *,
+        persona: Optional[str] = None,
+        max_chars: int = 1400,
+        max_highlights: int = 12,
+        max_pinned: int = 5,
+        max_rooms: int = 20,
+        body_scan_limit: int = 300,
+    ) -> Dict[str, Any]:
+        """Read-only diagnostics for scaling bottlenecks, search blindspots, and DB integrity."""
+        pid = self.registry.resolve_persona_id(persona)
+        scopes = self.registry.allowed_scopes(pid, "default")
+        placeholders = ",".join("?" for _ in scopes)
+        conn = self.storage.conn
+
+        findings: List[Dict[str, Any]] = []
+
+        # 1. SQLite structural integrity & freelist fragmentation
+        qc_rows = conn.execute("PRAGMA quick_check").fetchall()
+        qc_values = [str(r[0]) for r in qc_rows] if qc_rows else ["unknown"]
+        integrity_ok = qc_values == ["ok"]
+        if not integrity_ok:
+            findings.append(
+                {
+                    "level": "critical",
+                    "code": "sqlite_integrity",
+                    "message": f"SQLite quick_check failed: {', '.join(qc_values[:3])}",
+                    "hint": "DB 파일을 백업한 뒤 복구 또는 재생성을 진행하십시오.",
+                }
+            )
+
+        page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
+        page_count = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        freelist_count = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+        reclaimable_bytes = freelist_count * page_size
+
+        # 2. Global & scoped counts
+        status_rows = conn.execute(
+            "SELECT status, COUNT(*) AS cnt FROM drawers GROUP BY status"
+        ).fetchall()
+        global_counts = {str(r["status"]): int(r["cnt"]) for r in status_rows}
+        total_drawers = sum(global_counts.values())
+        active_global = global_counts.get("active", 0)
+        superseded_global = global_counts.get("superseded", 0)
+        archived_global = global_counts.get("archived", 0)
+        superseded_ratio = round(superseded_global / max(1, total_drawers), 3)
+
+        scoped_active = int(
+            conn.execute(
+                f"SELECT COUNT(*) FROM drawers WHERE scope IN ({placeholders}) AND status = 'active'",
+                scopes,
+            ).fetchone()[0]
+        )
+
+        # 3. L1 anchor density & overflow check
+        anchor_rows = conn.execute(
+            f"""
+            SELECT id, scope, wing, room, title, importance, pinned
+            FROM drawers
+            WHERE scope IN ({placeholders})
+              AND status = 'active'
+              AND wing != 'lounge'
+              AND (pinned = 1 OR importance >= 4)
+            ORDER BY pinned DESC, importance DESC, updated_at DESC
+            """,
+            scopes,
+        ).fetchall()
+        pinned_count = sum(1 for r in anchor_rows if int(r["pinned"]) == 1)
+        high_imp_count = len(anchor_rows)
+        overflow_anchors = [
+            {
+                "id": int(r["id"]),
+                "wing": r["wing"],
+                "room": r["room"],
+                "title": r["title"],
+                "importance": int(r["importance"]),
+            }
+            for r in anchor_rows[max_highlights:]
+        ]
+
+        if pinned_count > max_pinned:
+            findings.append(
+                {
+                    "level": "warn",
+                    "code": "pinned_overload",
+                    "message": f"고정(pinned) 서랍이 {pinned_count}건으로 권장 한도({max_pinned}건)를 초과했습니다.",
+                    "hint": "영구 핵심 3~5건만 pinned로 유지하고 나머지는 중요도 3~4로 낮추십시오.",
+                }
+            )
+        if overflow_anchors:
+            findings.append(
+                {
+                    "level": "warn",
+                    "code": "l1_anchor_overflow",
+                    "message": (
+                        f"고중요도/고정 서랍이 {high_imp_count}건으로 wakeup 앵커 한도({max_highlights}건)를 "
+                        f"{len(overflow_anchors)}건 초과해 일부가 부팅 시 가려집니다."
+                    ),
+                    "hint": "오래된 결정 서랍은 supersede로 갱신하거나 archive로 정리하십시오.",
+                }
+            )
+
+        # 4. Wakeup character/token budget utilization (measure unclipped length)
+        raw_wakeup = self.wakeup(
+            persona=pid,
+            max_chars=1_000_000,
+            max_highlights=max_highlights,
+        )
+        raw_chars = len(raw_wakeup["text"])
+        usage_pct = round((raw_chars / max(1, max_chars)) * 100.0, 1)
+        truncated = raw_chars > max_chars
+        if truncated:
+            findings.append(
+                {
+                    "level": "warn",
+                    "code": "wakeup_truncated",
+                    "message": f"wakeup 출력({raw_chars}자)이 예산 한도({max_chars}자, {usage_pct}%)를 초과해 말미가 잘립니다.",
+                    "hint": "방 지도를 표준 분류로 통합하거나 L1 앵커 제목을 짧게 유지하십시오.",
+                }
+            )
+        elif usage_pct >= 80.0:
+            findings.append(
+                {
+                    "level": "info",
+                    "code": "wakeup_near_budget",
+                    "message": f"wakeup 출력이 예산의 {usage_pct}%({raw_chars}/{max_chars}자)에 도달했습니다.",
+                    "hint": "추가 방 생성을 자제하고 기존 wing/room을 재사용하십시오.",
+                }
+            )
+
+        # 5. Room sprawl check
+        rooms = self.map_palace(persona=pid)
+        room_count = len(rooms)
+        singleton_rooms = [f"{r['wing']}/{r['room']}" for r in rooms if int(r["count"]) == 1]
+        if room_count > max_rooms:
+            findings.append(
+                {
+                    "level": "warn",
+                    "code": "room_sprawl",
+                    "message": f"활성 방(wing/room)이 {room_count}개로 권장 한도({max_rooms}개)를 초과했습니다.",
+                    "hint": "비슷한 주제의 방을 표준 분류(master, coding, projects, private, lounge)로 통합하십시오.",
+                }
+            )
+
+        # 6. Search blindspots (untagged drawers, Pass-3 body scan overflow, near-duplicate titles)
+        untagged_rows = conn.execute(
+            f"""
+            SELECT id, wing, room, title
+            FROM drawers
+            WHERE scope IN ({placeholders})
+              AND status = 'active'
+              AND wing != 'lounge'
+              AND TRIM(COALESCE(tags, '')) = ''
+            ORDER BY importance DESC, updated_at DESC
+            """,
+            scopes,
+        ).fetchall()
+        untagged_count = len(untagged_rows)
+        if untagged_count > 0:
+            sample_ids = ", ".join(f"#{int(r['id'])}" for r in untagged_rows[:5])
+            findings.append(
+                {
+                    "level": "warn" if untagged_count >= 5 else "info",
+                    "code": "untagged_drawers",
+                    "message": f"태그가 비어 있는 활성 서랍이 {untagged_count}건 있습니다 ({sample_ids}).",
+                    "hint": "나중에 동의어/단문 검색 누락을 막으려면 핵심 키워드와 영문 약어를 tags에 함께 저장하십시오.",
+                }
+            )
+
+        if scoped_active > body_scan_limit:
+            findings.append(
+                {
+                    "level": "info",
+                    "code": "body_scan_limit_exceeded",
+                    "message": (
+                        f"활성 서랍({scoped_active}건)이 1~2글자 본문 폴백 스캔 한도({body_scan_limit}건)를 넘었습니다."
+                    ),
+                    "hint": "오래된 서랍의 1~2글자 핵심어가 누락되지 않도록 제목과 tags에 키워드를 명시하십시오.",
+                }
+            )
+
+        # Detect normalized duplicate titles within the same (scope, wing, room)
+        active_titles = conn.execute(
+            f"""
+            SELECT id, scope, wing, room, title
+            FROM drawers
+            WHERE scope IN ({placeholders}) AND status = 'active' AND wing != 'lounge'
+            ORDER BY id ASC
+            """,
+            scopes,
+        ).fetchall()
+        norm_groups: Dict[tuple, List[Dict[str, Any]]] = {}
+        for r in active_titles:
+            norm_t = re.sub(r"\s+", "", str(r["title"] or "").lower())
+            if not norm_t:
+                continue
+            key = (r["scope"], r["wing"], r["room"], norm_t)
+            norm_groups.setdefault(key, []).append({"id": int(r["id"]), "title": r["title"]})
+        duplicate_groups = [grp for grp in norm_groups.values() if len(grp) > 1]
+        if duplicate_groups:
+            findings.append(
+                {
+                    "level": "warn",
+                    "code": "duplicate_titles",
+                    "message": f"같은 방 안에 제목이 사실상 중복된 활성 서랍 그룹이 {len(duplicate_groups)}개 있습니다.",
+                    "hint": "최신 내용만 남기고 구 서랍은 supersede 또는 archive로 정리하십시오.",
+                }
+            )
+
+        # 7. Storage compaction advisory
+        db_stats = self.storage.stats()
+        if freelist_count >= 20 or (total_drawers >= 30 and superseded_ratio >= 0.4):
+            findings.append(
+                {
+                    "level": "info",
+                    "code": "compact_recommended",
+                    "message": (
+                        f"회수 가능 공간 {reclaimable_bytes:,}B (freelist {freelist_count}p) · "
+                        f"superseded 비율 {superseded_ratio * 100:.1f}%입니다."
+                    ),
+                    "hint": "py -3 adapters/cli.py compact 명령으로 WAL 체크포인트 및 VACUUM 정리를 실행하십시오.",
+                }
+            )
+
+        levels = {f["level"] for f in findings}
+        if "critical" in levels:
+            grade = "CRITICAL"
+        elif "warn" in levels:
+            grade = "WARN"
+        else:
+            grade = "HEALTHY"
+
+        return {
+            "grade": grade,
+            "healthy": grade == "HEALTHY",
+            "persona": pid,
+            "scopes": list(scopes),
+            "sqlite_integrity": "ok" if integrity_ok else ", ".join(qc_values),
+            "counts": {
+                "total_global": total_drawers,
+                "active_global": active_global,
+                "superseded_global": superseded_global,
+                "archived_global": archived_global,
+                "active_scoped": scoped_active,
+                "superseded_ratio": superseded_ratio,
+            },
+            "l1_anchors": {
+                "pinned_count": pinned_count,
+                "max_pinned": max_pinned,
+                "high_importance_count": high_imp_count,
+                "max_highlights": max_highlights,
+                "overflow_count": len(overflow_anchors),
+                "overflow_sample": overflow_anchors[:5],
+            },
+            "wakeup_budget": {
+                "raw_chars": raw_chars,
+                "max_chars": max_chars,
+                "usage_pct": usage_pct,
+                "truncated": truncated,
+                "est_tokens": round(raw_chars / 3.5),
+            },
+            "rooms": {
+                "count": room_count,
+                "max_rooms": max_rooms,
+                "singleton_count": len(singleton_rooms),
+            },
+            "search_hygiene": {
+                "untagged_active_count": untagged_count,
+                "untagged_sample_ids": [int(r["id"]) for r in untagged_rows[:5]],
+                "body_scan_limit": body_scan_limit,
+                "body_scan_overflow": scoped_active > body_scan_limit,
+                "duplicate_title_groups": duplicate_groups[:5],
+            },
+            "storage": {
+                "db_file_bytes": db_stats["db_file_bytes"],
+                "compression_ratio": db_stats["compression_ratio"],
+                "page_count": page_count,
+                "freelist_count": freelist_count,
+                "reclaimable_bytes": reclaimable_bytes,
+            },
+            "findings": findings,
+        }

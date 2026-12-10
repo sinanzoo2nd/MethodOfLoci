@@ -279,6 +279,108 @@ class TestMethodOfLoci(unittest.TestCase):
         total = sum(row["count"] for row in stats["breakdown"])
         self.assertEqual(total, 60)
 
+    def test_doctor_healthy_and_scaling_warnings(self) -> None:
+        # 1. Clean state -> HEALTHY
+        self.palace.remember(
+            persona="alpha",
+            wing="master",
+            room="profile",
+            hall="fact",
+            title="클린 핵심 프로필",
+            body="정상 태그가 달린 서랍",
+            tags="profile,core",
+            importance=4,
+            pinned=True,
+        )
+        rep_clean = self.palace.doctor(persona="alpha")
+        self.assertEqual(rep_clean["grade"], "HEALTHY")
+        self.assertTrue(rep_clean["healthy"])
+        self.assertEqual(rep_clean["sqlite_integrity"], "ok")
+        self.assertEqual(rep_clean["findings"], [])
+
+        # 2. Simulate scaling bottlenecks: pinned overload, L1 overflow, room sprawl, untagged, duplicate titles, wakeup truncation
+        for i in range(7):
+            self.palace.remember(
+                persona="alpha",
+                wing="sprawl",
+                room=f"room_{i}",
+                hall="decision",
+                title=f"중요 결정 항목 번호 {i} — 꽤 긴 제목으로 wakeup 예산 테스트",
+                body=f"상세 본문 {i}",
+                tags="" if i < 2 else f"tag{i}",
+                importance=5,
+                pinned=(i < 4),
+            )
+        # Same-room normalized duplicate titles via episode hall (non-dedupe)
+        self.palace.remember(
+            persona="alpha",
+            wing="private",
+            room="episodes",
+            hall="episode",
+            title="중복 에피소드 제목",
+            body="첫 번째 기록",
+            tags="dup",
+            importance=3,
+        )
+        self.palace.remember(
+            persona="alpha",
+            wing="private",
+            room="episodes",
+            hall="episode",
+            title="중복에피소드제목",
+            body="두 번째 기록",
+            tags="dup",
+            importance=3,
+        )
+
+        before_count = self.palace.stats()["breakdown"]
+        rep_warn = self.palace.doctor(
+            persona="alpha",
+            max_chars=260,
+            max_highlights=4,
+            max_pinned=3,
+            max_rooms=5,
+        )
+        after_count = self.palace.stats()["breakdown"]
+        # Read-only guarantee
+        self.assertEqual(before_count, after_count)
+        self.assertEqual(rep_warn["grade"], "WARN")
+        self.assertFalse(rep_warn["healthy"])
+        codes = {f["code"] for f in rep_warn["findings"]}
+        self.assertIn("pinned_overload", codes)
+        self.assertIn("l1_anchor_overflow", codes)
+        self.assertIn("wakeup_truncated", codes)
+        self.assertIn("room_sprawl", codes)
+        self.assertIn("untagged_drawers", codes)
+        self.assertIn("duplicate_titles", codes)
+
+        # CLI doctor returns 0 by default on WARN, and 1 with --strict
+        rc_default = cli_main(
+            [
+                "--db", str(self.db_path),
+                "--personas-dir", str(self.personas_dir),
+                "-p", "alpha",
+                "doctor",
+                "--max-pinned", "3",
+                "--max-highlights", "4",
+                "--max-rooms", "5",
+                "--max-chars", "260",
+            ]
+        )
+        self.assertEqual(rc_default, 0)
+
+        rc_strict = cli_main(
+            [
+                "--db", str(self.db_path),
+                "--personas-dir", str(self.personas_dir),
+                "-p", "alpha",
+                "doctor",
+                "--max-pinned", "3",
+                "--strict",
+            ]
+        )
+        self.assertEqual(rc_strict, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
