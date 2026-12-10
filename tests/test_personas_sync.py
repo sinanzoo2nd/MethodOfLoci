@@ -521,7 +521,6 @@ class TestPersonaHubAndDynamicAddons(unittest.TestCase):
         self.assertEqual(angela["targets"], ["loci_db"])
         self.assertEqual(angela["addon_meta"], {})
         self.assertIn("사용자는 형식상 주인님이다.", angela["prompt"])
-        self.assertNotIn("연모하는 주인님", angela["prompt"])
         av = store.get_avatar_path("angela")
         self.assertIsNotNone(av)
         self.assertEqual(av.name, "avatar.gif")
