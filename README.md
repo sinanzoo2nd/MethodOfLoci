@@ -148,8 +148,9 @@ py -3 adapters/cli.py compact
 py -3 -m unittest discover -s tests -v
 ```
 
-## 6. 라이선스 및 보안 주의
+## 6. 라이선스, 출처 및 보안 주의
 
 - 본 프로젝트는 [MIT License](LICENSE)로 배포됩니다.
+- 기본 배포 페르소나 템플릿(`personas.example/angela/prompt.md`)은 원작자의 허락을 받아 포함되었습니다. 출처: https://arca.live/b/characterai/191400379
 - `data/palace.db`, `personas/`, `personas.json`, 그리고 공식 애드온을 제외한 `addons/*`는 `.gitignore`로 제외되어 개인 기억, 커스텀 페르소나, 개인 앱 연동 코드가 저장소에 유출되지 않습니다.
 - 처음 복제한 사용자는 별도 파일 복사 없이 `persona_studio.pyw`만 실행하면 `personas.example/`에서 자동으로 초기화됩니다.
