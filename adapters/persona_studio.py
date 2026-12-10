@@ -30,6 +30,7 @@ from loci import (
     DEFAULT_DB_PATH,
     DEFAULT_PERSONAS_DIR,
     FieldSpec,
+    MemoryPalace,
     PersonaStore,
     PersonaSyncEngine,
     slugify_persona_id,
@@ -683,6 +684,8 @@ class PersonaStudioApp:
         addons_dir: Path | str = DEFAULT_ADDONS_DIR,
     ) -> None:
         self.root = root
+        self.personas_dir = Path(personas_dir)
+        self.db_path = Path(db_path)
         self.store = PersonaStore(personas_dir)
         self.store.ensure_initialized()
         self.engine = PersonaSyncEngine(
@@ -1049,8 +1052,17 @@ class PersonaStudioApp:
 
         # ── Footer / Status Strip ─────────────────────────────────────
         tk.Frame(self.root, bg=VoltTheme.HAIRLINE, height=1).pack(fill=tk.X)
-        footer = tk.Frame(self.root, bg=VoltTheme.CANVAS, padx=20, pady=8)
+        footer = tk.Frame(self.root, bg=VoltTheme.CANVAS, padx=20, pady=6)
         footer.pack(fill=tk.X, side=tk.BOTTOM)
+        VoltButton(
+            footer,
+            text="기억 진단",
+            command=self._open_doctor_modal,
+            variant="outline",
+            font=self.f_mono_sm,
+            padx=10,
+            pady=3,
+        ).pack(side=tk.RIGHT, padx=(10, 0))
         self.status_dot = tk.Canvas(footer, width=8, height=8, bg=VoltTheme.CANVAS, highlightthickness=0)
         self.status_dot.create_oval(1, 1, 7, 7, fill=VoltTheme.PRIMARY, outline="")
         self.status_dot.pack(side=tk.LEFT, padx=(0, 8))
@@ -2073,6 +2085,317 @@ class PersonaStudioApp:
             side=tk.LEFT
         )
         body.columnconfigure(0, weight=1)
+
+    def _run_doctor_snapshot(self) -> Dict[str, Any]:
+        with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
+            return palace.doctor(persona=self.current_id)
+
+    def _open_doctor_modal(self) -> tk.Toplevel:
+        win = tk.Toplevel(self.root)
+        win.title("기억 궁전 건강 진단 — Method of Loci")
+        win.configure(bg=VoltTheme.CANVAS)
+        win.resizable(False, False)
+        win.transient(self.root)
+        _center_over_parent(win, self.root, 680, 580)
+        _apply_win_dark_titlebar(win)
+
+        accent_bar = tk.Frame(win, bg=VoltTheme.PRIMARY, height=2)
+        accent_bar.pack(fill=tk.X)
+
+        body = tk.Frame(win, bg=VoltTheme.CANVAS, padx=24, pady=18)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        content_host = tk.Frame(body, bg=VoltTheme.CANVAS)
+        content_host.pack(fill=tk.BOTH, expand=True)
+
+        note_var = tk.StringVar(value="읽기 전용 진단 · 기억 본문은 열람하지 않으며 지표와 무결성만 점검합니다.")
+
+        def _grade_color(grade: str) -> str:
+            if grade == "CRITICAL":
+                return VoltTheme.DANGER_TEXT
+            if grade == "WARN":
+                return VoltTheme.WARN
+            return VoltTheme.PRIMARY
+
+        def _render(rep: Dict[str, Any]) -> None:
+            for child in content_host.winfo_children():
+                child.destroy()
+
+            grade = str(rep.get("grade") or "HEALTHY")
+            accent = _grade_color(grade)
+            accent_bar.configure(bg=accent)
+
+            # Header row
+            hdr = tk.Frame(content_host, bg=VoltTheme.CANVAS)
+            hdr.pack(fill=tk.X)
+            left_h = tk.Frame(hdr, bg=VoltTheme.CANVAS)
+            left_h.pack(side=tk.LEFT)
+            tk.Label(
+                left_h,
+                text="M E M O R Y   D O C T O R",
+                bg=VoltTheme.CANVAS,
+                fg=accent,
+                font=self.f_eyebrow,
+            ).pack(anchor="w")
+            tk.Label(
+                left_h,
+                text="기억 궁전 건강 진단",
+                bg=VoltTheme.CANVAS,
+                fg=VoltTheme.INK_STRONG,
+                font=self.f_section,
+            ).pack(anchor="w", pady=(3, 0))
+
+            pills = tk.Frame(hdr, bg=VoltTheme.CANVAS)
+            pills.pack(side=tk.RIGHT, anchor="n", pady=(4, 0))
+            VoltPill(
+                pills,
+                text=f"persona:{rep['persona']}",
+                font=self.f_mono_sm,
+                fg=VoltTheme.BODY,
+                bg=VoltTheme.CANVAS_SOFT,
+                border=VoltTheme.HAIRLINE,
+                canvas_bg=VoltTheme.CANVAS,
+            ).pack(side=tk.LEFT, padx=(0, 8))
+            VoltPill(
+                pills,
+                text=grade,
+                font=self.f_mono_bold,
+                fg=accent,
+                bg=VoltTheme.CANVAS_SOFT,
+                border=accent,
+                dot_color=accent,
+                canvas_bg=VoltTheme.CANVAS,
+            ).pack(side=tk.LEFT)
+
+            DashedDivider(content_host).pack(fill=tk.X, pady=(12, 12))
+
+            c = rep["counts"]
+            a = rep["l1_anchors"]
+            w = rep["wakeup_budget"]
+            r = rep["rooms"]
+            s = rep["search_hygiene"]
+            st = rep["storage"]
+
+            # 2x3 Metrics Grid
+            grid = tk.Frame(content_host, bg=VoltTheme.CANVAS)
+            grid.pack(fill=tk.X)
+            for col_i in range(3):
+                grid.columnconfigure(col_i, weight=1, uniform="doc_metric")
+
+            metrics = [
+                (
+                    "SQLITE 무결성",
+                    "OK" if rep["sqlite_integrity"] == "ok" else "ERROR",
+                    "WAL · quick_check",
+                    VoltTheme.PRIMARY if rep["sqlite_integrity"] == "ok" else VoltTheme.DANGER_TEXT,
+                ),
+                (
+                    "활성 서랍",
+                    f"{c['active_scoped']}건",
+                    f"만료 {c['superseded_global']} · 보관 {c['archived_global']}",
+                    VoltTheme.INK_STRONG,
+                ),
+                (
+                    "L1 부팅 앵커",
+                    f"고정 {a['pinned_count']}/{a['max_pinned']} · 고중요 {a['high_importance_count']}/{a['max_highlights']}",
+                    f"가려짐 {a['overflow_count']}건",
+                    VoltTheme.WARN if (a["overflow_count"] > 0 or a["pinned_count"] > a["max_pinned"]) else VoltTheme.INK_STRONG,
+                ),
+                (
+                    "방 지도 (MAP)",
+                    f"{r['count']} / {r['max_rooms']} rooms",
+                    f"단건 방 {r['singleton_count']}개",
+                    VoltTheme.WARN if r["count"] > r["max_rooms"] else VoltTheme.INK_STRONG,
+                ),
+                (
+                    "검색 위생",
+                    f"무태그 {s['untagged_active_count']} · 중복 {len(s['duplicate_title_groups'])}",
+                    "본문 스캔 여유" if not s["body_scan_overflow"] else "300건 한도 초과",
+                    VoltTheme.WARN if (s["untagged_active_count"] >= 5 or s["duplicate_title_groups"]) else VoltTheme.INK_STRONG,
+                ),
+                (
+                    "DB 용량 · 압축",
+                    f"{st['db_file_bytes'] / 1024:.1f} KB",
+                    f"비율 {st['compression_ratio']} · 회수 {st['reclaimable_bytes'] / 1024:.1f} KB",
+                    VoltTheme.INK_STRONG,
+                ),
+            ]
+            for idx, (label, value, sub, vcolor) in enumerate(metrics):
+                rr, cc = divmod(idx, 3)
+                card = tk.Frame(
+                    grid,
+                    bg=VoltTheme.CANVAS_SOFT,
+                    highlightbackground=VoltTheme.HAIRLINE,
+                    highlightthickness=1,
+                    padx=12,
+                    pady=10,
+                )
+                card.grid(
+                    row=rr,
+                    column=cc,
+                    sticky="nsew",
+                    padx=(0 if cc == 0 else 6, 0 if cc == 2 else 6),
+                    pady=(0, 10),
+                )
+                tk.Label(card, text=label, bg=VoltTheme.CANVAS_SOFT, fg=VoltTheme.MUTE, font=self.f_mono_sm).pack(anchor="w")
+                tk.Label(card, text=value, bg=VoltTheme.CANVAS_SOFT, fg=vcolor, font=self.f_body_bold).pack(anchor="w", pady=(4, 2))
+                tk.Label(card, text=sub, bg=VoltTheme.CANVAS_SOFT, fg=VoltTheme.MUTE, font=self.f_mono_sm).pack(anchor="w")
+
+            # Wakeup Budget Bar Card
+            wcard = tk.Frame(
+                content_host,
+                bg=VoltTheme.CANVAS_SOFT,
+                highlightbackground=VoltTheme.HAIRLINE,
+                highlightthickness=1,
+                padx=14,
+                pady=10,
+            )
+            wcard.pack(fill=tk.X, pady=(0, 12))
+            whdr = tk.Frame(wcard, bg=VoltTheme.CANVAS_SOFT)
+            whdr.pack(fill=tk.X)
+            tk.Label(whdr, text="W A K E U P   B U D G E T", bg=VoltTheme.CANVAS_SOFT, fg=VoltTheme.MUTE, font=self.f_eyebrow).pack(
+                side=tk.LEFT
+            )
+            pct = float(w["usage_pct"])
+            bar_color = VoltTheme.DANGER_TEXT if w["truncated"] else (VoltTheme.WARN if pct >= 80.0 else VoltTheme.PRIMARY)
+            tk.Label(
+                whdr,
+                text=f"{w['raw_chars']} / {w['max_chars']} chars ({pct:.1f}% · ~{w['est_tokens']} tok)",
+                bg=VoltTheme.CANVAS_SOFT,
+                fg=bar_color,
+                font=self.f_mono_sm,
+            ).pack(side=tk.RIGHT)
+
+            bar_canvas = tk.Canvas(wcard, height=8, bg="#262524", highlightthickness=0, bd=0)
+            bar_canvas.pack(fill=tk.X, pady=(8, 0))
+
+            def _draw_bar(_e: Optional[tk.Event] = None) -> None:
+                bw = max(1, bar_canvas.winfo_width())
+                bar_canvas.delete("all")
+                fill_w = max(4, int(bw * min(100.0, pct) / 100.0)) if pct > 0 else 0
+                if fill_w > 0:
+                    bar_canvas.create_rectangle(0, 0, fill_w, 8, fill=bar_color, outline="")
+
+            bar_canvas.bind("<Configure>", _draw_bar)
+            bar_canvas.after(10, _draw_bar)
+
+            # Findings Section
+            fbox = tk.Frame(
+                content_host,
+                bg=VoltTheme.CANVAS,
+                highlightbackground=VoltTheme.HAIRLINE,
+                highlightthickness=1,
+                padx=14,
+                pady=10,
+            )
+            fbox.pack(fill=tk.BOTH, expand=True)
+            tk.Label(fbox, text="F I N D I N G S", bg=VoltTheme.CANVAS, fg=VoltTheme.MUTE, font=self.f_eyebrow).pack(
+                anchor="w", pady=(0, 8)
+            )
+            findings = rep.get("findings") or []
+            if not findings:
+                ok_row = tk.Frame(fbox, bg=VoltTheme.CANVAS)
+                ok_row.pack(fill=tk.X, pady=8)
+                dot = tk.Canvas(ok_row, width=8, height=8, bg=VoltTheme.CANVAS, highlightthickness=0)
+                dot.create_oval(1, 1, 7, 7, fill=VoltTheme.PRIMARY, outline="")
+                dot.pack(side=tk.LEFT, padx=(0, 8))
+                tk.Label(
+                    ok_row,
+                    text="모든 지표가 정상 범위입니다. 현재 기억 궁전은 쾌적한 상태입니다.",
+                    bg=VoltTheme.CANVAS,
+                    fg=VoltTheme.INK,
+                    font=self.f_body,
+                ).pack(side=tk.LEFT)
+            else:
+                f_canvas = tk.Canvas(fbox, bg=VoltTheme.CANVAS, highlightthickness=0, bd=0)
+                f_scroll = tk.Scrollbar(fbox, orient=tk.VERTICAL, command=f_canvas.yview)
+                f_inner = tk.Frame(f_canvas, bg=VoltTheme.CANVAS)
+                f_inner.bind("<Configure>", lambda _e: f_canvas.configure(scrollregion=f_canvas.bbox("all")))
+                f_win = f_canvas.create_window((0, 0), window=f_inner, anchor="nw")
+                f_canvas.bind("<Configure>", lambda e: f_canvas.itemconfigure(f_win, width=e.width))
+                f_canvas.configure(yscrollcommand=f_scroll.set)
+                f_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+                if len(findings) > 3:
+                    f_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+                for item in findings:
+                    lvl = str(item.get("level", "info")).upper()
+                    lcol = {
+                        "CRITICAL": VoltTheme.DANGER_TEXT,
+                        "WARN": VoltTheme.WARN,
+                        "INFO": VoltTheme.PRIMARY_SOFT,
+                    }.get(lvl, VoltTheme.MUTE)
+                    row = tk.Frame(f_inner, bg=VoltTheme.CANVAS_SOFT, padx=10, pady=8)
+                    row.pack(fill=tk.X, pady=(0, 6))
+                    tk.Label(
+                        row,
+                        text=f"[{lvl}] {item.get('message', '')}",
+                        bg=VoltTheme.CANVAS_SOFT,
+                        fg=lcol,
+                        font=self.f_sm_bold,
+                        justify=tk.LEFT,
+                        wraplength=560,
+                        anchor="w",
+                    ).pack(fill=tk.X)
+                    if item.get("hint"):
+                        tk.Label(
+                            row,
+                            text=f"→ {item['hint']}",
+                            bg=VoltTheme.CANVAS_SOFT,
+                            fg=VoltTheme.BODY,
+                            font=self.f_sm,
+                            justify=tk.LEFT,
+                            wraplength=560,
+                            anchor="w",
+                        ).pack(fill=tk.X, pady=(3, 0))
+
+        def _refresh() -> None:
+            try:
+                rep = self._run_doctor_snapshot()
+                _render(rep)
+                self._set_status(
+                    f"DOCTOR — {rep['grade']} · wakeup {rep['wakeup_budget']['usage_pct']}% · active {rep['counts']['active_scoped']}"
+                )
+            except Exception as exc:
+                note_var.set(f"진단 오류: {exc}")
+
+        def _do_compact() -> None:
+            try:
+                with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
+                    cres = palace.compact()
+                before_kb = cres["before_bytes"] / 1024.0
+                after_kb = cres["after_bytes"] / 1024.0
+                note_var.set(f"DB 정리 완료: {before_kb:.1f} KB → {after_kb:.1f} KB (WAL 체크포인트 + VACUUM)")
+                _refresh()
+            except Exception as exc:
+                note_var.set(f"DB 정리 오류: {exc}")
+
+        tk.Label(
+            body,
+            textvariable=note_var,
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.MUTE,
+            font=self.f_mono_sm,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(10, 8))
+
+        btn_row = tk.Frame(body, bg=VoltTheme.CANVAS)
+        btn_row.pack(fill=tk.X)
+        VoltButton(btn_row, text="DB 정리 (compact)", command=_do_compact, variant="outline", font=self.f_sm_bold, padx=14, pady=6).pack(
+            side=tk.LEFT
+        )
+        VoltButton(btn_row, text="닫기", command=win.destroy, variant="primary", font=self.f_sm_bold, padx=18, pady=6).pack(
+            side=tk.RIGHT
+        )
+        VoltButton(btn_row, text="새로고침", command=_refresh, variant="outline", font=self.f_sm_bold, padx=14, pady=6).pack(
+            side=tk.RIGHT, padx=(0, 8)
+        )
+
+        _refresh()
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.grab_set()
+        win.focus_force()
+        return win
 
 
 def main() -> int:
