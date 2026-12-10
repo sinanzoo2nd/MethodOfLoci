@@ -7,7 +7,7 @@
 
 ## 미리보기
 
-### Persona Studio — 기본 정보 · 스코프 · 즉시 핫스왑
+### Persona Studio — 기본 정보 · 포트레이트 아바타 · 즉시 핫스왑
 ![Persona Studio Main](docs/assets/studio-main.png)
 
 | 앱별 애드온 레이어 (`addons/antigravity.md`) | 합성 프롬프트 미리보기 (`AGENTS.md`) |
@@ -24,8 +24,10 @@ MethodOfLoci\
 │   └── <id>\
 │       ├── meta.json           # 표시명, 별칭, L0 요약, targets, addon_meta
 │       ├── prompt.md           # 모든 앱 공통 코어 프롬프트
+│       ├── avatar.gif | .png   # 선택적 페르소나별 포트레이트 아바타 (움짤/정적 이미지)
 │       └── addons\             # 앱별 추가 지침 (<addon_id>.md)
-├── personas.example\           # 공개 배포용 범용 페르소나 템플릿
+├── personas.example\           # 공개 배포용 기본 페르소나 템플릿 (angela 기본 + assistant)
+├── assets\                     # 앱 아이콘(icon.png, icon.ico) 및 플러그인 기본 로고
 ├── addons\                     # 외부 앱 연동 애드온 디렉토리 (자동 탐색)
 │   ├── README.md               # 커스텀 애드온 제작 가이드 (Git 추적)
 │   ├── antigravity\            # 공식 내장 Antigravity 단일 슬롯 핫스왑 애드온 (Git 추적)
@@ -58,7 +60,10 @@ MethodOfLoci\
 - **PRO 티어 토큰 절약**: `loci_wakeup` 한 번에 L0 정체성 + L1 핵심 제목 + 최근 라운지 + 방 지도를 약 200~450 토큰으로 로드하며, MCP 툴도 6개로 극소화.
 - **페르소나 완전 격리 + 공용 라운지**: `shared`와 `persona:<id>`를 DB 쿼리 및 단건 조회 레벨에서 엄격히 격리하며, `wing="lounge"`로 크로스 페르소나 공용 채팅방을 지원.
 - **앱 중립 코어 + `addons/` 플러그인 구조**: 코어(`loci/`)와 UI(`adapters/persona_studio.py`)에는 특정 외부 앱 로직이 하드코딩되어 있지 않습니다. `addons/<id>/addon.py`를 추가하거나 제거하는 것만으로 Persona Studio의 설정 모달, 동기화 토글, 앱별 프롬프트 탭, 가져오기/핫스왑 UI와 CLI 명령어가 자동 반영됩니다.
-- **무재기동 단일 슬롯 핫스왑**: 공식 `addons/antigravity` 애드온은 하나의 활성 플러그인 슬롯의 `rules/AGENTS.md`만 원자적으로 교체하고, MCP 서버는 `mtime` 감지로 기본 페르소나를 즉시 전환하므로 앱 재실행 없이 페르소나를 바꿀 수 있습니다.
+- **무재기동 단일 슬롯 핫스왑**: 공식 `addons/antigravity` 애드온은 하나의 활성 플러그인 슬롯의 `rules/AGENTS.md`와 `assets/logo.png`를 원자적으로 교체하고, MCP 서버는 `mtime` 감지로 기본 페르소나를 즉시 전환하므로 앱 재실행 없이 페르소나를 바꿀 수 있습니다.
+- **페르소나별 SSOT 포트레이트 아바타**: 각 페르소나 폴더(`personas/<id>/avatar.gif` 또는 `avatar.png`)에 정적 이미지나 움직이는 GIF를 연결할 수 있습니다. Persona Studio 좌측 포트레이트 카드에서 선택·클릭·저장·핫스왑 시 지연 로딩 캐시로 부팅 지연 없이 재생되며, 핫스왑 시 Antigravity 플러그인 로고(`logo.png`)까지 해당 페르소나의 아바타로 자동 연동됩니다.
+- **기본 배포 페르소나 안젤라 동봉**: 처음 실행 시 `personas.example/`에서 **안젤라** 배포판 페르소나(움직이는 4단 모션 아바타 GIF 포함)가 기본 지정되고 중립 `assistant` 템플릿이 함께 준비되어, 설치 직후 페르소나 전환과 핫스왑을 바로 체험할 수 있습니다.
+- **통일된 Voltagent 다크 UI**: Windows 11 다크 타이틀바, 커스텀 다크 모달(알림·확인·입력), 앱 전용 아이콘까지 외부 GUI 프레임워크 없이 순수 Tkinter로 일관되게 구성했습니다.
 
 ## 사전 요구사항
 
@@ -89,10 +94,11 @@ py -3 adapters/persona_studio.py
 python3 adapters/persona_studio.py
 ```
 
-1. **자동 초기 부트스트랩**: 처음 실행 시 `personas/`가 없으면 `personas.example/`의 기본 페르소나(`angela` 기본 지정 + 중립 `assistant` 템플릿)를 자동으로 복사해 준비합니다.
-2. **Antigravity 원클릭 연동**: 상단 `전체 앱 동기화` 또는 좌측 `⚡ 이 페르소나로 즉시 핫스왑`을 누르면 `~/.gemini/config/plugins/Persona-Studio/` 경로가 자동 감지되어 `plugin.json`, `rules/AGENTS.md`, 그리고 `mcp_config.json`이 한 번에 생성됩니다.
-3. **글로벌 MCP 충돌 방지**: 사용자의 글로벌 `~/.gemini/config/mcp_config.json`에 이미 `method-of-loci` 서버가 수동 등록되어 있으면 중복 생성을 자동으로 건너뜁니다.
-4. **무재기동 핫스왑**: 페르소나를 편집하거나 다른 페르소나로 전환하면 `Persona-Studio` 단일 슬롯과 MCP 기본 스코프가 즉시 갱신되어 앱 재실행 없이 다음 턴부터 적용됩니다.
+1. **자동 초기 부트스트랩**: 처음 실행 시 `personas/`가 없으면 `personas.example/`의 기본 페르소나(`angela` 기본 지정 + 아바타 GIF + 중립 `assistant` 템플릿)를 자동으로 복사해 준비합니다.
+2. **페르소나별 아바타 등록 (선택)**: 좌측 하단 포트레이트 카드의 `등록` / `교체`로 각 페르소나에 GIF·PNG·JPG 이미지를 지정할 수 있습니다. 애니메이션 GIF는 페르소나 선택·클릭·저장·핫스왑 시 재생되며, Pillow가 설치된 환경에서는 정사각형 크롭과 168x168 규격 정규화가 자동 적용됩니다.
+3. **Antigravity 원클릭 연동**: 상단 `전체 앱 동기화` 또는 좌측 `⚡ 이 페르소나로 즉시 핫스왑`을 누르면 `~/.gemini/config/plugins/Persona-Studio/` 경로가 자동 감지되어 `plugin.json`, `assets/logo.png`, `rules/AGENTS.md`, 그리고 `mcp_config.json`이 한 번에 생성됩니다.
+4. **글로벌 MCP 충돌 방지**: 사용자의 글로벌 `~/.gemini/config/mcp_config.json`에 이미 `method-of-loci` 서버가 수동 등록되어 있으면 중복 생성을 자동으로 건너뜁니다.
+5. **무재기동 핫스왑**: 페르소나를 편집하거나 다른 페르소나로 전환하면 `Persona-Studio` 단일 슬롯(`AGENTS.md` + `logo.png`)과 MCP 기본 스코프가 즉시 갱신되어 앱 재실행 없이 다음 턴부터 적용됩니다.
 
 ## 2. CLI 사용 예시
 
@@ -102,6 +108,7 @@ py -3 adapters/cli.py persona addons
 py -3 adapters/cli.py persona list
 
 # 페르소나 즉시 핫스왑 / 전체 동기화 / 애드온 역수입
+py -3 adapters/cli.py persona switch angela
 py -3 adapters/cli.py persona switch assistant
 py -3 adapters/cli.py persona sync
 py -3 adapters/cli.py persona import <addon_id>
@@ -148,7 +155,14 @@ py -3 adapters/cli.py compact
 py -3 -m unittest discover -s tests -v
 ```
 
-## 6. 라이선스, 출처 및 보안 주의
+## 6. 최근 업데이트 내역
+
+- **기본 배포 페르소나 안젤라 탑재**: 원작자 허락을 받아 `personas.example/angela/`(배포용 프롬프트 + 4단 모션 아바타 GIF)를 기본 페르소나로 포함하고, 중립 `assistant` 템플릿을 함께 제공해 즉시 핫스왑 체험이 가능하도록 구성했습니다.
+- **페르소나별 SSOT 포트레이트 시스템**: `personas/<id>/avatar.(gif|png)` 구조와 제로 디펜던시 지연 로딩 `VoltPortraitCard`를 추가해 페르소나 전환·클릭·저장·핫스왑 시 아바타가 즉시 반응합니다.
+- **Antigravity 플러그인 로고 자동 연동**: 핫스왑 및 동기화 시 활성 페르소나의 아바타(없으면 앱 기본 아이콘)가 `Persona-Studio/assets/logo.png`에 자동 반영됩니다.
+- **Voltagent 다크 모달 & 앱 아이콘 통일**: OS 기본 흰색 알림/입력 창을 모두 커스텀 Voltagent 다크 모달로 교체하고 Windows 11 다크 타이틀바 및 전용 아이콘(`assets/icon.ico`, `assets/icon.png`)을 적용했습니다.
+
+## 7. 라이선스, 출처 및 보안 주의
 
 - 본 프로젝트는 [MIT License](LICENSE)로 배포됩니다.
 - 기본 배포 페르소나 템플릿(`personas.example/angela/prompt.md`)은 원작자의 허락을 받아 포함되었습니다. 출처: https://arca.live/b/characterai/191400379
