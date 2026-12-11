@@ -740,6 +740,19 @@
       this.currentFaceKey = "";
       this.prevFaceKey = "";
       this.faceBlend = 1.0;
+      const initExp = this._activeExpression();
+      if (initExp) {
+        const initFace = initExp.face && this._hasPart(initExp.face) ? initExp.face : "";
+        if (initFace) {
+          this.currentFaceKey = initFace;
+          this.prevFaceKey = initFace;
+        }
+        const initPose = this._desiredPoseId(initExp);
+        if (initPose) {
+          this.currentPoseId = initPose;
+          this.prevPoseId = initPose;
+        }
+      }
       this._loadCamera();
       this._startLoop();
 
