@@ -12,17 +12,32 @@ Visual language faithful to DESIGN-voltagent.md:
 
 from __future__ import annotations
 
+import argparse
 import ctypes
 import sys
 import tkinter as tk
 import tkinter.font as tkfont
 from pathlib import Path
 from tkinter import filedialog, scrolledtext
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
+
+from adapters.studio_system import (
+    DEFAULT_STARTUP_VALUE_NAME,
+    IS_WINDOWS,
+    RUN_REGISTRY_SUBKEY,
+    SingleInstanceGuard,
+    StartupManager,
+    TrayMenuItem,
+    Win32TrayController,
+    get_process_rss_kb,
+    has_windows_shell_tray,
+    normalize_studio_settings,
+    trim_process_memory,
+)
 
 from loci import (
     AddonPlugin,
@@ -384,6 +399,7 @@ class VoltPortraitCard(tk.Frame):
         self._frame_idx: int = 0
         self._after_id: Optional[str] = None
         self._hovered: bool = False
+        self._suspended: bool = False
         # Cache by (path_str, mtime_ns) -> [frames, all_loaded]
         self._cache: Dict[Tuple[str, int], Tuple[List[tk.PhotoImage], bool]] = {}
 
@@ -584,6 +600,12 @@ class VoltPortraitCard(tk.Frame):
         self._avatar_path = avatar_path if (avatar_path and avatar_path.is_file()) else None
         self.configure(highlightbackground=VoltTheme.HAIRLINE)
 
+        if self._suspended:
+            self._frames = []
+            self._all_loaded = False
+            self._mode = "empty" if not self._avatar_path else ("gif" if self._avatar_path.suffix.lower() == ".gif" else "png")
+            return
+
         if not self._persona_id or not self._avatar_path:
             self._mode = "empty"
             self._frames = []
@@ -641,7 +663,7 @@ class VoltPortraitCard(tk.Frame):
             self._state_lbl.configure(text="PNG · STATIC", fg=VoltTheme.MUTE)
 
     def play(self, *, restart: bool = True) -> None:
-        if not self.winfo_exists() or self._mode != "gif" or not self._frames:
+        if self._suspended or not self.winfo_exists() or self._mode != "gif" or not self._frames:
             return
         if self._playing and not restart:
             return
@@ -670,6 +692,57 @@ class VoltPortraitCard(tk.Frame):
         self._frame_idx += 1
         self._after_id = self.after(self._frame_delay_ms, self._step)
 
+    def release_memory(self) -> int:
+        """Stops animation and drops all cached PhotoImage frames for low-memory tray mode."""
+        self._cancel_timer()
+        self._playing = False
+        cached_count = sum(len(fr) for fr, _ in self._cache.values())
+        released = max(cached_count, len(self._frames))
+        try:
+            self._canvas.delete("all")
+        except Exception:
+            pass
+        self._frames = []
+        self._cache.clear()
+        self._all_loaded = False
+        self._suspended = True
+        try:
+            self._dot.itemconfigure(self._dot_id, fill=VoltTheme.HAIRLINE_HOVER)
+            self._state_lbl.configure(text="LOW-MEM · PAUSED", fg=VoltTheme.MUTE)
+        except Exception:
+            pass
+        return released
+
+    def prune_inactive_cache(self) -> int:
+        """Drops cached frames belonging to personas other than the active one."""
+        active_key: Optional[Tuple[str, int]] = None
+        if self._avatar_path and self._avatar_path.is_file():
+            try:
+                active_key = (str(self._avatar_path), self._avatar_path.stat().st_mtime_ns)
+            except OSError:
+                active_key = (str(self._avatar_path), 0)
+        removed = 0
+        for key in list(self._cache.keys()):
+            if key != active_key:
+                frames, _ = self._cache.pop(key)
+                removed += len(frames)
+        return removed
+
+    def restore_portrait(self, *, auto_play: bool = True) -> None:
+        """Resumes lazy portrait loading after returning from low-memory tray mode."""
+        self._suspended = False
+        av_path = self._avatar_path if (self._avatar_path and self._avatar_path.is_file()) else None
+        self.set_persona(self._persona_id, self._display_name, av_path, auto_play=auto_play)
+
+    def memory_stats(self) -> Dict[str, Any]:
+        return {
+            "cached_entries": len(self._cache),
+            "cached_frames": sum(len(fr) for fr, _ in self._cache.values()),
+            "active_frames": len(self._frames),
+            "playing": bool(self._playing),
+            "suspended": bool(self._suspended),
+        }
+
 
 # =====================================================================
 # 3. Persona Studio Main Application (100% Addon-Driven)
@@ -682,10 +755,16 @@ class PersonaStudioApp:
         personas_dir: Path | str = DEFAULT_PERSONAS_DIR,
         db_path: Path | str = DEFAULT_DB_PATH,
         addons_dir: Path | str = DEFAULT_ADDONS_DIR,
+        enable_tray: bool = False,
+        start_in_tray: bool = False,
+        startup_manager: Optional[StartupManager] = None,
+        tray_controller: Optional[Any] = None,
+        launcher_path: Optional[Path | str] = None,
     ) -> None:
         self.root = root
         self.personas_dir = Path(personas_dir)
         self.db_path = Path(db_path)
+        self.launcher_path = Path(launcher_path) if launcher_path else (ROOT_DIR / "persona_studio.pyw")
         self.store = PersonaStore(personas_dir)
         self.store.ensure_initialized()
         self.engine = PersonaSyncEngine(
@@ -694,6 +773,8 @@ class PersonaStudioApp:
             addons_dir=addons_dir,
         )
         self.addons: Dict[str, AddonPlugin] = self.engine.get_addons()
+        self.startup_manager: StartupManager = startup_manager or StartupManager(launcher_path=self.launcher_path)
+        self.studio_settings: Dict[str, bool] = self._load_studio_settings()
 
         self.current_id: Optional[str] = None
         self.persona_ids: List[str] = []
@@ -701,11 +782,24 @@ class PersonaStudioApp:
         self.portrait_card: Optional[VoltPortraitCard] = None
         self._initial_load_pending: bool = True
 
+        # Low-memory tray lifecycle state
+        self._tray_enabled: bool = bool(enable_tray)
+        self._start_in_tray_requested: bool = bool(start_in_tray)
+        self._tray: Optional[Any] = tray_controller
+        self._in_tray: bool = False
+        self._quitting: bool = False
+        self._tray_hint_shown: bool = False
+        self._minimize_scheduled: bool = False
+        self._pending_reload_id: Optional[str] = None
+
         # Dynamic addon bindings
         self.addon_field_specs: List[Tuple[AddonPlugin, FieldSpec]] = []
         self.addon_field_vars: Dict[Tuple[str, str], tk.StringVar] = {}
         self.addon_target_vars: Dict[str, tk.BooleanVar] = {}
         self.addon_editors: Dict[str, scrolledtext.ScrolledText] = {}
+
+        if start_in_tray and self._can_use_tray():
+            self.root.withdraw()
 
         self.root.title("Method of Loci — Persona Studio")
         self.root.geometry("1180x780")
@@ -717,10 +811,31 @@ class PersonaStudioApp:
         self._init_fonts()
         self._build_layout()
         self._bind_shortcuts()
+        self.root.bind("<Unmap>", self._on_root_unmap)
+        self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
+
+        boot_in_tray = False
+        if start_in_tray and self._can_use_tray():
+            if self._ensure_tray_started():
+                boot_in_tray = True
+                self._in_tray = True
+                if self.portrait_card is not None:
+                    self.portrait_card._suspended = True
+            else:
+                self.root.deiconify()
+
         self.refresh_list(select_first=True)
         self._initial_load_pending = False
-        if self.portrait_card is not None:
-            self.root.after(140, lambda: self._play_portrait(restart=True))
+
+        if boot_in_tray:
+            self._update_tray_tooltip()
+            trim_process_memory()
+        else:
+            if self._can_use_tray():
+                self._ensure_tray_started()
+                self._update_tray_tooltip()
+            if self.portrait_card is not None:
+                self.root.after(140, lambda: self._play_portrait(restart=True))
 
     def _play_portrait(self, *, restart: bool = True) -> None:
         if self.portrait_card is not None:
@@ -1062,7 +1177,26 @@ class PersonaStudioApp:
             font=self.f_mono_sm,
             padx=10,
             pady=3,
-        ).pack(side=tk.RIGHT, padx=(10, 0))
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+        VoltButton(
+            footer,
+            text="트레이 · 자동실행",
+            command=self._open_system_settings_modal,
+            variant="outline",
+            font=self.f_mono_sm,
+            padx=10,
+            pady=3,
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+        if self._can_use_tray():
+            VoltButton(
+                footer,
+                text="트레이 숨김",
+                command=self.enter_tray_mode,
+                variant="outline",
+                font=self.f_mono_sm,
+                padx=10,
+                pady=3,
+            ).pack(side=tk.RIGHT, padx=(8, 0))
         self.status_dot = tk.Canvas(footer, width=8, height=8, bg=VoltTheme.CANVAS, highlightthickness=0)
         self.status_dot.create_oval(1, 1, 7, 7, fill=VoltTheme.PRIMARY, outline="")
         self.status_dot.pack(side=tk.LEFT, padx=(0, 8))
@@ -1542,6 +1676,8 @@ class PersonaStudioApp:
     def _bind_shortcuts(self) -> None:
         self.root.bind("<Control-s>", lambda _e: self.save_current())
         self.root.bind("<Control-S>", lambda _e: self.save_current())
+        self.root.bind("<Control-q>", lambda _e: self.quit_app())
+        self.root.bind("<Control-Q>", lambda _e: self.quit_app())
 
     def _update_counters(self, _event=None) -> None:
         text = self.txt_prompt.get("1.0", tk.END).strip()
@@ -1806,6 +1942,7 @@ class PersonaStudioApp:
             return
         self.store.set_default_persona(self.current_id)
         self._rebuild_sidebar_rows()
+        self._update_tray_tooltip()
         self._set_status(f"DEFAULT — 기본 페르소나가 '{self.current_id}'(으)로 변경되었습니다.")
 
     def _format_sync_lines(self, results: List[Dict[str, Any]]) -> List[str]:
@@ -1838,6 +1975,7 @@ class PersonaStudioApp:
             return
         self.store.set_default_persona(self.current_id)
         self._rebuild_sidebar_rows()
+        self._update_tray_tooltip()
         try:
             res = self.engine.sync_all()
             lines = self._format_sync_lines(res["results"])
@@ -2397,8 +2535,569 @@ class PersonaStudioApp:
         win.focus_force()
         return win
 
+    # =====================================================================
+    # 6. Low-Memory System Tray & Windows Auto-Startup
+    # =====================================================================
+    def _load_studio_settings(self) -> Dict[str, bool]:
+        cfg = self.store.load_config()
+        return normalize_studio_settings(cfg.get("studio"))
 
-def main() -> int:
+    def _save_studio_settings(self, updates: Dict[str, bool]) -> Dict[str, bool]:
+        cfg = self.store.load_config()
+        merged = normalize_studio_settings(cfg.get("studio"))
+        for k, v in updates.items():
+            if k in merged:
+                merged[k] = bool(v)
+        cfg["studio"] = merged
+        self.store.save_config(cfg)
+        self.studio_settings = merged
+        return merged
+
+    def _can_use_tray(self) -> bool:
+        if not self._tray_enabled:
+            return False
+        if self._tray is not None:
+            return True
+        return bool(IS_WINDOWS and (has_windows_shell_tray() or self._start_in_tray_requested))
+
+    def _schedule_ui(self, fn: Callable[[], None]) -> None:
+        if self._quitting:
+            return
+        try:
+            self.root.after(0, fn)
+        except Exception:
+            pass
+
+    def _ensure_tray_started(self) -> bool:
+        if not self._can_use_tray():
+            return False
+        if self._tray is None:
+            ico_path = ROOT_DIR / "assets" / "icon.ico"
+            self._tray = Win32TrayController(
+                tooltip=self._compose_tray_tooltip(),
+                icon_path=ico_path if ico_path.is_file() else None,
+                on_activate=lambda: self._schedule_ui(self.restore_from_tray),
+                menu_builder=self._build_tray_menu_items,
+                allow_deferred_taskbar=self._start_in_tray_requested,
+            )
+        if getattr(self._tray, "running", False):
+            return True
+        return bool(self._tray.start())
+
+    def _compose_tray_tooltip(self) -> str:
+        try:
+            cfg = self.store.load_config()
+            default_id = str(cfg.get("default_persona") or "").strip()
+            if default_id:
+                rec = self.store.get_persona(default_id)
+                label = (rec.get("display_name") if rec else default_id) or default_id
+                return f"Method of Loci — {label}"
+        except Exception:
+            pass
+        return "Method of Loci — Persona Studio"
+
+    def _update_tray_tooltip(self) -> None:
+        if self._tray is not None and getattr(self._tray, "running", False):
+            try:
+                self._tray.update_tooltip(self._compose_tray_tooltip())
+            except Exception:
+                pass
+
+    def _build_tray_menu_items(self) -> Sequence[TrayMenuItem]:
+        """Builds dynamic Win32 tray menu items strictly from disk/registry (thread-safe)."""
+        cfg = self.store.load_config()
+        default_id = str(cfg.get("default_persona") or "").strip()
+        personas = self.store.list_all()
+
+        persona_children: List[TrayMenuItem] = []
+        for rec in personas:
+            pid = rec["id"]
+            label = f"{rec['display_name']} ({pid})"
+            persona_children.append(
+                TrayMenuItem(
+                    label=label,
+                    checked=(pid == default_id),
+                    callback=lambda target=pid: self._schedule_ui(lambda: self._tray_quick_switch(target)),
+                )
+            )
+        if not persona_children:
+            persona_children.append(TrayMenuItem(label="등록된 페르소나 없음", disabled=True))
+
+        items: List[TrayMenuItem] = [
+            TrayMenuItem(
+                label="Persona Studio 열기",
+                default=True,
+                callback=lambda: self._schedule_ui(self.restore_from_tray),
+            ),
+            TrayMenuItem(separator=True),
+            TrayMenuItem(label="페르소나 빠른 전환", children=persona_children),
+            TrayMenuItem(
+                label="기억 진단 (Doctor)",
+                callback=lambda: self._schedule_ui(lambda: self.restore_from_tray(open_doctor=True)),
+            ),
+            TrayMenuItem(separator=True),
+        ]
+
+        if self.startup_manager.supported:
+            items.append(
+                TrayMenuItem(
+                    label="Windows 시작 시 자동실행",
+                    checked=self.startup_manager.is_enabled(),
+                    callback=lambda: self._schedule_ui(self._toggle_startup_from_tray),
+                )
+            )
+            items.append(TrayMenuItem(separator=True))
+
+        items.append(
+            TrayMenuItem(
+                label="완전 종료",
+                callback=lambda: self._schedule_ui(self.quit_app),
+            )
+        )
+        return items
+
+    def _tray_quick_switch(self, persona_id: str) -> None:
+        if self._quitting:
+            return
+        try:
+            self.store.set_default_persona(persona_id)
+            self.engine.sync_all()
+            rec = self.store.get_persona(persona_id)
+            disp = (rec.get("display_name") if rec else persona_id) or persona_id
+            if self._in_tray:
+                # Defer Tk widget updates until window restore to keep tray RAM minimal
+                self._pending_reload_id = persona_id
+                trim_process_memory()
+            else:
+                self.load_persona(persona_id)
+                self._play_portrait(restart=True)
+            self._update_tray_tooltip()
+            self._set_status(f"HOTSWAPPED (TRAY) — '{persona_id}' 활성화 및 전체 동기화 완료")
+            if self._tray is not None and hasattr(self._tray, "show_balloon"):
+                self._tray.show_balloon("페르소나 전환 완료", f"활성 페르소나가 '{disp}'(으)로 전환되었습니다.")
+        except Exception as exc:
+            self._set_status(f"TRAY SWITCH ERROR — {exc}")
+            if self._tray is not None and hasattr(self._tray, "show_balloon"):
+                self._tray.show_balloon("페르소나 전환 오류", str(exc))
+
+    def _toggle_startup_from_tray(self) -> None:
+        if not self.startup_manager.supported:
+            return
+        try:
+            next_state = not self.startup_manager.is_enabled()
+            self.startup_manager.set_enabled(
+                next_state,
+                start_in_tray=self.studio_settings.get("start_in_tray", True),
+            )
+            state_txt = "활성화" if next_state else "해제"
+            self._set_status(f"STARTUP — Windows 자동실행 {state_txt} 완료")
+            if self._tray is not None and hasattr(self._tray, "show_balloon"):
+                self._tray.show_balloon("Windows 자동실행", f"로그인 시 자동실행이 {state_txt}되었습니다.")
+        except Exception as exc:
+            self._set_status(f"STARTUP ERROR — {exc}")
+
+    def _on_root_unmap(self, event: tk.Event) -> None:
+        if event.widget is not self.root or self._quitting or self._in_tray:
+            return
+        if not self.studio_settings.get("minimize_to_tray", True):
+            return
+        if not self._can_use_tray():
+            return
+        try:
+            if self.root.state() != "iconic":
+                return
+        except Exception:
+            return
+        if self._minimize_scheduled:
+            return
+        self._minimize_scheduled = True
+        self.root.after(15, self._finish_minimize_to_tray)
+
+    def _finish_minimize_to_tray(self) -> None:
+        self._minimize_scheduled = False
+        if self._quitting or self._in_tray:
+            return
+        try:
+            if self.root.state() == "iconic":
+                self.enter_tray_mode(notify_first_time=False)
+        except Exception:
+            pass
+
+    def _on_window_close(self) -> None:
+        if not self._quitting and self.studio_settings.get("close_to_tray", True) and self._can_use_tray():
+            res = self.enter_tray_mode(notify_first_time=True)
+            if res.get("ok"):
+                return
+        self.quit_app()
+
+    def enter_tray_mode(self, *, notify_first_time: bool = False) -> Dict[str, Any]:
+        """Hides Studio to system tray and purges portrait caches + runs GC/working-set trim."""
+        if self._quitting:
+            return {"ok": False, "reason": "quitting"}
+        if not self._ensure_tray_started():
+            return {"ok": False, "reason": "tray_unavailable"}
+
+        # Dismiss any child Toplevel modals before withdrawing root
+        for child in list(self.root.winfo_children()):
+            if isinstance(child, tk.Toplevel):
+                try:
+                    child.destroy()
+                except Exception:
+                    pass
+
+        released_frames = 0
+        if self.portrait_card is not None:
+            released_frames = self.portrait_card.release_memory()
+
+        self._in_tray = True
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+
+        self._update_tray_tooltip()
+        trimmed = trim_process_memory()
+        rss_kb = get_process_rss_kb()
+
+        if notify_first_time and not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            if self._tray is not None and hasattr(self._tray, "show_balloon"):
+                self._tray.show_balloon(
+                    "Persona Studio — 저메모리 트레이",
+                    "트레이에서 대기 중입니다. 아이콘 클릭으로 복원하거나 우클릭으로 완전 종료할 수 있습니다.",
+                )
+
+        return {
+            "ok": True,
+            "released_frames": released_frames,
+            "trimmed": trimmed,
+            "rss_kb": rss_kb,
+        }
+
+    def restore_from_tray(self, *, open_doctor: bool = False) -> None:
+        """Restores the main Studio window from tray and lazily reloads the active portrait."""
+        if self._quitting:
+            return
+        was_in_tray = self._in_tray
+        self._in_tray = False
+        try:
+            self.root.deiconify()
+            self.root.state("normal")
+        except Exception:
+            pass
+        _apply_win_dark_titlebar(self.root)
+        try:
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
+        if was_in_tray:
+            pending_id = self._pending_reload_id
+            self._pending_reload_id = None
+            if self.portrait_card is not None:
+                self.portrait_card._suspended = False
+            if pending_id and self.store.get_persona(pending_id):
+                self.load_persona(pending_id)
+            else:
+                self._rebuild_sidebar_rows()
+                if self.portrait_card is not None:
+                    if self.current_id:
+                        rec = self.store.get_persona(self.current_id)
+                        self._refresh_portrait(rec, auto_play=True)
+                    else:
+                        self.portrait_card.restore_portrait(auto_play=True)
+            self._set_status("RESTORED — 트레이에서 복원 완료")
+        if open_doctor:
+            self.root.after(60, self._open_doctor_modal)
+
+    def quit_app(self) -> None:
+        """Fully terminates Persona Studio, removing the system tray icon cleanly."""
+        if self._quitting:
+            return
+        self._quitting = True
+        if self.portrait_card is not None:
+            try:
+                self.portrait_card.release_memory()
+            except Exception:
+                pass
+        if self._tray is not None:
+            try:
+                self._tray.stop()
+            except Exception:
+                pass
+        try:
+            self.root.quit()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    def _open_system_settings_modal(self) -> tk.Toplevel:
+        win, body = self._create_volt_dialog(
+            "자동실행 및 저메모리 트레이 설정",
+            620,
+            540,
+            accent=VoltTheme.PRIMARY,
+        )
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.grab_set()
+
+        tk.Label(
+            body,
+            text="S Y S T E M  ·  S T A R T U P  &  T R A Y",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.PRIMARY,
+            font=self.f_eyebrow,
+        ).pack(anchor="w")
+        tk.Label(
+            body,
+            text="자동실행 및 저메모리 트레이 모드",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.INK_STRONG,
+            font=self.f_section,
+        ).pack(anchor="w", pady=(4, 10))
+        DashedDivider(body).pack(fill=tk.X, pady=(0, 12))
+
+        startup_supported = self.startup_manager.supported
+        var_startup = tk.BooleanVar(value=self.startup_manager.is_enabled() if startup_supported else False)
+        var_start_in_tray = tk.BooleanVar(value=self.studio_settings.get("start_in_tray", True))
+        var_min_tray = tk.BooleanVar(value=self.studio_settings.get("minimize_to_tray", True))
+        var_close_tray = tk.BooleanVar(value=self.studio_settings.get("close_to_tray", True))
+
+        # Card 1: Windows Auto-Startup (winreg Run key)
+        card_run = tk.Frame(
+            body,
+            bg=VoltTheme.CANVAS_SOFT,
+            highlightbackground=VoltTheme.HAIRLINE,
+            highlightthickness=1,
+            padx=16,
+            pady=12,
+        )
+        card_run.pack(fill=tk.X, pady=(0, 12))
+        tk.Label(
+            card_run,
+            text="W I N D O W S   A U T O - S T A R T U P  ( H K C U \\ R U N )",
+            bg=VoltTheme.CANVAS_SOFT,
+            fg=VoltTheme.MUTE,
+            font=self.f_eyebrow,
+        ).pack(anchor="w", pady=(0, 8))
+
+        VoltToggle(
+            card_run,
+            label="Windows 로그인 시 Persona Studio 자동실행" + ("" if startup_supported else " (Windows 전용)"),
+            variable=var_startup,
+            font=self.f_body_bold,
+            bg=VoltTheme.CANVAS_SOFT,
+            locked=not startup_supported,
+        ).pack(anchor="w", pady=(0, 6))
+        VoltToggle(
+            card_run,
+            label="자동실행 시 백그라운드 저메모리 트레이로 조용히 시작 (--tray)",
+            variable=var_start_in_tray,
+            font=self.f_sm,
+            bg=VoltTheme.CANVAS_SOFT,
+            locked=not startup_supported,
+        ).pack(anchor="w", pady=(0, 8))
+
+        cmd_preview_var = tk.StringVar()
+
+        def _update_cmd_preview(*_args: Any) -> None:
+            if not startup_supported:
+                cmd_preview_var.set("현재 OS에서는 Windows Run 레지스트리가 비활성화됩니다.")
+                return
+            if var_startup.get():
+                cmd = self.startup_manager.expected_command(start_in_tray=var_start_in_tray.get())
+                cmd_preview_var.set(f"HKCU\\{RUN_REGISTRY_SUBKEY}\\{DEFAULT_STARTUP_VALUE_NAME}\n→ {cmd}")
+            else:
+                cmd_preview_var.set(f"미등록 — 저장 시 {DEFAULT_STARTUP_VALUE_NAME} 키를 제거합니다.")
+
+        var_startup.trace_add("write", _update_cmd_preview)
+        var_start_in_tray.trace_add("write", _update_cmd_preview)
+        _update_cmd_preview()
+
+        tk.Label(
+            card_run,
+            textvariable=cmd_preview_var,
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.MUTE,
+            font=self.f_mono_sm,
+            justify=tk.LEFT,
+            wraplength=516,
+            anchor="w",
+            padx=10,
+            pady=6,
+        ).pack(fill=tk.X)
+
+        # Card 2: Low-Memory Tray Mode
+        card_tray = tk.Frame(
+            body,
+            bg=VoltTheme.CANVAS_SOFT,
+            highlightbackground=VoltTheme.HAIRLINE,
+            highlightthickness=1,
+            padx=16,
+            pady=12,
+        )
+        card_tray.pack(fill=tk.X, pady=(0, 12))
+        tk.Label(
+            card_tray,
+            text="L O W - M E M O R Y   T R A Y   M O D E",
+            bg=VoltTheme.CANVAS_SOFT,
+            fg=VoltTheme.MUTE,
+            font=self.f_eyebrow,
+        ).pack(anchor="w", pady=(0, 8))
+
+        VoltToggle(
+            card_tray,
+            label="창 최소화 시 트레이로 숨기고 포트레이트 캐시 즉시 해제 (+ gc.collect)",
+            variable=var_min_tray,
+            font=self.f_sm,
+            bg=VoltTheme.CANVAS_SOFT,
+        ).pack(anchor="w", pady=(0, 6))
+        VoltToggle(
+            card_tray,
+            label="창 닫기(X) 시 종료 대신 트레이로 유지 (완전 종료: 트레이 메뉴 또는 Ctrl+Q)",
+            variable=var_close_tray,
+            font=self.f_sm,
+            bg=VoltTheme.CANVAS_SOFT,
+        ).pack(anchor="w", pady=(0, 10))
+
+        mem_row = tk.Frame(card_tray, bg=VoltTheme.CANVAS_SOFT)
+        mem_row.pack(fill=tk.X)
+        mem_var = tk.StringVar()
+
+        def _refresh_mem_label() -> None:
+            stats = self.portrait_card.memory_stats() if self.portrait_card else {
+                "cached_entries": 0,
+                "cached_frames": 0,
+            }
+            rss_kb = get_process_rss_kb()
+            rss_txt = f"{rss_kb / 1024.0:.1f} MB" if rss_kb is not None else "N/A"
+            mem_var.set(
+                f"워킹셋: {rss_txt} · 캐시 아바타 {stats['cached_entries']}개 ({stats['cached_frames']} frames)"
+            )
+
+        def _prune_cache_now() -> None:
+            removed = self.portrait_card.prune_inactive_cache() if self.portrait_card else 0
+            trim_process_memory()
+            _refresh_mem_label()
+            self._set_status(f"LOW-MEM — 비활성 아바타 캐시 {removed}프레임 해제 및 GC 완료")
+
+        _refresh_mem_label()
+        tk.Label(
+            mem_row,
+            textvariable=mem_var,
+            bg=VoltTheme.CANVAS_SOFT,
+            fg=VoltTheme.PRIMARY_SOFT,
+            font=self.f_mono_sm,
+            anchor="w",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        VoltButton(
+            mem_row,
+            text="캐시 정리",
+            command=_prune_cache_now,
+            variant="outline",
+            font=self.f_mono_sm,
+            padx=10,
+            pady=3,
+            canvas_bg=VoltTheme.CANVAS_SOFT,
+        ).pack(side=tk.RIGHT)
+
+        def _save_system_settings() -> None:
+            self._save_studio_settings(
+                {
+                    "minimize_to_tray": bool(var_min_tray.get()),
+                    "close_to_tray": bool(var_close_tray.get()),
+                    "start_in_tray": bool(var_start_in_tray.get()),
+                }
+            )
+            if startup_supported:
+                try:
+                    self.startup_manager.set_enabled(
+                        bool(var_startup.get()),
+                        start_in_tray=bool(var_start_in_tray.get()),
+                    )
+                except Exception as exc:
+                    self._volt_alert("자동실행 저장 실패", str(exc), eyebrow="E R R O R", tone="danger")
+                    return
+            startup_lbl = "ON" if (startup_supported and var_startup.get()) else "OFF"
+            self._set_status(f"SYSTEM — 자동실행 {startup_lbl} · 트레이 설정 저장 완료")
+            win.destroy()
+
+        btn_row = tk.Frame(body, bg=VoltTheme.CANVAS)
+        btn_row.pack(fill=tk.X, pady=(8, 0))
+        if self._can_use_tray():
+            VoltButton(
+                btn_row,
+                text="지금 트레이로 숨기기",
+                command=lambda: (win.destroy(), self.enter_tray_mode()),
+                variant="outline",
+                font=self.f_sm_bold,
+                padx=12,
+                pady=6,
+            ).pack(side=tk.LEFT, padx=(0, 8))
+        VoltButton(
+            btn_row,
+            text="완전 종료",
+            command=lambda: (win.destroy(), self.quit_app()),
+            variant="danger",
+            font=self.f_sm_bold,
+            padx=12,
+            pady=6,
+        ).pack(side=tk.LEFT)
+        VoltButton(
+            btn_row,
+            text="저장",
+            command=_save_system_settings,
+            variant="primary",
+            font=self.f_sm_bold,
+            padx=18,
+            pady=6,
+        ).pack(side=tk.RIGHT)
+        VoltButton(
+            btn_row,
+            text="취소",
+            command=win.destroy,
+            variant="outline",
+            font=self.f_sm_bold,
+            padx=14,
+            pady=6,
+        ).pack(side=tk.RIGHT, padx=(0, 8))
+
+        win.focus_force()
+        return win
+
+
+def parse_studio_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(prog="persona_studio", add_help=True)
+    parser.add_argument(
+        "--tray",
+        "--minimized",
+        dest="tray",
+        action="store_true",
+        help="Start hidden in the low-memory system tray without decoding portraits.",
+    )
+    parser.add_argument(
+        "--no-tray",
+        dest="no_tray",
+        action="store_true",
+        help="Disable system tray integration and run as a regular desktop window.",
+    )
+    return parser.parse_args(list(argv) if argv is not None else [])
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = parse_studio_args(argv if argv is not None else sys.argv[1:])
+
+    guard = SingleInstanceGuard()
+    if IS_WINDOWS and not args.no_tray:
+        if not guard.acquire():
+            if not args.tray:
+                guard.notify_existing()
+            return 0
+
     if sys.platform == "win32":
         try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MethodOfLoci.PersonaStudio")
@@ -2408,10 +3107,20 @@ def main() -> int:
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
             pass
-    root = tk.Tk()
-    PersonaStudioApp(root)
-    root.mainloop()
-    return 0
+
+    try:
+        root = tk.Tk()
+        if args.tray and IS_WINDOWS and not args.no_tray:
+            root.withdraw()
+        PersonaStudioApp(
+            root,
+            enable_tray=IS_WINDOWS and not args.no_tray,
+            start_in_tray=bool(args.tray),
+        )
+        root.mainloop()
+        return 0
+    finally:
+        guard.release()
 
 
 if __name__ == "__main__":

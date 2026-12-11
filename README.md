@@ -45,13 +45,15 @@ MethodOfLoci\
 ├── adapters\
 │   ├── cli.py                  # 터미널 CLI 진입점 (기억 + 페르소나 + 애드온 관리)
 │   ├── mcp_server.py           # 무의존성 JSON-RPC 2.0 stdio MCP 서버 (툴 6개)
-│   └── persona_studio.py       # 무의존성 Tkinter 페르소나 스튜디오 (설치된 애드온 동적 렌더링)
-├── persona_studio.pyw          # Persona Studio 무콘솔 더블클릭 실행기
+│   ├── persona_studio.py       # 무의존성 Tkinter 페르소나 스튜디오 (설치된 애드온 동적 렌더링)
+│   └── studio_system.py        # Windows 자동실행(winreg), 순수 Win32 트레이, 단일 인스턴스 및 저메모리 트림
+├── persona_studio.pyw          # Persona Studio 무콘솔 더블클릭 실행기 (--tray 지원)
 ├── seed.py                     # 신규 설치용 예시 L0/L1 시드 스크립트 (멱등)
 ├── AGENTS.md                   # AI 에이전트 기억 운영 프로토콜
 └── tests\
     ├── test_loci.py            # 기억 엔진·검색·격리·MCP·동시성 테스트
-    └── test_personas_sync.py   # SSOT·동적 애드온 격리·핫스왑·동기화 테스트
+    ├── test_personas_sync.py   # SSOT·동적 애드온 격리·핫스왑·동기화 테스트
+    └── test_studio_system.py   # Windows 자동실행·저메모리 트레이·포트레이트 캐시 해제 테스트
 ```
 
 ## 핵심 특징
@@ -158,6 +160,7 @@ py -3 -m unittest discover -s tests -v
 
 ## 6. 최근 업데이트 내역
 
+- Windows 자동실행 및 저메모리 트레이 모드: 외부 패키지 없이 `winreg` HKCU Run 키 등록, 순수 Win32 `Shell_NotifyIconW` 시스템 트레이(빠른 페르소나 핫스왑, 기억 진단, 자동실행 토글, 단일 인스턴스 복원), 최소화·닫기 시 포트레이트 캐시 해제 + `gc.collect()` + 워킹셋 트림, `--tray` 무창 기동을 지원합니다.
 - **기본 배포 페르소나 안젤라 탑재**: 원작자 허락을 받아 `personas.example/angela/`(배포용 프롬프트 + 4단 모션 아바타 GIF)를 기본 페르소나로 포함하고, 중립 `assistant` 템플릿을 함께 제공해 즉시 핫스왑 체험이 가능하도록 구성했습니다.
 - **페르소나별 SSOT 포트레이트 시스템**: `personas/<id>/avatar.(gif|png)` 구조와 제로 디펜던시 지연 로딩 `VoltPortraitCard`를 추가해 페르소나 전환·클릭·저장·핫스왑 시 아바타가 즉시 반응합니다.
 - **Antigravity 플러그인 로고 자동 연동**: 핫스왑 및 동기화 시 활성 페르소나의 아바타(없으면 앱 기본 아이콘)가 `Persona-Studio/assets/logo.png`에 자동 반영됩니다.

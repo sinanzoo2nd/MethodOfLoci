@@ -13,7 +13,7 @@ def _launch() -> None:
     try:
         from adapters.persona_studio import main
 
-        main()
+        main(sys.argv[1:])
     except Exception:
         err_log = os.path.join(SCRIPT_DIR, "persona_studio_error.log")
         err_text = traceback.format_exc()
