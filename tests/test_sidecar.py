@@ -17,7 +17,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from addons.antigravity import AntigravityAddon, SIDECAR_FOLDER_NAME
-from loci import PersonaStore
+from loci import PersonaStore, PersonaSyncEngine, PersonaVisualStore
 from sidecars.loci_stage.assets_resolver import PersonaVisualResolver
 from sidecars.loci_stage.server import SidecarState, create_server, inject_sidecar_query
 from sidecars.loci_stage.telemetry import (
@@ -225,12 +225,25 @@ class TestPersonaStageSidecar(unittest.TestCase):
         (model_dir / "evil.py").write_text("print(1)", encoding="utf-8")
 
         resolver = PersonaVisualResolver(self.store)
+        vis_store = PersonaVisualStore(self.store)
         vis_before = resolver.describe_persona_visuals("angela")
         self.assertEqual(vis_before["mode"], "avatar")
 
-        link_res = resolver.set_linked_live2d_path("angela", str(model_dir))
+        # Live2D link is managed by core PersonaVisualStore and persisted in personas/<id>/meta.json
+        link_res = vis_store.set_live2d_path("angela", str(model_dir))
         self.assertTrue(link_res["ok"])
         self.assertTrue(link_res["linked"])
+        meta_saved = json.loads((self.personas_dir / "angela" / "meta.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta_saved["visuals"]["live2d_path"], str(model3.resolve()))
+
+        # Saving persona text fields via PersonaStore.save_persona must preserve meta.json -> visuals!
+        self.store.save_persona(
+            persona_id="angela",
+            display_name="안젤라",
+            description="수정된 설명",
+            prompt="Updated prompt",
+        )
+        self.assertEqual(vis_store.get_linked_live2d_path("angela"), str(model3.resolve()))
 
         vis_after = resolver.describe_persona_visuals("angela")
         self.assertEqual(vis_after["mode"], "live2d")
@@ -242,10 +255,14 @@ class TestPersonaStageSidecar(unittest.TestCase):
         self.assertIsNone(resolver.resolve_live2d_asset("angela", "../secret.json"))
         self.assertIsNone(resolver.resolve_live2d_asset("angela", "evil.py"))
 
-        # Unlinking restores avatar fallback
-        unlink_res = resolver.set_linked_live2d_path("angela", "")
+        # Legacy config.json -> sidecar.live2d_paths remains readable and cleans up on core clear
+        cfg = self.store.load_config()
+        cfg["sidecar"] = {"live2d_paths": {"angela": str(model3)}}
+        self.store.save_config(cfg)
+        unlink_res = vis_store.clear_live2d("angela")
         self.assertFalse(unlink_res["linked"])
         self.assertEqual(resolver.describe_persona_visuals("angela")["mode"], "avatar")
+        self.assertNotIn("sidecar", self.store.load_config())
 
     def test_http_server_contract_auth_switch_and_live2d_serving(self) -> None:
         # Link a dummy model for cattleya
@@ -335,8 +352,9 @@ class TestPersonaStageSidecar(unittest.TestCase):
                 self.assertEqual(sw["switched_to"], "cattleya")
             self.assertEqual(self.store.load_config()["default_persona"], "cattleya")
 
-            # 5. Link Live2D model via API and fetch binary .moc3
-            link_req = urllib.request.Request(
+            # 5. Sidecar is read-only for visual assets (POST /api/live2d/link removed -> 404);
+            #    linking through core PersonaVisualStore serves binary .moc3 immediately
+            stale_link_req = urllib.request.Request(
                 f"{base}/api/live2d/link",
                 data=json.dumps({"persona_id": "cattleya", "model_path": str(model_dir)}).encode("utf-8"),
                 method="POST",
@@ -345,9 +363,13 @@ class TestPersonaStageSidecar(unittest.TestCase):
                     "X-Sidecar-Token": "secret-sidecar-token",
                 },
             )
-            with urllib.request.urlopen(link_req, timeout=3) as r:
-                lres = json.loads(r.read())
-                self.assertTrue(lres["linked"])
+            with self.assertRaises(urllib.error.HTTPError) as ctx404:
+                urllib.request.urlopen(stale_link_req, timeout=3)
+            self.assertEqual(ctx404.exception.code, 404)
+            ctx404.exception.close()
+
+            lres = PersonaVisualStore(self.store).set_live2d_path("cattleya", str(model_dir))
+            self.assertTrue(lres["linked"])
 
             with urllib.request.urlopen(f"{base}/api/live2d/cattleya/cat.moc3", timeout=3) as r:
                 self.assertEqual(r.status, 200)
@@ -380,6 +402,63 @@ class TestPersonaStageSidecar(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_core_switch_and_cli_visual_management(self) -> None:
+        from adapters import cli
+
+        engine = PersonaSyncEngine(
+            personas_dir=self.personas_dir,
+            db_path=self.db_path,
+            addons_dir=self.empty_addons_dir,
+        )
+        sw = engine.switch_persona("cattleya")
+        self.assertTrue(sw["ok"])
+        self.assertEqual(sw["switched_to"], "cattleya")
+        self.assertEqual(self.store.load_config()["default_persona"], "cattleya")
+
+        model_dir = self.root / "cli_l2d"
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "hero.moc3").write_bytes(b"MOC3_CLI")
+        (model_dir / "hero.model3.json").write_text(
+            json.dumps({"Version": 3, "FileReferences": {"Moc": "hero.moc3", "Textures": []}}),
+            encoding="utf-8",
+        )
+
+        rc = cli.main(
+            [
+                "--db",
+                str(self.db_path),
+                "--personas-dir",
+                str(self.personas_dir),
+                "--addons-dir",
+                str(self.empty_addons_dir),
+                "persona",
+                "visual",
+                "cattleya",
+                "--live2d",
+                str(model_dir),
+            ]
+        )
+        self.assertEqual(rc, 0)
+        vis = PersonaVisualStore(self.store).describe_visuals("cattleya")
+        self.assertEqual(vis["mode"], "live2d")
+
+        rc_clear = cli.main(
+            [
+                "--db",
+                str(self.db_path),
+                "--personas-dir",
+                str(self.personas_dir),
+                "--addons-dir",
+                str(self.empty_addons_dir),
+                "persona",
+                "visual",
+                "cattleya",
+                "--clear-live2d",
+            ]
+        )
+        self.assertEqual(rc_clear, 0)
+        self.assertEqual(PersonaVisualStore(self.store).describe_visuals("cattleya")["mode"], "placeholder")
 
     def test_antigravity_addon_bundles_native_sidecar_manifest(self) -> None:
         agy = AntigravityAddon()

@@ -45,7 +45,7 @@
               <div class="placeholder-ring">
                 <span id="placeholder-initial">A</span>
               </div>
-              <p class="placeholder-hint">Live2D 모델 또는 아바타를 연결하십시오</p>
+              <p class="placeholder-hint">Persona Studio에서 Live2D 모델, 2.5D 퍼펫 또는 아바타를 등록하십시오</p>
             </div>
           </div>
 
@@ -58,7 +58,6 @@
               <button type="button" class="chip-btn hidden" id="btn-expr" aria-label="표정 전환">표정</button>
               <button type="button" class="chip-btn hidden" id="btn-pose" aria-label="포즈 전환">포즈</button>
               <button type="button" class="chip-btn hidden" id="btn-cam-reset" aria-label="카메라 초기화">리셋</button>
-              <button type="button" class="chip-btn accent" id="btn-link-live2d" aria-label="Live2D 모델 연결">Live2D</button>
             </div>
           </div>
 
@@ -147,51 +146,6 @@
       <span class="mono-meta" id="foot-conv">NO SESSION</span>
     </footer>
   </div>
-
-  <!-- Native Modal Dialog for linking a local Live2D .model3.json -->
-  <dialog id="live2d-dialog" class="volt-dialog" aria-labelledby="live2d-dialog-title">
-    <form method="dialog" class="dialog-inner" id="live2d-form">
-      <div class="dialog-head">
-        <div>
-          <p class="eyebrow accent-text">LIVE2D WEBGL STAGE</p>
-          <h2 id="live2d-dialog-title" class="dialog-title">Live2D 모델 경로 연결</h2>
-        </div>
-        <button type="button" class="icon-btn" id="btn-dialog-close" aria-label="닫기">
-          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-            <path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/>
-          </svg>
-        </button>
-      </div>
-
-      <div class="dialog-body">
-        <label for="live2d-path-input" class="field-label">
-          대상 페르소나: <strong id="dialog-persona-label">—</strong>
-        </label>
-        <p id="live2d-path-hint" class="field-hint">
-          보유 중인 <code>.model3.json</code> 파일 또는 모델 폴더의 절대 경로를 입력하십시오. 비워두고 저장하면 연결을 해제하고 기본 아바타 스테이지로 복귀합니다.
-        </p>
-        <input
-          id="live2d-path-input"
-          name="model_path"
-          type="text"
-          class="volt-input"
-          autocomplete="off"
-          spellcheck="false"
-          aria-describedby="live2d-path-hint"
-          placeholder="예: D:\Models\Angela\angela.model3.json"
-        >
-        <p class="dialog-error hidden" id="live2d-dialog-error" role="alert"></p>
-      </div>
-
-      <div class="dialog-actions">
-        <button type="button" class="btn danger" id="btn-live2d-unlink">연결 해제</button>
-        <div class="dialog-actions-right">
-          <button type="button" class="btn outline" id="btn-live2d-cancel">취소</button>
-          <button type="submit" class="btn primary" id="btn-live2d-save">연결 저장</button>
-        </div>
-      </div>
-    </form>
-  </dialog>
 
   <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 

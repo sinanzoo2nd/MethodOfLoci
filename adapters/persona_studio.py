@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+import os
+import subprocess
 import sys
 import tkinter as tk
 import tkinter.font as tkfont
@@ -48,6 +50,7 @@ from loci import (
     MemoryPalace,
     PersonaStore,
     PersonaSyncEngine,
+    PersonaVisualStore,
     slugify_persona_id,
 )
 
@@ -767,6 +770,7 @@ class PersonaStudioApp:
         self.launcher_path = Path(launcher_path) if launcher_path else (ROOT_DIR / "persona_studio.pyw")
         self.store = PersonaStore(personas_dir)
         self.store.ensure_initialized()
+        self.visuals = PersonaVisualStore(self.store)
         self.engine = PersonaSyncEngine(
             personas_dir=personas_dir,
             db_path=db_path,
@@ -792,8 +796,15 @@ class PersonaStudioApp:
         self._minimize_scheduled: bool = False
         self._pending_reload_id: Optional[str] = None
         self._external_poll_id: Optional[str] = None
-        self._last_external_sig: Tuple[int, int] = (0, 0)
+        self._last_external_sig: Tuple[int, int, int] = (0, 0, 0)
         self._last_observed_default: str = ""
+
+        # Stage Visuals tab bindings (SSOT managed by PersonaVisualStore)
+        self.var_live2d_path = tk.StringVar()
+        self.var_visual_summary = tk.StringVar(value="활성 스테이지 모드를 확인하는 중입니다.")
+        self.var_live2d_meta = tk.StringVar(value="연결된 Live2D 모델 없음")
+        self.var_puppet_meta = tk.StringVar(value="2.5D 퍼펫 미생성")
+        self.visual_mode_pill: Optional[VoltPill] = None
 
         # Dynamic addon bindings
         self.addon_field_specs: List[Tuple[AddonPlugin, FieldSpec]] = []
@@ -883,6 +894,7 @@ class PersonaStudioApp:
             saved = self.store.set_avatar(self.current_id, picked)
             rec = self.store.get_persona(self.current_id)
             self._refresh_portrait(rec, auto_play=True)
+            self._refresh_visuals_tab()
             self._set_status(f"AVATAR — personas/{self.current_id}/{saved.name} 등록 완료")
         except Exception as exc:
             self._volt_alert("아바타 등록 실패", str(exc), eyebrow="E R R O R", tone="danger")
@@ -903,6 +915,7 @@ class PersonaStudioApp:
         self.store.remove_avatar(self.current_id)
         rec = self.store.get_persona(self.current_id)
         self._refresh_portrait(rec, auto_play=False)
+        self._refresh_visuals_tab()
         self._set_status(f"AVATAR — {self.current_id} 아바타 제거 완료")
 
     def _apply_app_icon(self) -> None:
@@ -1146,6 +1159,7 @@ class PersonaStudioApp:
             ("meta", "01  기본 정보 · 스코프"),
             ("prompt", "02  코어 프롬프트  prompt.md"),
             ("addons", f"03  앱별 애드온  addons/ ({len(self.addons)})"),
+            ("visuals", "04  비주얼 · 스테이지  live2d / puppet"),
         ]
         for key, label in tabs_spec:
             wrap = tk.Frame(tab_bar, bg=VoltTheme.CANVAS, cursor="hand2")
@@ -1167,6 +1181,7 @@ class PersonaStudioApp:
             "meta": self._build_meta_tab(self.tab_host),
             "prompt": self._build_prompt_tab(self.tab_host),
             "addons": self._build_addons_tab(self.tab_host),
+            "visuals": self._build_visuals_tab(self.tab_host),
         }
         self._switch_tab("meta")
 
@@ -1663,6 +1678,370 @@ class PersonaStudioApp:
 
         return page
 
+    def _build_visuals_tab(self, parent: tk.Misc) -> tk.Frame:
+        page = tk.Frame(parent, bg=VoltTheme.CANVAS)
+
+        # Card 1: Active Stage Visual Mode Summary (Core SSOT)
+        card_mode = tk.Frame(
+            page,
+            bg=VoltTheme.CANVAS,
+            highlightbackground=VoltTheme.HAIRLINE,
+            highlightthickness=1,
+            padx=20,
+            pady=14,
+        )
+        card_mode.pack(fill=tk.X, pady=(0, 14))
+
+        mode_hdr = tk.Frame(card_mode, bg=VoltTheme.CANVAS)
+        mode_hdr.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(
+            mode_hdr,
+            text="S T A G E   V I S U A L   S S O T",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.MUTE,
+            font=self.f_eyebrow,
+        ).pack(side=tk.LEFT)
+        self.visual_mode_pill = VoltPill(
+            mode_hdr,
+            text="MODE: -",
+            font=self.f_mono_sm,
+            fg=VoltTheme.PRIMARY_SOFT,
+            bg=VoltTheme.CANVAS_SOFT,
+            border=VoltTheme.HAIRLINE,
+            canvas_bg=VoltTheme.CANVAS,
+        )
+        self.visual_mode_pill.pack(side=tk.RIGHT)
+
+        mode_row = tk.Frame(card_mode, bg=VoltTheme.CANVAS)
+        mode_row.pack(fill=tk.X)
+        tk.Label(
+            mode_row,
+            textvariable=self.var_visual_summary,
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.BODY,
+            font=self.f_sm,
+            anchor="w",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        VoltButton(
+            mode_row,
+            text="페르소나 폴더 열기",
+            command=lambda: self._open_persona_folder(""),
+            variant="outline",
+            font=self.f_sm_bold,
+            padx=12,
+            pady=5,
+        ).pack(side=tk.RIGHT)
+
+        # Card 2: Live2D Cubism Model SSOT Link (`meta.json -> visuals.live2d_path`)
+        card_l2d = tk.Frame(
+            page,
+            bg=VoltTheme.CANVAS,
+            highlightbackground=VoltTheme.HAIRLINE,
+            highlightthickness=1,
+            padx=20,
+            pady=16,
+        )
+        card_l2d.pack(fill=tk.X, pady=(0, 14))
+
+        tk.Label(
+            card_l2d,
+            text="L I V E 2 D   C U B I S M   M O D E L   ( . m o d e l 3 . j s o n )",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.MUTE,
+            font=self.f_eyebrow,
+        ).pack(anchor="w", pady=(0, 6))
+        tk.Label(
+            card_l2d,
+            text="Live2D 모델 경로는 personas/<id>/meta.json에 저장되며 Persona Stage가 이를 읽기 전용으로 렌더링합니다.",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.MUTE,
+            font=self.f_sm,
+        ).pack(anchor="w", pady=(0, 10))
+
+        l2d_inp_row = tk.Frame(card_l2d, bg=VoltTheme.CANVAS)
+        l2d_inp_row.pack(fill=tk.X, pady=(0, 10))
+        self._make_input_frame(l2d_inp_row, self.var_live2d_path, mono=True).pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8)
+        )
+        VoltButton(
+            l2d_inp_row,
+            text="파일 찾기",
+            command=self._pick_live2d_model,
+            variant="outline",
+            font=self.f_sm_bold,
+            padx=12,
+            pady=6,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        VoltButton(
+            l2d_inp_row,
+            text="연결 저장",
+            command=self._save_live2d_link,
+            variant="primary",
+            font=self.f_sm_bold,
+            padx=14,
+            pady=6,
+        ).pack(side=tk.LEFT)
+
+        l2d_foot = tk.Frame(card_l2d, bg=VoltTheme.CANVAS)
+        l2d_foot.pack(fill=tk.X)
+        tk.Label(
+            l2d_foot,
+            textvariable=self.var_live2d_meta,
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.BODY,
+            font=self.f_mono_sm,
+            anchor="w",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        VoltButton(
+            l2d_foot,
+            text="연결 해제",
+            command=self._clear_live2d_link,
+            variant="danger",
+            font=self.f_sm_bold,
+            padx=12,
+            pady=5,
+        ).pack(side=tk.RIGHT)
+
+        # Card 3: Built-in 2.5D Spring-Physics Puppet (`personas/<id>/puppet/`)
+        card_pup = tk.Frame(
+            page,
+            bg=VoltTheme.CANVAS,
+            highlightbackground=VoltTheme.HAIRLINE,
+            highlightthickness=1,
+            padx=20,
+            pady=16,
+        )
+        card_pup.pack(fill=tk.X)
+
+        tk.Label(
+            card_pup,
+            text="2 . 5 D   L A Y E R E D   P U P P E T   ( p u p p e t / )",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.MUTE,
+            font=self.f_eyebrow,
+        ).pack(anchor="w", pady=(0, 6))
+        tk.Label(
+            card_pup,
+            text="Live2D 모델이 없을 때 우선 표시되는 다중 표정·포즈 2.5D 퍼펫입니다. puppet_sources/에 표정·포즈를 추가한 뒤 재빌드할 수 있습니다.",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.MUTE,
+            font=self.f_sm,
+            wraplength=760,
+            justify=tk.LEFT,
+        ).pack(anchor="w", pady=(0, 10))
+
+        tk.Label(
+            card_pup,
+            textvariable=self.var_puppet_meta,
+            bg=VoltTheme.CANVAS_SOFT,
+            fg=VoltTheme.PRIMARY_SOFT,
+            font=self.f_mono_sm,
+            anchor="w",
+            padx=12,
+            pady=8,
+        ).pack(fill=tk.X, pady=(0, 12))
+
+        pup_btns = tk.Frame(card_pup, bg=VoltTheme.CANVAS)
+        pup_btns.pack(fill=tk.X)
+        VoltButton(
+            pup_btns,
+            text="원본 PNG로 퍼펫 빌드",
+            command=self._build_puppet_from_png,
+            variant="primary",
+            font=self.f_sm_bold,
+            padx=14,
+            pady=6,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        VoltButton(
+            pup_btns,
+            text="소스 폴더 열기",
+            command=lambda: self._open_persona_folder("puppet_sources"),
+            variant="outline",
+            font=self.f_sm_bold,
+            padx=12,
+            pady=6,
+        ).pack(side=tk.LEFT, padx=(0, 8))
+        VoltButton(
+            pup_btns,
+            text="퍼펫 폴더 열기",
+            command=lambda: self._open_persona_folder("puppet"),
+            variant="outline",
+            font=self.f_sm_bold,
+            padx=12,
+            pady=6,
+        ).pack(side=tk.LEFT)
+        VoltButton(
+            pup_btns,
+            text="퍼펫 초기화",
+            command=self._clear_persona_puppet,
+            variant="danger",
+            font=self.f_sm_bold,
+            padx=12,
+            pady=6,
+        ).pack(side=tk.RIGHT)
+
+        return page
+
+    def _open_persona_folder(self, sub: str = "") -> None:
+        if not self.current_id:
+            return
+        target = self.store.persona_dir(self.current_id)
+        if sub:
+            target = target / sub
+        target.mkdir(parents=True, exist_ok=True)
+        try:
+            if sys.platform == "win32":
+                os.startfile(str(target))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(target)])
+            else:
+                subprocess.Popen(["xdg-open", str(target)])
+        except Exception as exc:
+            self._volt_alert("폴더 열기 실패", str(exc), eyebrow="E R R O R", tone="danger")
+
+    def _refresh_visuals_tab(self) -> None:
+        if not self.current_id:
+            self.var_live2d_path.set("")
+            self.var_visual_summary.set("페르소나를 선택하십시오.")
+            self.var_live2d_meta.set("연결된 Live2D 모델 없음")
+            self.var_puppet_meta.set("2.5D 퍼펫 미생성")
+            if self.visual_mode_pill is not None:
+                self.visual_mode_pill.set_text("MODE: -")
+            return
+
+        vis = self.visuals.describe_visuals(self.current_id)
+        mode = str(vis.get("mode") or "placeholder").upper()
+        if self.visual_mode_pill is not None:
+            self.visual_mode_pill.set_text(f"ACTIVE: {mode}")
+
+        self.var_visual_summary.set(
+            f"우선순위: Live2D → 2.5D 퍼펫 → 스테이지 → 아바타  |  현재 표시 모드: {mode}"
+        )
+
+        linked = self.visuals.get_linked_live2d_path(self.current_id)
+        l2d = vis.get("live2d")
+        self.var_live2d_path.set(linked or (l2d["model_path"] if l2d else ""))
+        if l2d:
+            exps = len(l2d.get("expressions") or [])
+            mots = len(l2d.get("motion_groups") or [])
+            self.var_live2d_meta.set(f"연결됨: {l2d['model_file']}  ·  표정 {exps}개 · 모션 {mots}그룹")
+        elif linked:
+            self.var_live2d_meta.set("경로가 등록되어 있으나 .model3.json/.moc3를 찾을 수 없습니다.")
+        else:
+            self.var_live2d_meta.set("연결된 Live2D 모델 없음 (personas/<id>/live2d/ 또는 외부 경로 지정 가능)")
+
+        pup = vis.get("puppet")
+        if pup:
+            exps = len(pup.get("expressions") or [])
+            poses = len(pup.get("poses") or [])
+            parts = int(pup.get("parts_count") or 0)
+            self.var_puppet_meta.set(
+                f"v{pup.get('version', 1)} 퍼펫 활성  ·  {parts}파츠 · {exps}표정 · {poses}포즈  ({pup['manifest_path']})"
+            )
+        else:
+            self.var_puppet_meta.set("2.5D 퍼펫 미생성 — 투명 RGBA 스탠딩 PNG를 선택해 자동 빌드할 수 있습니다.")
+
+    def _pick_live2d_model(self) -> None:
+        if not self.current_id:
+            return
+        picked = filedialog.askopenfilename(
+            title=f"'{self.current_id}' Live2D 모델 (.model3.json) 선택",
+            filetypes=[("Live2D Model", "*.model3.json"), ("JSON files", "*.json"), ("All files", "*.*")],
+            parent=self.root,
+        )
+        if picked:
+            self.var_live2d_path.set(picked)
+            self._save_live2d_link()
+
+    def _save_live2d_link(self) -> None:
+        if not self.current_id:
+            return
+        raw = self.var_live2d_path.get().strip()
+        try:
+            res = self.visuals.set_live2d_path(self.current_id, raw)
+            self._sync_external_baseline()
+            self._refresh_visuals_tab()
+            if res.get("linked"):
+                self._set_status(f"LIVE2D — personas/{self.current_id}/meta.json에 모델 연결 저장 완료")
+            else:
+                self._set_status(f"LIVE2D — {self.current_id} Live2D 연결 해제 완료")
+        except Exception as exc:
+            self._volt_alert("Live2D 연결 오류", str(exc), eyebrow="E R R O R", tone="danger")
+
+    def _clear_live2d_link(self) -> None:
+        if not self.current_id:
+            return
+        try:
+            self.visuals.clear_live2d(self.current_id)
+            self._sync_external_baseline()
+            self._refresh_visuals_tab()
+            self._set_status(f"LIVE2D — {self.current_id} Live2D 모델 연결 해제 완료")
+        except Exception as exc:
+            self._volt_alert("Live2D 해제 오류", str(exc), eyebrow="E R R O R", tone="danger")
+
+    def _build_puppet_from_png(self) -> None:
+        if not self.current_id:
+            return
+        picked = filedialog.askopenfilename(
+            title=f"'{self.current_id}' 2.5D 퍼펫 원본 스탠딩 PNG 선택",
+            filetypes=[("PNG Images", "*.png"), ("Image files", "*.png;*.webp;*.jpg;*.jpeg"), ("All files", "*.*")],
+            parent=self.root,
+        )
+        if not picked:
+            return
+        try:
+            from loci.puppet import build_persona_puppet
+        except ImportError as exc:
+            self._volt_alert(
+                "빌드 패키지 필요",
+                f"2.5D 퍼펫 자동 빌드에는 Pillow와 numpy가 필요합니다.\n\npip install pillow numpy\n\n({exc})",
+                eyebrow="R E Q U I R E M E N T",
+                tone="warn",
+            )
+            return
+
+        pid = self.current_id
+        out_dir = self.visuals.puppet_dir(pid)
+        src_pack = self.visuals.puppet_sources_dir(pid)
+        try:
+            self._set_status(f"PUPPET — '{pid}' 2.5D 퍼펫 파츠 빌드 중...")
+            self.root.update_idletasks()
+            manifest = build_persona_puppet(picked, out_dir, sources_dir=src_pack)
+            self._sync_external_baseline()
+            self._refresh_visuals_tab()
+            parts_cnt = len(manifest.get("parts") or {})
+            exps_cnt = len(manifest.get("expressions") or [])
+            poses_cnt = len(manifest.get("poses") or [])
+            self._set_status(f"PUPPET — '{pid}' 빌드 완료 ({parts_cnt}파츠 · {exps_cnt}표정 · {poses_cnt}포즈)")
+            self._volt_alert(
+                "2.5D 퍼펫 빌드 완료",
+                f"personas/{pid}/puppet/에 2.5D 퍼펫을 생성했습니다.\n"
+                f"• 파츠: {parts_cnt}개\n• 표정: {exps_cnt}종\n• 포즈: {poses_cnt}종",
+                eyebrow="P U P P E T   B U I L T",
+                tone="primary",
+            )
+        except Exception as exc:
+            self._volt_alert("2.5D 퍼펫 빌드 실패", str(exc), eyebrow="E R R O R", tone="danger")
+
+    def _clear_persona_puppet(self) -> None:
+        if not self.current_id:
+            return
+        if not self.visuals.resolve_puppet_manifest(self.current_id):
+            return
+        if not self._volt_confirm(
+            "2.5D 퍼펫 초기화",
+            f"'{self.current_id}'의 생성된 2.5D 퍼펫(personas/{self.current_id}/puppet/)을 삭제하시겠습니까?\n"
+            "원본 소스(puppet_sources/)는 유지됩니다.",
+            eyebrow="P U P P E T",
+            confirm_text="삭제",
+            danger=True,
+        ):
+            return
+        self.visuals.clear_puppet(self.current_id)
+        self._sync_external_baseline()
+        self._refresh_visuals_tab()
+        self._set_status(f"PUPPET — {self.current_id} 2.5D 퍼펫 초기화 완료")
+
     def _switch_tab(self, key: str) -> None:
         self.active_tab = key
         for k, frame in self.tab_frames.items():
@@ -1820,6 +2199,7 @@ class PersonaStudioApp:
             self.lbl_title.configure(text="페르소나 없음")
             self.scope_pill.set_text("scope: -")
             self._refresh_portrait(None, auto_play=False)
+            self._refresh_visuals_tab()
             self._rebuild_sidebar_rows()
 
     def select_persona(self, persona_id: str) -> None:
@@ -1862,6 +2242,7 @@ class PersonaStudioApp:
         self._update_counters()
         self._rebuild_sidebar_rows()
         self._refresh_portrait(record, auto_play=True)
+        self._refresh_visuals_tab()
 
     # =====================================================================
     # 5. Commands & Modals
@@ -1979,13 +2360,12 @@ class PersonaStudioApp:
             return
         if not self.save_current(play_portrait=False):
             return
-        self.store.set_default_persona(self.current_id)
-        self._sync_external_baseline()
-        self._rebuild_sidebar_rows()
-        self._update_tray_tooltip()
         try:
-            res = self.engine.sync_all()
-            lines = self._format_sync_lines(res["results"])
+            sw = self.engine.switch_persona(self.current_id)
+            self._sync_external_baseline()
+            self._rebuild_sidebar_rows()
+            self._update_tray_tooltip()
+            lines = self._format_sync_lines(sw["sync"]["results"])
             self._set_status(f"HOTSWAPPED — '{self.current_id}'로 전환 및 전체 애드온 동기화 완료")
             self._play_portrait(restart=True)
             self._volt_alert(
@@ -2668,11 +3048,9 @@ class PersonaStudioApp:
         if self._quitting:
             return
         try:
-            self.store.set_default_persona(persona_id)
-            self.engine.sync_all()
+            sw = self.engine.switch_persona(persona_id)
             self._sync_external_baseline()
-            rec = self.store.get_persona(persona_id)
-            disp = (rec.get("display_name") if rec else persona_id) or persona_id
+            disp = str(sw.get("display_name") or persona_id)
             if self._in_tray:
                 # Defer Tk widget updates until window restore to keep tray RAM minimal
                 self._pending_reload_id = persona_id
@@ -2822,7 +3200,7 @@ class PersonaStudioApp:
             self.root.after(60, self._open_doctor_modal)
 
     # ── External SSOT Change Auto-Sync (Sidecar / CLI -> Studio) ──────
-    def _compute_external_sig(self) -> Tuple[int, int]:
+    def _compute_external_sig(self) -> Tuple[int, int, int]:
         try:
             cfg_mtime = self.store.config_path.stat().st_mtime_ns
         except OSError:
@@ -2831,7 +3209,15 @@ class PersonaStudioApp:
             dir_mtime = self.personas_dir.stat().st_mtime_ns
         except OSError:
             dir_mtime = 0
-        return (cfg_mtime, dir_mtime)
+        vis_mtime = 0
+        if self.current_id:
+            pdir = self.store.persona_dir(self.current_id)
+            for cand in (pdir / "meta.json", pdir / "puppet" / "puppet.json"):
+                try:
+                    vis_mtime ^= cand.stat().st_mtime_ns
+                except OSError:
+                    pass
+        return (cfg_mtime, dir_mtime, vis_mtime)
 
     def _sync_external_baseline(self) -> None:
         self._last_external_sig = self._compute_external_sig()
@@ -2890,6 +3276,7 @@ class PersonaStudioApp:
             self._set_status(f"SYNCED (EXTERNAL) — 외부에서 '{new_default}' 활성화 감지")
         else:
             self._rebuild_sidebar_rows()
+            self._refresh_visuals_tab()
             if default_changed:
                 self._set_status(
                     f"SYNCED (EXTERNAL) — 외부에서 '{new_default}' 활성화됨 (편집 중인 내용 유지)"

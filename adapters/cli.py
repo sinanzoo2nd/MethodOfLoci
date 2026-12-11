@@ -19,6 +19,7 @@ from loci import (
     MemoryPalace,
     PersonaStore,
     PersonaSyncEngine,
+    PersonaVisualStore,
 )
 
 
@@ -215,6 +216,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_imp.add_argument("--source", default=None, help="Optional source file/path override")
     p_imp.add_argument("--keep-existing", action="store_true", help="Keep existing prompt.md contents")
 
+    p_vis = psub.add_parser("visual", help="Inspect or manage SSOT stage visuals (Live2D / 2.5D puppet / avatar)")
+    p_vis.add_argument("id", help="Persona ID")
+    p_vis.add_argument("--live2d", default=None, help="Link a Live2D .model3.json file or directory")
+    p_vis.add_argument("--clear-live2d", action="store_true", help="Unlink Live2D model from meta.json")
+    p_vis.add_argument("--build-puppet", default=None, help="Build 2.5D puppet from a standing PNG")
+    p_vis.add_argument("--clear-puppet", action="store_true", help="Delete generated personas/<id>/puppet/ directory")
+
     return p
 
 
@@ -323,13 +331,42 @@ def _handle_persona_cmd(args: argparse.Namespace) -> int:
         return 0
 
     if args.pcmd == "switch":
+        try:
+            res = engine.switch_persona(args.id)
+        except ValueError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        except Exception as exc:
+            print(f"Switch failed: {exc}", file=sys.stderr)
+            return 1
+        _print_result({"switched_to": res["switched_to"], "sync": res["sync"]}, True)
+        return 0
+
+    if args.pcmd == "visual":
+        visuals = PersonaVisualStore(store)
         if not store.get_persona(args.id):
             print(f"Persona '{args.id}' not found.", file=sys.stderr)
             return 1
-        pid = store.set_default_persona(args.id)
-        res = engine.sync_all()
-        _print_result({"switched_to": pid, "sync": res}, True)
-        return 0 if res.get("ok") else 1
+        try:
+            if args.clear_live2d:
+                visuals.clear_live2d(args.id)
+            if args.live2d is not None:
+                visuals.set_live2d_path(args.id, args.live2d)
+            if args.clear_puppet:
+                visuals.clear_puppet(args.id)
+            if args.build_puppet:
+                from loci.puppet import build_persona_puppet
+
+                build_persona_puppet(
+                    args.build_puppet,
+                    visuals.puppet_dir(args.id),
+                    sources_dir=visuals.puppet_sources_dir(args.id),
+                )
+        except Exception as exc:
+            print(f"Visual update failed: {exc}", file=sys.stderr)
+            return 1
+        _print_result(visuals.describe_visuals(args.id), True)
+        return 0
 
     if args.pcmd == "sync":
         only = [x.strip() for x in args.targets.split(",") if x.strip()] or None

@@ -210,26 +210,13 @@ class SidecarState:
                 "vendor_cubism_core": self.has_local_cubism_core(),
                 "zero_hook": True,
                 "reasoning_output": False,
+                "visual_management": "studio",
             },
         }
 
     def switch_persona(self, persona_id: str) -> Dict[str, Any]:
-        pid = slugify_persona_id(persona_id)
         with self._switch_lock:
-            rec = self.store.get_persona(pid)
-            if not rec:
-                raise ValueError(f"Persona '{pid}' not found")
-            self.store.set_default_persona(pid)
-            sync_res = self.engine.sync_all()
-            if not sync_res.get("ok"):
-                failed = [r for r in sync_res.get("results", []) if not r.get("ok")]
-                raise RuntimeError(f"Sync failed: {failed}")
-            return {
-                "ok": True,
-                "switched_to": pid,
-                "display_name": rec["display_name"],
-                "sync": sync_res,
-            }
+            return self.engine.switch_persona(persona_id)
 
 
 def _make_handler(state: SidecarState):
@@ -457,23 +444,6 @@ def _make_handler(state: SidecarState):
                     self._send_json(res, status=200)
                 except ValueError as exc:
                     self._send_json({"error": str(exc)}, status=404)
-                except Exception as exc:
-                    self._send_json({"error": str(exc)}, status=500)
-                return
-
-            if pathname == "/api/live2d/link":
-                pid = str(body.get("persona_id") or "").strip()
-                model_path = str(body.get("model_path") or "")
-                if not pid:
-                    self._send_json({"error": "missing_persona_id"}, status=400)
-                    return
-                try:
-                    res = state.visuals.set_linked_live2d_path(pid, model_path)
-                    self._send_json(res, status=200)
-                except FileNotFoundError as exc:
-                    self._send_json({"error": str(exc)}, status=404)
-                except ValueError as exc:
-                    self._send_json({"error": str(exc)}, status=400)
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, status=500)
                 return

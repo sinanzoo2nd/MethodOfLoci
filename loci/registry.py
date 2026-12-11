@@ -431,6 +431,8 @@ class PersonaStore:
                 addons_prompts[af.stem] = af.read_text(encoding="utf-8")
 
         avatar_path = self.get_avatar_path(pid)
+        raw_visuals = meta.get("visuals")
+        visuals_meta = dict(raw_visuals) if isinstance(raw_visuals, dict) else {}
         return {
             "id": pid,
             "display_name": str(meta.get("display_name") or pid),
@@ -439,6 +441,7 @@ class PersonaStore:
             "l0_summary": str(meta.get("l0_summary") or ""),
             "targets": list(meta.get("targets") or ["loci_db"]),
             "addon_meta": _extract_addon_meta(meta),
+            "visuals": visuals_meta,
             "prompt": prompt,
             "addons": addons_prompts,
             "avatar_path": str(avatar_path) if avatar_path else "",
@@ -631,6 +634,7 @@ class PersonaStore:
         if "loci_db" not in clean_targets:
             clean_targets.insert(0, "loci_db")
 
+        merged_visuals: Dict[str, Any] = dict((existing or {}).get("visuals") or {})
         meta = {
             "id": pid,
             "display_name": clean_name,
@@ -640,6 +644,8 @@ class PersonaStore:
             "targets": clean_targets,
             "addon_meta": merged_addon_meta,
         }
+        if merged_visuals:
+            meta["visuals"] = merged_visuals
         _atomic_write_json(pdir / "meta.json", meta)
         _atomic_write_text(pdir / "prompt.md", str(prompt or "").rstrip() + ("\n" if str(prompt or "").strip() else ""))
 
@@ -664,9 +670,25 @@ class PersonaStore:
             return False
         shutil.rmtree(pdir)
         cfg = self.load_config()
+        cfg_dirty = False
         if cfg.get("default_persona") == pid:
             remaining = self.list_ids()
             cfg["default_persona"] = remaining[0] if remaining else "assistant"
+            cfg_dirty = True
+        # Clean up any legacy sidecar.live2d_paths reference for deleted persona
+        sidecar_cfg = cfg.get("sidecar")
+        if isinstance(sidecar_cfg, dict) and isinstance(sidecar_cfg.get("live2d_paths"), dict):
+            l2d_map = sidecar_cfg["live2d_paths"]
+            stale = [k for k in list(l2d_map.keys()) if slugify_persona_id(k) == pid]
+            if stale:
+                for k in stale:
+                    l2d_map.pop(k, None)
+                if not l2d_map:
+                    sidecar_cfg.pop("live2d_paths", None)
+                if not sidecar_cfg:
+                    cfg.pop("sidecar", None)
+                cfg_dirty = True
+        if cfg_dirty:
             self.save_config(cfg)
         return True
 

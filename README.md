@@ -38,21 +38,22 @@ MethodOfLoci\
 │   ├── __init__.py             # 퍼사드 export
 │   ├── addons.py               # AddonPlugin 베이스 계약, FieldSpec, 동적 애드온 로더
 │   ├── registry.py             # 앱 중립 SSOT PersonaStore, mtime 핫 리로드 레지스트리
+│   ├── visuals.py              # Live2D·2.5D 퍼펫·스테이지·아바타 SSOT 비주얼 스토어
+│   ├── puppet.py               # 2.5D 다중 표정·포즈 퍼펫 자동 정합 및 파츠 빌더
 │   ├── storage.py              # SQLite3 WAL, 스키마, zlib 압축, contentless FTS5
 │   ├── search.py               # FTS5 trigram + 단문 LIKE + 본문 폴백 하이브리드 검색
 │   ├── palace.py               # L0~L3 계층 조립, remember, supersede, lounge
-│   └── sync.py                 # loci_db + 설치된 addons/ 통합 동기화 오케스트레이터
+│   └── sync.py                 # loci_db + 설치된 addons/ 통합 동기화 및 단일 핫스왑 오케스트레이터
 ├── adapters\
-│   ├── cli.py                  # 터미널 CLI 진입점 (기억 + 페르소나 + 애드온 관리)
+│   ├── cli.py                  # 터미널 CLI 진입점 (기억 + 페르소나 + 비주얼 + 애드온 관리)
 │   ├── mcp_server.py           # 무의존성 JSON-RPC 2.0 stdio MCP 서버 (툴 6개)
-│   ├── persona_studio.py       # 무의존성 Tkinter 페르소나 스튜디오 (설치된 애드온 동적 렌더링)
+│   ├── persona_studio.py       # 무의존성 Tkinter 페르소나 스튜디오 (비주얼·Live2D·퍼펫 관리 통합)
 │   └── studio_system.py        # Windows 자동실행(winreg), 순수 Win32 트레이, 단일 인스턴스 및 저메모리 트림
 ├── sidecars\
-│   └── loci_stage\             # 0-훅 Antigravity 네이티브 Live2D·2.5D 퍼펫 & 텔레메트리 사이드카
-│       ├── server.py           # 순수 Python HTTP 사이드카 서버 (추론 텍스트 비출력)
+│   └── loci_stage\             # 0-훅 Antigravity 읽기·표시 전용 Live2D·2.5D 퍼펫 & 텔레메트리 사이드카
+│       ├── server.py           # 순수 Python HTTP 사이드카 서버 (추론 텍스트 비출력, 읽기 전용 비주얼 서빙)
 │       ├── telemetry.py        # transcript 증분 메타데이터 스캐너 & Fail-Closed 할당량 클라이언트
-│       ├── assets_resolver.py  # Live2D(.model3.json/.moc3)·2.5D 퍼펫·감정 스테이지·아바타 리졸버
-│       ├── puppet_builder.py   # 투명 RGBA 스탠딩 일러스트 16파츠 자동 분리 및 인페인팅 빌더
+│       ├── assets_resolver.py  # 코어 loci.visuals 읽기 전용 HTTP 어댑터
 │       └── web\                # 순수 WebGL2 Cubism 3·4·5, 2.5D 스프링 퍼펫 렌더러 및 다크 HUD
 ├── persona_studio.pyw          # Persona Studio 무콘솔 더블클릭 실행기 (--tray 지원)
 ├── seed.py                     # 신규 설치용 예시 L0/L1 시드 스크립트 (멱등)
@@ -168,7 +169,7 @@ py -3 -m unittest discover -s tests -v
 
 ## 6. 최근 업데이트 내역
 
-- 초경량 네이티브 Antigravity Live2D·2.5D 퍼펫 사이드카: `sidecars/loci_stage/`에 0-훅·사고 독백 비출력 네이티브 AUX_PANE 사이드카를 추가했습니다. 순수 WebGL2 Cubism 3·4·5 Live2D 렌더러, 무의존성 2.5D 스프링 물리 퍼펫 엔진(`puppet_engine.js`)과 자동 파츠 빌더(`puppet_builder.py`), 원클릭 페르소나 핫스왑, 증분 컨텍스트 압축 게이지, KV 캐시 적중률, Fail-Closed 할당량 바를 통합 제공하며 `addons/antigravity` 동기화 시 `Persona-Studio/sidecars/loci-stage/sidecar.json`이 자동 생성됩니다.
+- 초경량 네이티브 Antigravity Live2D·2.5D 퍼펫 사이드카 및 코어 비주얼 SSOT: `loci/visuals.py`와 `loci/puppet.py`가 Live2D 모델 경로(`personas/<id>/meta.json`), 2.5D 다중 표정·포즈 퍼펫 빌드, 단일 핫스왑(`PersonaSyncEngine.switch_persona`)을 중앙 관리하며 Persona Studio의 `04 비주얼 · 스테이지` 탭과 CLI `persona visual`로 모든 자산을 편집합니다. `sidecars/loci_stage/`는 0-훅·사고 독백 비출력 읽기 전용 AUX_PANE 뷰어로서 순수 WebGL2 Cubism 3·4·5, 2.5D 스프링 퍼펫, 원클릭 페르소나 전환, 증분 컨텍스트 압축 게이지, KV 캐시 적중률, Fail-Closed 할당량 바를 제공합니다.
 - Windows 자동실행 및 저메모리 트레이 모드: 외부 패키지 없이 `winreg` HKCU Run 키 등록, 순수 Win32 `Shell_NotifyIconW` 시스템 트레이(빠른 페르소나 핫스왑, 기억 진단, 자동실행 토글, 단일 인스턴스 복원), 최소화·닫기 시 포트레이트 캐시 해제 + `gc.collect()` + 워킹셋 트림, `--tray` 무창 기동을 지원합니다.
 - **기본 배포 페르소나 안젤라 탑재**: 원작자 허락을 받아 `personas.example/angela/`(배포용 프롬프트 + 4단 모션 아바타 GIF)를 기본 페르소나로 포함하고, 중립 `assistant` 템플릿을 함께 제공해 즉시 핫스왑 체험이 가능하도록 구성했습니다.
 - **페르소나별 SSOT 포트레이트 시스템**: `personas/<id>/avatar.(gif|png)` 구조와 제로 디펜던시 지연 로딩 `VoltPortraitCard`를 추가해 페르소나 전환·클릭·저장·핫스왑 시 아바타가 즉시 반응합니다.

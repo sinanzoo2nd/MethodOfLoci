@@ -71,7 +71,6 @@
     btnExpr: $("btn-expr"),
     btnPose: $("btn-pose"),
     btnCamReset: $("btn-cam-reset"),
-    btnLinkLive2d: $("btn-link-live2d"),
 
     switcherCount: $("switcher-count"),
     switcherGrid: $("switcher-grid"),
@@ -93,15 +92,6 @@
 
     footConv: $("foot-conv"),
     toast: $("toast"),
-
-    dialog: $("live2d-dialog"),
-    form: $("live2d-form"),
-    dialogPersonaLabel: $("dialog-persona-label"),
-    pathInput: $("live2d-path-input"),
-    dialogError: $("live2d-dialog-error"),
-    btnDialogClose: $("btn-dialog-close"),
-    btnLive2dUnlink: $("btn-live2d-unlink"),
-    btnLive2dCancel: $("btn-live2d-cancel"),
   };
 
   function showToast(msg) {
@@ -494,32 +484,6 @@
     }
   }
 
-  async function saveLive2DLink(modelPath) {
-    const active = state.snap && state.snap.active_persona;
-    if (!active) return;
-    els.dialogError.classList.add("hidden");
-    try {
-      const res = await sidecarFetch("/api/live2d/link", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ persona_id: active.id, model_path: modelPath }),
-      });
-      const data = await res.json();
-      if (!res.ok || !data.ok) {
-        throw new Error(data.error || `HTTP ${res.status}`);
-      }
-      state.etag = "";
-      state.activeVisualSig = "";
-      state.live2dFailedUrl = "";
-      els.dialog.close();
-      showToast(data.linked ? "Live2D 모델 연결 완료" : "Live2D 모델 연결 해제");
-      await poll({ force: true });
-    } catch (err) {
-      els.dialogError.textContent = err.message;
-      els.dialogError.classList.remove("hidden");
-    }
-  }
-
   async function poll({ force = false, forceQuota = false } = {}) {
     clearTimeout(state.pollTimer);
     try {
@@ -605,25 +569,6 @@
       const base = els.stageImg.src.split("?")[0];
       els.stageImg.src = `${base}?t=${Date.now()}`;
     }
-  });
-
-  els.btnLinkLive2d.addEventListener("click", () => {
-    const active = state.snap && state.snap.active_persona;
-    if (!active) return;
-    els.dialogPersonaLabel.textContent = `${active.display_name} (${active.id})`;
-    const curPath = (active.visuals && active.visuals.live2d && active.visuals.live2d.model_path) || "";
-    els.pathInput.value = curPath;
-    els.dialogError.classList.add("hidden");
-    els.dialog.showModal();
-    els.pathInput.focus();
-  });
-
-  els.btnDialogClose.addEventListener("click", () => els.dialog.close());
-  els.btnLive2dCancel.addEventListener("click", () => els.dialog.close());
-  els.btnLive2dUnlink.addEventListener("click", () => saveLive2DLink(""));
-  els.form.addEventListener("submit", (e) => {
-    e.preventDefault();
-    saveLive2DLink(els.pathInput.value);
   });
 
   document.addEventListener("visibilitychange", () => {

@@ -12,6 +12,7 @@ from .registry import (
     DEFAULT_PERSONAS_PATH,
     PersonaStore,
     _atomic_write_json,
+    slugify_persona_id,
 )
 from .storage import DEFAULT_DB_PATH
 
@@ -130,6 +131,24 @@ class PersonaSyncEngine:
             source_override=source_override,
             overwrite_existing_prompts=overwrite_existing_prompts,
         )
+
+    def switch_persona(self, persona_id: str) -> Dict[str, Any]:
+        """Single SSOT hotswap entry point shared by Studio, CLI, tray, and sidecars."""
+        pid = slugify_persona_id(persona_id)
+        rec = self.store.get_persona(pid)
+        if not rec:
+            raise ValueError(f"Persona '{pid}' not found")
+        self.store.set_default_persona(pid)
+        sync_res = self.sync_all()
+        if not sync_res.get("ok"):
+            failed = [r for r in sync_res.get("results", []) if not r.get("ok")]
+            raise RuntimeError(f"Sync failed: {failed}")
+        return {
+            "ok": True,
+            "switched_to": pid,
+            "display_name": rec["display_name"],
+            "sync": sync_res,
+        }
 
     def sync_all(self, only_targets: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         addons = self.get_addons()
