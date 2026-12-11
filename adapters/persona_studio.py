@@ -791,6 +791,9 @@ class PersonaStudioApp:
         self._tray_hint_shown: bool = False
         self._minimize_scheduled: bool = False
         self._pending_reload_id: Optional[str] = None
+        self._external_poll_id: Optional[str] = None
+        self._last_external_sig: Tuple[int, int] = (0, 0)
+        self._last_observed_default: str = ""
 
         # Dynamic addon bindings
         self.addon_field_specs: List[Tuple[AddonPlugin, FieldSpec]] = []
@@ -826,6 +829,8 @@ class PersonaStudioApp:
 
         self.refresh_list(select_first=True)
         self._initial_load_pending = False
+        self._sync_external_baseline()
+        self._schedule_external_poll()
 
         if boot_in_tray:
             self._update_tray_tooltip()
@@ -1941,6 +1946,7 @@ class PersonaStudioApp:
         if not self.current_id:
             return
         self.store.set_default_persona(self.current_id)
+        self._sync_external_baseline()
         self._rebuild_sidebar_rows()
         self._update_tray_tooltip()
         self._set_status(f"DEFAULT — 기본 페르소나가 '{self.current_id}'(으)로 변경되었습니다.")
@@ -1974,6 +1980,7 @@ class PersonaStudioApp:
         if not self.save_current(play_portrait=False):
             return
         self.store.set_default_persona(self.current_id)
+        self._sync_external_baseline()
         self._rebuild_sidebar_rows()
         self._update_tray_tooltip()
         try:
@@ -2551,6 +2558,7 @@ class PersonaStudioApp:
         cfg["studio"] = merged
         self.store.save_config(cfg)
         self.studio_settings = merged
+        self._sync_external_baseline()
         return merged
 
     def _can_use_tray(self) -> bool:
@@ -2662,6 +2670,7 @@ class PersonaStudioApp:
         try:
             self.store.set_default_persona(persona_id)
             self.engine.sync_all()
+            self._sync_external_baseline()
             rec = self.store.get_persona(persona_id)
             disp = (rec.get("display_name") if rec else persona_id) or persona_id
             if self._in_tray:
@@ -2793,6 +2802,7 @@ class PersonaStudioApp:
             pass
 
         if was_in_tray:
+            self.poll_external_changes()
             pending_id = self._pending_reload_id
             self._pending_reload_id = None
             if self.portrait_card is not None:
@@ -2811,11 +2821,122 @@ class PersonaStudioApp:
         if open_doctor:
             self.root.after(60, self._open_doctor_modal)
 
+    # ── External SSOT Change Auto-Sync (Sidecar / CLI -> Studio) ──────
+    def _compute_external_sig(self) -> Tuple[int, int]:
+        try:
+            cfg_mtime = self.store.config_path.stat().st_mtime_ns
+        except OSError:
+            cfg_mtime = 0
+        try:
+            dir_mtime = self.personas_dir.stat().st_mtime_ns
+        except OSError:
+            dir_mtime = 0
+        return (cfg_mtime, dir_mtime)
+
+    def _sync_external_baseline(self) -> None:
+        self._last_external_sig = self._compute_external_sig()
+        try:
+            self._last_observed_default = str(self.store.load_config().get("default_persona") or "").strip()
+        except Exception:
+            self._last_observed_default = ""
+
+    def _has_unsaved_edits(self) -> bool:
+        if not self.current_id:
+            return False
+        rec = self.store.get_persona(self.current_id)
+        if not rec:
+            return False
+        if self.var_name.get().strip() != str(rec.get("display_name") or "").strip():
+            return True
+        if self.var_desc.get().strip() != str(rec.get("description") or "").strip():
+            return True
+        if self.txt_l0.get("1.0", tk.END).strip() != str(rec.get("l0_summary") or "").strip():
+            return True
+        if self.txt_prompt.get("1.0", tk.END).strip() != str(rec.get("prompt") or "").strip():
+            return True
+        addons_prompts = rec.get("addons") or {}
+        for aid, editor in self.addon_editors.items():
+            if editor.get("1.0", tk.END).strip() != str(addons_prompts.get(aid, "")).strip():
+                return True
+        return False
+
+    def poll_external_changes(self) -> bool:
+        """Checks `config.json` / `personas/` mtime (2 stat calls) and syncs external switches."""
+        if self._quitting:
+            return False
+        sig = self._compute_external_sig()
+        if sig == self._last_external_sig:
+            return False
+        self._last_external_sig = sig
+
+        try:
+            cfg = self.store.load_config()
+        except Exception:
+            return False
+
+        self.studio_settings = normalize_studio_settings(cfg.get("studio"))
+        new_default = str(cfg.get("default_persona") or "").strip()
+        default_changed = bool(new_default and new_default != self._last_observed_default)
+        self._last_observed_default = new_default
+        self._update_tray_tooltip()
+
+        if self._in_tray:
+            if default_changed:
+                self._pending_reload_id = new_default
+            return True
+
+        if default_changed and self.store.get_persona(new_default) and not self._has_unsaved_edits():
+            self.load_persona(new_default)
+            self._set_status(f"SYNCED (EXTERNAL) — 외부에서 '{new_default}' 활성화 감지")
+        else:
+            self._rebuild_sidebar_rows()
+            if default_changed:
+                self._set_status(
+                    f"SYNCED (EXTERNAL) — 외부에서 '{new_default}' 활성화됨 (편집 중인 내용 유지)"
+                )
+        return True
+
+    def _schedule_external_poll(self) -> None:
+        if self._quitting:
+            return
+        if self._external_poll_id is not None:
+            try:
+                self.root.after_cancel(self._external_poll_id)
+            except Exception:
+                pass
+            self._external_poll_id = None
+        delay_ms = 4000 if self._in_tray else 1500
+        try:
+            self._external_poll_id = self.root.after(delay_ms, self._on_external_poll_tick)
+        except Exception:
+            self._external_poll_id = None
+
+    def _on_external_poll_tick(self) -> None:
+        self._external_poll_id = None
+        if self._quitting:
+            return
+        try:
+            if not self.root.winfo_exists():
+                return
+        except Exception:
+            return
+        try:
+            self.poll_external_changes()
+        except Exception:
+            pass
+        self._schedule_external_poll()
+
     def quit_app(self) -> None:
         """Fully terminates Persona Studio, removing the system tray icon cleanly."""
         if self._quitting:
             return
         self._quitting = True
+        if self._external_poll_id is not None:
+            try:
+                self.root.after_cancel(self._external_poll_id)
+            except Exception:
+                pass
+            self._external_poll_id = None
         if self.portrait_card is not None:
             try:
                 self.portrait_card.release_memory()

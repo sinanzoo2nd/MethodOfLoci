@@ -47,13 +47,21 @@ MethodOfLoci\
 │   ├── mcp_server.py           # 무의존성 JSON-RPC 2.0 stdio MCP 서버 (툴 6개)
 │   ├── persona_studio.py       # 무의존성 Tkinter 페르소나 스튜디오 (설치된 애드온 동적 렌더링)
 │   └── studio_system.py        # Windows 자동실행(winreg), 순수 Win32 트레이, 단일 인스턴스 및 저메모리 트림
+├── sidecars\
+│   └── loci_stage\             # 0-훅 Antigravity 네이티브 Live2D·2.5D 퍼펫 & 텔레메트리 사이드카
+│       ├── server.py           # 순수 Python HTTP 사이드카 서버 (추론 텍스트 비출력)
+│       ├── telemetry.py        # transcript 증분 메타데이터 스캐너 & Fail-Closed 할당량 클라이언트
+│       ├── assets_resolver.py  # Live2D(.model3.json/.moc3)·2.5D 퍼펫·감정 스테이지·아바타 리졸버
+│       ├── puppet_builder.py   # 투명 RGBA 스탠딩 일러스트 16파츠 자동 분리 및 인페인팅 빌더
+│       └── web\                # 순수 WebGL2 Cubism 3·4·5, 2.5D 스프링 퍼펫 렌더러 및 다크 HUD
 ├── persona_studio.pyw          # Persona Studio 무콘솔 더블클릭 실행기 (--tray 지원)
 ├── seed.py                     # 신규 설치용 예시 L0/L1 시드 스크립트 (멱등)
 ├── AGENTS.md                   # AI 에이전트 기억 운영 프로토콜
 └── tests\
     ├── test_loci.py            # 기억 엔진·검색·격리·MCP·동시성 테스트
     ├── test_personas_sync.py   # SSOT·동적 애드온 격리·핫스왑·동기화 테스트
-    └── test_studio_system.py   # Windows 자동실행·저메모리 트레이·포트레이트 캐시 해제 테스트
+    ├── test_studio_system.py   # Windows 자동실행·저메모리 트레이·포트레이트 캐시 해제 테스트
+    └── test_sidecar.py         # 사이드카 프라이버시·Fail-Closed 할당량·Live2D·HTTP 계약 테스트
 ```
 
 ## 핵심 특징
@@ -160,6 +168,7 @@ py -3 -m unittest discover -s tests -v
 
 ## 6. 최근 업데이트 내역
 
+- 초경량 네이티브 Antigravity Live2D·2.5D 퍼펫 사이드카: `sidecars/loci_stage/`에 0-훅·사고 독백 비출력 네이티브 AUX_PANE 사이드카를 추가했습니다. 순수 WebGL2 Cubism 3·4·5 Live2D 렌더러, 무의존성 2.5D 스프링 물리 퍼펫 엔진(`puppet_engine.js`)과 자동 파츠 빌더(`puppet_builder.py`), 원클릭 페르소나 핫스왑, 증분 컨텍스트 압축 게이지, KV 캐시 적중률, Fail-Closed 할당량 바를 통합 제공하며 `addons/antigravity` 동기화 시 `Persona-Studio/sidecars/loci-stage/sidecar.json`이 자동 생성됩니다.
 - Windows 자동실행 및 저메모리 트레이 모드: 외부 패키지 없이 `winreg` HKCU Run 키 등록, 순수 Win32 `Shell_NotifyIconW` 시스템 트레이(빠른 페르소나 핫스왑, 기억 진단, 자동실행 토글, 단일 인스턴스 복원), 최소화·닫기 시 포트레이트 캐시 해제 + `gc.collect()` + 워킹셋 트림, `--tray` 무창 기동을 지원합니다.
 - **기본 배포 페르소나 안젤라 탑재**: 원작자 허락을 받아 `personas.example/angela/`(배포용 프롬프트 + 4단 모션 아바타 GIF)를 기본 페르소나로 포함하고, 중립 `assistant` 템플릿을 함께 제공해 즉시 핫스왑 체험이 가능하도록 구성했습니다.
 - **페르소나별 SSOT 포트레이트 시스템**: `personas/<id>/avatar.(gif|png)` 구조와 제로 디펜던시 지연 로딩 `VoltPortraitCard`를 추가해 페르소나 전환·클릭·저장·핫스왑 시 아바타가 즉시 반응합니다.

@@ -19,6 +19,9 @@ addons/*
 assets/angela.*
 assets/angela_*
 
+# Local proprietary Live2D Cubism Core vendor scripts (user-supplied offline runtime)
+sidecars/loci_stage/vendor/*.js
+
 # Backups, local promo drafts & error logs
 docs/arca_*.html
 *.bak

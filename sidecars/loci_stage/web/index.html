@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="dark">
+  <title>Persona Stage | Method of Loci</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="panel-root" id="panel-root">
+    <header class="top-bar">
+      <div class="brand-group">
+        <span class="brand-mark" aria-hidden="true">⚡</span>
+        <div class="brand-titles">
+          <h1 class="brand-title">Persona Stage</h1>
+          <span class="brand-sub" id="model-label">Waiting for session</span>
+        </div>
+      </div>
+      <div class="status-cluster">
+        <span class="state-pill" id="activity-pill" data-state="idle">
+          <span class="state-dot" aria-hidden="true"></span>
+          <span id="activity-label">IDLE</span>
+        </span>
+        <button type="button" class="icon-btn" id="btn-refresh" aria-label="상태 새로고침" title="상태 새로고침">
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6"/>
+            <path d="M13.5 2.5v2.7h-2.7"/>
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <main class="main-stack">
+      <!-- 1. Hero Visual Stage (Live2D WebGL2 -> Emotion Stage -> SSOT Avatar -> Placeholder) -->
+      <section class="stage-card" aria-labelledby="stage-persona-name">
+        <div class="stage-viewport" id="stage-viewport" data-state="idle">
+          <canvas id="live2d-canvas" class="live2d-canvas hidden" aria-label="Live2D 인터랙티브 캐릭터 스테이지"></canvas>
+          <canvas id="puppet-canvas" class="live2d-canvas hidden" aria-label="2.5D 퍼펫 인터랙티브 캐릭터 스테이지"></canvas>
+
+          <div id="media-stage" class="media-stage">
+            <img id="stage-img" class="stage-img hidden" alt="">
+            <div id="stage-placeholder" class="stage-placeholder">
+              <div class="placeholder-ring">
+                <span id="placeholder-initial">A</span>
+              </div>
+              <p class="placeholder-hint">Live2D 모델 또는 아바타를 연결하십시오</p>
+            </div>
+          </div>
+
+          <div class="stage-overlay-top">
+            <div class="persona-badge">
+              <span class="persona-name" id="stage-persona-name">—</span>
+              <span class="mode-tag" id="stage-mode-tag">AVATAR</span>
+            </div>
+            <div class="stage-controls">
+              <button type="button" class="chip-btn hidden" id="btn-expr" aria-label="표정 전환">표정</button>
+              <button type="button" class="chip-btn hidden" id="btn-pose" aria-label="포즈 전환">포즈</button>
+              <button type="button" class="chip-btn hidden" id="btn-cam-reset" aria-label="카메라 초기화">리셋</button>
+              <button type="button" class="chip-btn accent" id="btn-link-live2d" aria-label="Live2D 모델 연결">Live2D</button>
+            </div>
+          </div>
+
+          <div class="stage-overlay-bottom">
+            <span class="mono-meta" id="stage-tool-line">0-HOOK · READY</span>
+            <span class="mono-meta" id="stage-expr-label"></span>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Method of Loci Persona Switcher -->
+      <section class="card" aria-labelledby="switcher-heading">
+        <div class="card-head">
+          <h2 id="switcher-heading" class="eyebrow">PERSONA SWITCHER</h2>
+          <span class="mono-meta" id="switcher-count">0</span>
+        </div>
+        <div class="switcher-grid" id="switcher-grid" role="group" aria-label="활성 페르소나 선택"></div>
+      </section>
+
+      <!-- 3. Telemetry Deck: Context Compaction + KV Cache + Fail-Closed Quota -->
+      <div class="metrics-deck">
+        <!-- Context Compaction Gauge -->
+        <section class="card metric-card" aria-labelledby="ctx-heading">
+          <div class="card-head">
+            <h2 id="ctx-heading" class="eyebrow">CONTEXT · COMPACTION</h2>
+            <span class="mono-strong" id="ctx-pct">0.0%</span>
+          </div>
+          <div
+            class="meter-track"
+            id="ctx-meter"
+            role="progressbar"
+            aria-label="컨텍스트 압축 임계치 사용률"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+          >
+            <div class="meter-fill" id="ctx-meter-fill" style="width: 0%"></div>
+          </div>
+          <div class="metric-foot">
+            <span class="mono-meta" id="ctx-tokens">0 / 200K</span>
+            <span class="mono-meta" id="ctx-checkpoints">CHK 0 · T0</span>
+          </div>
+        </section>
+
+        <!-- KV Cache Hit Rate -->
+        <section class="card metric-card" aria-labelledby="kv-heading">
+          <div class="card-head">
+            <h2 id="kv-heading" class="eyebrow">KV CACHE HIT</h2>
+            <span class="mono-strong" id="kv-last-pct">0.0%</span>
+          </div>
+          <div
+            class="meter-track"
+            id="kv-meter"
+            role="progressbar"
+            aria-label="최근 턴 KV 캐시 적중률"
+            aria-valuemin="0"
+            aria-valuemax="100"
+            aria-valuenow="0"
+          >
+            <div class="meter-fill kv" id="kv-meter-fill" style="width: 0%"></div>
+          </div>
+          <div class="metric-foot">
+            <span class="mono-meta" id="kv-session">누적 0.0%</span>
+            <span class="mono-meta" id="kv-saved">READ 0</span>
+          </div>
+        </section>
+
+        <!-- Fail-Closed Quota Bar -->
+        <section class="card metric-card quota-card" aria-labelledby="quota-heading">
+          <div class="card-head">
+            <h2 id="quota-heading" class="eyebrow">QUOTA · FAIL-CLOSED</h2>
+            <span class="tier-pill" id="quota-tier">OFFLINE</span>
+          </div>
+          <div id="quota-body" class="quota-body">
+            <p class="quota-closed" id="quota-closed-msg">공식 할당량 신호를 기다리는 중입니다.</p>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="foot-bar">
+      <span class="privacy-badge">
+        <span class="privacy-dot" aria-hidden="true"></span>
+        ZERO-HOOK · NO REASONING LOG
+      </span>
+      <span class="mono-meta" id="foot-conv">NO SESSION</span>
+    </footer>
+  </div>
+
+  <!-- Native Modal Dialog for linking a local Live2D .model3.json -->
+  <dialog id="live2d-dialog" class="volt-dialog" aria-labelledby="live2d-dialog-title">
+    <form method="dialog" class="dialog-inner" id="live2d-form">
+      <div class="dialog-head">
+        <div>
+          <p class="eyebrow accent-text">LIVE2D WEBGL STAGE</p>
+          <h2 id="live2d-dialog-title" class="dialog-title">Live2D 모델 경로 연결</h2>
+        </div>
+        <button type="button" class="icon-btn" id="btn-dialog-close" aria-label="닫기">
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
+            <path d="M3.5 3.5l9 9M12.5 3.5l-9 9"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="dialog-body">
+        <label for="live2d-path-input" class="field-label">
+          대상 페르소나: <strong id="dialog-persona-label">—</strong>
+        </label>
+        <p id="live2d-path-hint" class="field-hint">
+          보유 중인 <code>.model3.json</code> 파일 또는 모델 폴더의 절대 경로를 입력하십시오. 비워두고 저장하면 연결을 해제하고 기본 아바타 스테이지로 복귀합니다.
+        </p>
+        <input
+          id="live2d-path-input"
+          name="model_path"
+          type="text"
+          class="volt-input"
+          autocomplete="off"
+          spellcheck="false"
+          aria-describedby="live2d-path-hint"
+          placeholder="예: D:\Models\Angela\angela.model3.json"
+        >
+        <p class="dialog-error hidden" id="live2d-dialog-error" role="alert"></p>
+      </div>
+
+      <div class="dialog-actions">
+        <button type="button" class="btn danger" id="btn-live2d-unlink">연결 해제</button>
+        <div class="dialog-actions-right">
+          <button type="button" class="btn outline" id="btn-live2d-cancel">취소</button>
+          <button type="submit" class="btn primary" id="btn-live2d-save">연결 저장</button>
+        </div>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <script src="/live2d_engine.js"></script>
+  <script src="/puppet_engine.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

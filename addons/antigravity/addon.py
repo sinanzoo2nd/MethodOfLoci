@@ -18,6 +18,7 @@ from loci.addons import (
 from loci.registry import BASE_DIR, PersonaStore, slugify_persona_id
 
 MCP_SERVER_NAME = "method-of-loci"
+SIDECAR_FOLDER_NAME = "loci-stage"
 
 DEFAULT_ANTIGRAVITY_MEMORY_ADDON = """# Method of Loci — 기억 궁전 연동 규칙
 
@@ -68,6 +69,41 @@ def build_plugin_mcp_config(
     }
 
 
+def build_plugin_sidecar_config(
+    *,
+    base_dir: Path = BASE_DIR,
+    python_executable: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Builds plugin-local `sidecars/loci-stage/sidecar.json` for Antigravity AUX_PANE."""
+    root = Path(base_dir).resolve()
+    server_script = root / "sidecars" / "loci_stage" / "server.py"
+    return {
+        "command": _resolve_python_executable(python_executable),
+        "args": [str(server_script)],
+        "env": {
+            "PYTHONUTF8": "1",
+            "LOCI_ROOT_DIR": str(root),
+        },
+        "restart_policy": "always",
+        "display_name": "Persona Stage",
+        "description": (
+            "Zero-hook lightweight Live2D WebGL & avatar stage, Method of Loci persona switcher, "
+            "context compaction & KV-cache telemetry, and Fail-Closed quota HUD (never exposes reasoning text)."
+        ),
+        "has_web_ui": True,
+        "ui_config": {
+            "display_name": "Persona Stage",
+            "views": [
+                {
+                    "path": "/",
+                    "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+                    "title": "Persona Stage",
+                }
+            ],
+        },
+    }
+
+
 def has_global_loci_mcp(plugins_dir: Path) -> bool:
     """Checks whether the user's global `mcp_config.json` already registers `method-of-loci`."""
     global_mcp = Path(plugins_dir).parent / "mcp_config.json"
@@ -82,6 +118,18 @@ def has_global_loci_mcp(plugins_dir: Path) -> bool:
     except Exception:
         pass
     return False
+
+
+def _write_json_if_changed(path: Path, data: Any) -> bool:
+    """Writes JSON atomically only when serialized content differs (prevents sidecar restarts)."""
+    serialized = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    try:
+        if path.is_file() and path.read_text(encoding="utf-8") == serialized:
+            return False
+    except OSError:
+        pass
+    _atomic_write_text(path, serialized)
+    return True
 
 
 class AntigravityAddon(AddonPlugin):
@@ -146,6 +194,7 @@ class AntigravityAddon(AddonPlugin):
         plugin_name: str,
         display_title: Optional[str] = None,
         bundle_mcp: bool = False,
+        bundle_sidecar: bool = True,
     ) -> Dict[str, Any]:
         rules_dir = plugin_dir / "rules"
         rules_dir.mkdir(parents=True, exist_ok=True)
@@ -169,7 +218,7 @@ class AntigravityAddon(AddonPlugin):
                 has_logo = True
         if has_logo:
             plugin_meta["logo"] = "assets/logo.png"
-        _atomic_write_json(plugin_json_path, plugin_meta)
+        _write_json_if_changed(plugin_json_path, plugin_meta)
 
         agents_md = self.compose_prompt(store, record["id"])
         agents_path = rules_dir / "AGENTS.md"
@@ -179,12 +228,21 @@ class AntigravityAddon(AddonPlugin):
         # Bundle plugin-local mcp_config.json for zero-config onboarding (unless already in global config)
         mcp_path = plugin_dir / "mcp_config.json"
         if bundle_mcp:
-            _atomic_write_json(mcp_path, build_plugin_mcp_config())
+            _write_json_if_changed(mcp_path, build_plugin_mcp_config())
         elif mcp_path.exists():
             try:
                 mcp_path.unlink()
             except OSError:
                 pass
+
+        # Bundle native zero-hook AUX_PANE sidecar manifest when server script is available
+        # Avoid rewriting sidecar.json when unchanged so Antigravity does not restart the live sidecar
+        sidecar_bundled = False
+        sidecar_server = BASE_DIR / "sidecars" / "loci_stage" / "server.py"
+        if bundle_sidecar and sidecar_server.is_file():
+            sidecar_json_path = plugin_dir / "sidecars" / SIDECAR_FOLDER_NAME / "sidecar.json"
+            _write_json_if_changed(sidecar_json_path, build_plugin_sidecar_config())
+            sidecar_bundled = True
 
         # Clean up obsolete standalone rule file since memory rules are merged into AGENTS.md
         legacy_rule = rules_dir / "method-of-loci.md"
@@ -200,6 +258,7 @@ class AntigravityAddon(AddonPlugin):
             "agents_md": str(agents_path),
             "backed_up": backed_up,
             "mcp_bundled": bundle_mcp,
+            "sidecar_bundled": sidecar_bundled,
         }
 
     def sync(
@@ -267,6 +326,7 @@ class AntigravityAddon(AddonPlugin):
             "slot_plugin": slot_name,
             "active_persona": record["id"],
             "mcp_bundled": bundle_mcp,
+            "sidecar_bundled": bool(entry.get("sidecar_bundled")),
             "auto_detected": auto_detected,
             "synced": [entry],
         }

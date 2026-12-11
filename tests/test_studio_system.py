@@ -306,6 +306,64 @@ class TestStudioStartupAndLowMemoryTray(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_external_sidecar_switch_auto_syncs_and_protects_unsaved_edits(self) -> None:
+        import time
+
+        tray = FakeTrayController()
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = PersonaStudioApp(
+                root,
+                personas_dir=self.personas_dir,
+                db_path=self.db_path,
+                addons_dir=self.empty_addons_dir,
+                enable_tray=True,
+                start_in_tray=False,
+                tray_controller=tray,
+                launcher_path=self.launcher_path,
+            )
+            root.update_idletasks()
+            self.assertEqual(app.current_id, "nova")
+
+            # 1. External switch while clean -> Studio automatically switches & updates tooltip
+            time.sleep(0.02)
+            self.store.set_default_persona("vega")
+            self.assertTrue(app.poll_external_changes())
+            self.assertEqual(app.current_id, "vega")
+            self.assertIn("베가", tray.tooltip)
+
+            # 2. External switch while editor has unsaved edits -> keeps draft, updates badges/tooltip
+            app.txt_prompt.insert("1.0", "UNSAVED DRAFT ")
+            time.sleep(0.02)
+            self.store.set_default_persona("nova")
+            self.assertTrue(app.poll_external_changes())
+            self.assertEqual(app.current_id, "vega")
+            self.assertIn("UNSAVED DRAFT", app.txt_prompt.get("1.0", tk.END))
+            self.assertIn("노바", tray.tooltip)
+
+            # 3. External switch while in low-memory tray -> keeps 0 portrait frames until restore
+            app.enter_tray_mode()
+            self.assertEqual(app.portrait_card.memory_stats()["cached_frames"], 0)  # type: ignore[union-attr]
+            time.sleep(0.02)
+            self.store.set_default_persona("vega")
+            self.assertTrue(app.poll_external_changes())
+            self.assertEqual(app.portrait_card.memory_stats()["cached_frames"], 0)  # type: ignore[union-attr]
+            self.assertIn("베가", tray.tooltip)
+
+            app.restore_from_tray()
+            self.assertEqual(app.current_id, "vega")
+            self.assertEqual(app.portrait_card.memory_stats()["active_frames"], 1)  # type: ignore[union-attr]
+        finally:
+            try:
+                app.quit_app()
+            except Exception:
+                pass
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
     @unittest.skipUnless(IS_WINDOWS, "Win32 native tray and mutex smoke test requires Windows")
     def test_win32_tray_mutex_and_memory_trim_smoke(self) -> None:
         # 1. SingleInstanceGuard mutual exclusion
