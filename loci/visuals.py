@@ -14,9 +14,11 @@ from __future__ import annotations
 import json
 import mimetypes
 import shutil
+import struct
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .mood import CANONICAL_MOODS, CANONICAL_POSES, VALID_FX
 from .registry import PersonaStore, _atomic_write_json, slugify_persona_id
 
 STAGE_IMAGE_EXTS: Tuple[str, ...] = (".webp", ".gif", ".png", ".jpg", ".jpeg")
@@ -121,6 +123,179 @@ def inspect_model3(model3_path: Path) -> Dict[str, Any]:
     except Exception:
         pass
     return info
+
+
+def _read_png_dimensions(path: Path) -> Optional[Tuple[int, int]]:
+    """Reads (width, height) from a PNG IHDR chunk using stdlib only."""
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(24)
+        if len(header) < 24 or header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR":
+            return None
+        w, h = struct.unpack(">II", header[16:24])
+        return int(w), int(h)
+    except Exception:
+        return None
+
+
+def validate_puppet_bundle(puppet_dir: Path | str) -> Dict[str, Any]:
+    """Validates a 2.5D puppet bundle (`puppet.json` + PNG parts) with zero external dependencies."""
+    pdir = Path(puppet_dir)
+    manifest_path = pdir / "puppet.json"
+    errors: List[str] = []
+    warnings: List[str] = []
+
+    if not pdir.is_dir():
+        return {
+            "ok": False,
+            "puppet_dir": str(pdir),
+            "errors": [f"Puppet directory not found: {pdir}"],
+            "warnings": [],
+        }
+    if not manifest_path.is_file():
+        return {
+            "ok": False,
+            "puppet_dir": str(pdir),
+            "errors": [f"Missing puppet.json in {pdir}"],
+            "warnings": [],
+        }
+
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {
+            "ok": False,
+            "puppet_dir": str(pdir),
+            "errors": [f"Invalid JSON in puppet.json: {exc}"],
+            "warnings": [],
+        }
+
+    if not isinstance(data, dict):
+        return {
+            "ok": False,
+            "puppet_dir": str(pdir),
+            "errors": ["puppet.json root must be a JSON object"],
+            "warnings": [],
+        }
+
+    if data.get("format") != "loci-puppet-2.5d":
+        warnings.append("Manifest 'format' is not 'loci-puppet-2.5d'.")
+
+    canvas = data.get("canvas")
+    if not isinstance(canvas, dict) or not canvas.get("w") or not canvas.get("h"):
+        errors.append("Missing or invalid 'canvas' ({w, h}).")
+
+    parts = data.get("parts")
+    if not isinstance(parts, dict) or not parts:
+        errors.append("Missing or empty 'parts' map.")
+        parts = {}
+
+    for req_part in ("head_base", "body"):
+        if req_part not in parts:
+            errors.append(f"Required part '{req_part}' is missing from 'parts'.")
+
+    checked_files = 0
+    for name, meta in parts.items():
+        if not isinstance(meta, dict):
+            errors.append(f"Part '{name}' metadata must be an object.")
+            continue
+        rel = str(meta.get("file") or "").strip()
+        if not rel:
+            errors.append(f"Part '{name}' is missing 'file'.")
+            continue
+        resolved = safe_child_path(pdir, rel)
+        if resolved is None:
+            errors.append(f"Part '{name}' file not found or escapes puppet_dir: {rel}")
+            continue
+        if resolved.suffix.lower() not in PUPPET_ALLOWED_EXTS:
+            errors.append(f"Part '{name}' uses unsupported extension: {resolved.suffix}")
+            continue
+        checked_files += 1
+        for coord_key in ("x", "y", "w", "h"):
+            if not isinstance(meta.get(coord_key), (int, float)):
+                errors.append(f"Part '{name}' is missing numeric '{coord_key}'.")
+        if resolved.suffix.lower() == ".png":
+            dims = _read_png_dimensions(resolved)
+            if dims is None:
+                errors.append(f"Part '{name}' is not a valid PNG file: {rel}")
+            elif isinstance(meta.get("w"), (int, float)) and isinstance(meta.get("h"), (int, float)):
+                if int(meta["w"]) != dims[0] or int(meta["h"]) != dims[1]:
+                    warnings.append(
+                        f"Part '{name}' manifest size ({meta['w']}x{meta['h']}) differs from PNG size ({dims[0]}x{dims[1]})."
+                    )
+
+    poses = data.get("poses")
+    pose_ids: List[str] = []
+    if poses is not None:
+        if not isinstance(poses, list):
+            errors.append("'poses' must be a list.")
+        else:
+            for idx, pose in enumerate(poses):
+                if not isinstance(pose, dict):
+                    errors.append(f"poses[{idx}] must be an object.")
+                    continue
+                pid = str(pose.get("id") or "").strip()
+                ppart = str(pose.get("part") or "").strip()
+                if not pid:
+                    errors.append(f"poses[{idx}] is missing 'id'.")
+                else:
+                    pose_ids.append(pid)
+                if not ppart or ppart not in parts:
+                    errors.append(f"Pose '{pid or idx}' references unknown part '{ppart}'.")
+    else:
+        pose_ids = ["default"]
+
+    expressions = data.get("expressions")
+    expr_ids: List[str] = []
+    if not isinstance(expressions, list) or not expressions:
+        warnings.append("'expressions' list is empty; default procedural mode will be used.")
+    else:
+        for idx, exp in enumerate(expressions):
+            if not isinstance(exp, dict):
+                errors.append(f"expressions[{idx}] must be an object.")
+                continue
+            eid = str(exp.get("id") or "").strip()
+            if not eid:
+                errors.append(f"expressions[{idx}] is missing 'id'.")
+            else:
+                expr_ids.append(eid)
+            face_part = str(exp.get("face") or "").strip()
+            if face_part and face_part not in parts:
+                errors.append(f"Expression '{eid or idx}' references missing face part '{face_part}'.")
+            mouth_part = str(exp.get("mouth") or "").strip()
+            if mouth_part and mouth_part not in parts:
+                warnings.append(f"Expression '{eid or idx}' references missing mouth part '{mouth_part}'.")
+            epose = str(exp.get("pose") or "").strip()
+            if epose and epose not in pose_ids:
+                warnings.append(f"Expression '{eid or idx}' references pose '{epose}' not declared in 'poses'.")
+            efx = exp.get("fx")
+            if efx is not None:
+                if not isinstance(efx, list):
+                    errors.append(f"Expression '{eid or idx}' field 'fx' must be a list.")
+                else:
+                    bad_fx = [x for x in efx if str(x) not in VALID_FX]
+                    if bad_fx:
+                        warnings.append(f"Expression '{eid or idx}' has unsupported fx values: {', '.join(map(str, bad_fx))}.")
+
+    if "default" not in expr_ids:
+        warnings.append("Expression 'default' is recommended as expressions[0] for live mood idle fallback.")
+
+    missing_canonical_moods = [m for m in CANONICAL_MOODS if m not in set(expr_ids)]
+    missing_canonical_poses = [p for p in CANONICAL_POSES if p and p not in set(pose_ids)]
+
+    return {
+        "ok": len(errors) == 0,
+        "puppet_dir": str(pdir),
+        "version": int(data.get("version") or 1),
+        "parts_count": len(parts),
+        "checked_files": checked_files,
+        "expressions": expr_ids,
+        "poses": pose_ids,
+        "missing_canonical_moods": missing_canonical_moods,
+        "missing_canonical_poses": missing_canonical_poses,
+        "errors": errors,
+        "warnings": warnings,
+    }
 
 
 def inspect_puppet_manifest(manifest_path: Path) -> Dict[str, Any]:

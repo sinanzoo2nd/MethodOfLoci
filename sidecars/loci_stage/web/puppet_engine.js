@@ -82,6 +82,8 @@
       this.lastTime = 0;
       this.elapsed = 0;
       this.activity = "idle";
+      this.liveMood = null;
+      this._lastMoodStamp = 0;
       this.reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches || false;
 
       // Camera (normalized zoom: 1.0 = full top-anchored portrait fit)
@@ -179,13 +181,91 @@
       };
     }
 
+    _inBox(px, py, box) {
+      return Array.isArray(box) && box.length >= 4 && px >= box[0] && px <= box[2] && py >= box[1] && py <= box[3];
+    }
+
+    _getEyeMetrics() {
+      const m = this.manifest || {};
+      const eyesCfg = m.eyes || {};
+      const hb = (m.parts && m.parts.head_base) || null;
+      const fallbackMidX = hb ? hb.x + hb.w * 0.5 : 1058;
+      const fallbackMidY = hb ? hb.y + hb.h * 0.68 : 498;
+      const fallbackSpan = hb ? Math.max(80, hb.w * 0.35) : 152;
+      const left = eyesCfg.left || {
+        cx: fallbackMidX - fallbackSpan * 0.5,
+        cy: fallbackMidY,
+        rx: fallbackSpan * 0.256,
+        ry: fallbackSpan * 0.197,
+      };
+      const right = eyesCfg.right || {
+        cx: fallbackMidX + fallbackSpan * 0.5,
+        cy: fallbackMidY,
+        rx: fallbackSpan * 0.256,
+        ry: fallbackSpan * 0.197,
+      };
+      const midX = (left.cx + right.cx) * 0.5;
+      const midY = (left.cy + right.cy) * 0.5;
+      const span = Math.max(40, Math.abs(right.cx - left.cx));
+      const rx = ((left.rx || 39) + (right.rx || 39)) * 0.5;
+      const ry = ((left.ry || 30) + (right.ry || 30)) * 0.5;
+      return { left, right, midX, midY, span, rx, ry };
+    }
+
     _hitTestZone(px, py) {
-      if (px < 700 || px > 1420 || py < 140 || py > 2020) return "air";
-      if (px >= 710 && px <= 920 && py >= 255 && py <= 695) return "twintail_l";
-      if (px >= 1196 && px <= 1406 && py >= 255 && py <= 695) return "twintail_r";
-      if (px >= 875 && px <= 1240 && py >= 165 && py <= 455) return "head";
-      if (px >= 905 && px <= 1210 && py > 455 && py <= 622) return "cheek";
-      if (py > 622) return "body";
+      const m = this.manifest || {};
+      const custom = m.hit_zones;
+      if (custom && typeof custom === "object") {
+        if (this._hasPart("twintail_l") && this._inBox(px, py, custom.twintail_l)) return "twintail_l";
+        if (this._hasPart("twintail_r") && this._inBox(px, py, custom.twintail_r)) return "twintail_r";
+        if (this._inBox(px, py, custom.head)) return "head";
+        if (this._inBox(px, py, custom.cheek)) return "cheek";
+        if (this._inBox(px, py, custom.body)) return "body";
+        return "air";
+      }
+
+      const parts = m.parts || {};
+      const twL = parts.twintail_l;
+      const twR = parts.twintail_r;
+      const hb = parts.head_base;
+      const body = parts.body;
+      const hp = m.head_pivot || (hb ? [hb.x + hb.w * 0.5, hb.y + hb.h * 0.93] : [1058, 612]);
+      const em = this._getEyeMetrics();
+
+      if (twL && this._hasPart("twintail_l")) {
+        const pad = 28;
+        const innerX = hb ? hb.x + hb.w * 0.18 : twL.x + twL.w;
+        if (px >= twL.x - pad && px <= Math.min(twL.x + twL.w + 16, innerX) && py >= twL.y - pad && py <= twL.y + twL.h + pad) {
+          return "twintail_l";
+        }
+      }
+      if (twR && this._hasPart("twintail_r")) {
+        const pad = 28;
+        const innerX = hb ? hb.x + hb.w * 0.82 : twR.x;
+        if (px >= Math.max(twR.x - 16, innerX) && px <= twR.x + twR.w + pad && py >= twR.y - pad && py <= twR.y + twR.h + pad) {
+          return "twintail_r";
+        }
+      }
+
+      if (hb) {
+        const splitY = em.midY - em.ry * 1.43;
+        const chinY = Math.max(hp[1] + 10, em.midY + em.ry * 4.1);
+        const headPadX = hb.w * 0.08;
+        if (px >= hb.x + headPadX && px <= hb.x + hb.w - headPadX && py >= hb.y - 25 && py <= splitY) {
+          return "head";
+        }
+        const cheekPadX = hb.w * 0.14;
+        if (px >= hb.x + cheekPadX && px <= hb.x + hb.w - cheekPadX && py > splitY && py <= chinY) {
+          return "cheek";
+        }
+      }
+
+      if (body) {
+        const chinY = Math.max(hp[1] + 10, em.midY + em.ry * 4.1);
+        if (px >= body.x - 40 && px <= body.x + body.w + 40 && py > chinY && py <= body.y + body.h + 20) {
+          return "body";
+        }
+      }
       return "air";
     }
 
@@ -488,6 +568,21 @@
       this.activity = activity || "idle";
     }
 
+    setLiveMood(moodObj) {
+      if (!moodObj || !moodObj.active || (moodObj.mood === "default" && !moodObj.pose)) {
+        this.liveMood = null;
+        return;
+      }
+      const stamp = Number(moodObj.updated_at || 0);
+      if (stamp && stamp !== this._lastMoodStamp) {
+        this._lastMoodStamp = stamp;
+        // Inject lively spring impulse when a fresh conversation mood arrives
+        this.twVelL += 42;
+        this.twVelR -= 42;
+      }
+      this.liveMood = moodObj;
+    }
+
     triggerZoneTap(zone) {
       if (zone === "head") {
         this.tapImpulse = 0.85;
@@ -699,31 +794,71 @@
       }
     }
 
+    _resolveLiveMoodExpression() {
+      const lm = this.liveMood;
+      if (!lm || !lm.active) return null;
+      const nowSec = Date.now() / 1000;
+      if (lm.expires_at && nowSec >= Number(lm.expires_at)) {
+        this.liveMood = null;
+        return null;
+      }
+      const targetId = String(lm.mood || "default").toLowerCase();
+      const matched = this.expressions.find(
+        (e) => String(e.id || "").toLowerCase() === targetId || String(e.label || "").toLowerCase() === targetId
+      );
+      const base = matched
+        ? { ...matched }
+        : { id: targetId, label: targetId, mouth: "mouth_neutral", lid: 0, tilt: 0, pose: "default", fx: [], can_blink: true };
+      if (lm.pose) {
+        base.pose = lm.pose;
+      }
+      if (Array.isArray(lm.fx)) {
+        base.fx = lm.fx;
+      }
+      return base;
+    }
+
     _activeExpression() {
       if (this.reactionOverride) {
         return this.reactionOverride;
       }
       const manual = this.expressions[this.exprIdx] || { id: "default", mouth: "mouth_neutral", lid: 0, tilt: 0 };
       if (manual.id !== "default") return manual;
-      // Auto-express agent state when user is on Default expression
-      if (this.activity === "done") {
-        if (this._hasPart("face_smug")) {
-          return { id: "done", face: "face_smug", mouth: "mouth_smug", lid: 0, tilt: 2.2, pose: "arms_crossed", fx: ["sparkle"], can_blink: true };
+
+      const liveExp = this._resolveLiveMoodExpression();
+      const nowSec = Date.now() / 1000;
+      const freshLiveMood = Boolean(
+        liveExp && this.liveMood && this.liveMood.updated_at && nowSec - Number(this.liveMood.updated_at) < 10.0
+      );
+
+      // While thinking/tooling, honor a brand-new explicit mood first; otherwise show Serious + Thinking tablet pose
+      if (this.activity === "thinking" || this.activity === "tooling") {
+        if (freshLiveMood && liveExp) {
+          return liveExp;
         }
-        return { id: "done", mouth: "mouth_smile", lid: 0.06, tilt: -1.6 };
+        if (this._hasPart("face_serious")) {
+          const thinkPose = this._hasPart("body_thinking") ? "thinking" : "arms_crossed";
+          return { id: "busy", face: "face_serious", mouth: "mouth_neutral", lid: 0, tilt: 1.6, pose: thinkPose, fx: [], can_blink: true };
+        }
+        return { id: "busy", mouth: "mouth_neutral", lid: 0.14, tilt: 2.6 };
       }
+
+      if (liveExp) {
+        return liveExp;
+      }
+
+      // Passive fallback when no explicit conversation mood is active
       if (this.activity === "error") {
         if (this._hasPart("face_annoyed")) {
           return { id: "error", face: "face_annoyed", mouth: "mouth_annoyed", lid: 0, tilt: -2.8, pose: "arms_crossed", fx: ["anger"], can_blink: true };
         }
         return { id: "error", mouth: "mouth_annoyed", lid: 0.34, tilt: -2.8 };
       }
-      if (this.activity === "thinking" || this.activity === "tooling") {
-        if (this._hasPart("face_serious")) {
-          const thinkPose = this._hasPart("body_thinking") ? "thinking" : "arms_crossed";
-          return { id: "busy", face: "face_serious", mouth: "mouth_neutral", lid: 0, tilt: 1.6, pose: thinkPose, fx: [], can_blink: true };
+      if (this.activity === "done") {
+        if (this._hasPart("face_smug")) {
+          return { id: "done", face: "face_smug", mouth: "mouth_smug", lid: 0, tilt: 2.2, pose: "arms_crossed", fx: ["sparkle"], can_blink: true };
         }
-        return { id: "busy", mouth: "mouth_neutral", lid: 0.14, tilt: 2.6 };
+        return { id: "done", mouth: "mouth_smile", lid: 0.06, tilt: -1.6 };
       }
       return manual;
     }
@@ -982,16 +1117,24 @@
     _drawBlush(ctx) {
       if (this.blushAlpha < 0.02) return;
       const alpha = Math.min(0.75, this.blushAlpha);
-      for (const [cx, cy] of [
-        [966, 536],
-        [1148, 536],
-      ]) {
-        const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, 34);
+      const em = this._getEyeMetrics();
+      const anchors = (this.manifest && this.manifest.fx_anchors) || {};
+      const pts =
+        Array.isArray(anchors.blush) && anchors.blush.length
+          ? anchors.blush
+          : [
+              [em.left.cx - em.rx * 0.38, em.left.cy + em.ry * 1.26],
+              [em.right.cx + em.rx * 0.38, em.right.cy + em.ry * 1.26],
+            ];
+      const radX = Math.max(14, em.rx * 0.87);
+      const radY = Math.max(8, em.ry * 0.63);
+      for (const [cx, cy] of pts) {
+        const grad = ctx.createRadialGradient(cx, cy, Math.max(2, radX * 0.12), cx, cy, radX);
         grad.addColorStop(0, `rgba(255, 114, 136, ${alpha * 0.45})`);
         grad.addColorStop(1, "rgba(255, 114, 136, 0)");
         ctx.fillStyle = grad;
         ctx.beginPath();
-        ctx.ellipse(cx, cy, 34, 19, 0, 0, Math.PI * 2);
+        ctx.ellipse(cx, cy, radX, radY, 0, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -1032,59 +1175,72 @@
     _drawExpressionFX(ctx, fxList) {
       if (!Array.isArray(fxList) || fxList.length === 0) return;
       const t = this.elapsed;
+      const em = this._getEyeMetrics();
+      const anchors = (this.manifest && this.manifest.fx_anchors) || {};
+      const scaleK = em.span / 152.0;
 
       for (const fx of fxList) {
         if (fx === "gloom") {
           // Cinematic anime upper-face shadow veil + vertical gloom lines
+          const gc = Array.isArray(anchors.gloom) ? anchors.gloom : [em.midX, em.midY - em.span * 0.35];
+          const grx = em.span * 0.88;
+          const gry = em.span * 0.51;
           ctx.save();
-          const grad = ctx.createLinearGradient(0, 385, 0, 520);
+          const grad = ctx.createLinearGradient(0, gc[1] - gry * 0.77, 0, gc[1] + gry * 0.96);
           grad.addColorStop(0, "rgba(28, 32, 58, 0.34)");
           grad.addColorStop(0.65, "rgba(28, 32, 58, 0.14)");
           grad.addColorStop(1, "rgba(28, 32, 58, 0)");
           ctx.fillStyle = grad;
           ctx.beginPath();
-          ctx.ellipse(1058, 445, 134, 78, 0, 0, Math.PI * 2);
+          ctx.ellipse(gc[0], gc[1], grx, gry, 0, 0, Math.PI * 2);
           ctx.fill();
           ctx.strokeStyle = "rgba(32, 38, 68, 0.24)";
-          ctx.lineWidth = 2.4;
-          for (const gx of [956, 974, 1142, 1160]) {
+          ctx.lineWidth = Math.max(1.5, 2.4 * scaleK);
+          for (const off of [-0.67, -0.55, 0.55, 0.67]) {
+            const gx = gc[0] + em.span * off;
             ctx.beginPath();
-            ctx.moveTo(gx, 412);
-            ctx.lineTo(gx, 488);
+            ctx.moveTo(gx, gc[1] - gry * 0.42);
+            ctx.lineTo(gx, gc[1] + gry * 0.55);
             ctx.stroke();
           }
           ctx.restore();
         } else if (fx === "sweat") {
           // Animated anime sweat drop near right temple
           const dropPhase = (t * 0.9) % 1.0;
-          const dy = dropPhase * 14;
+          const dy = dropPhase * 14 * scaleK;
           const alpha = dropPhase < 0.8 ? 0.92 : (1.0 - dropPhase) * 4.6;
-          const sx = 1170;
-          const sy = 428 + dy;
+          const sc = Array.isArray(anchors.sweat)
+            ? anchors.sweat
+            : [em.right.cx + em.rx * 0.95, em.midY - em.ry * 2.33];
+          const sx = sc[0];
+          const sy = sc[1] + dy;
           ctx.save();
           ctx.globalAlpha = Math.max(0, Math.min(1, alpha));
+          ctx.translate(sx, sy);
+          ctx.scale(scaleK, scaleK);
           ctx.fillStyle = "#b9ecff";
           ctx.strokeStyle = "#3f8cb5";
           ctx.lineWidth = 3.2;
           ctx.beginPath();
-          ctx.moveTo(sx, sy - 16);
-          ctx.bezierCurveTo(sx + 13, sy + 2, sx + 12, sy + 18, sx, sy + 18);
-          ctx.bezierCurveTo(sx - 12, sy + 18, sx - 13, sy + 2, sx, sy - 16);
+          ctx.moveTo(0, -16);
+          ctx.bezierCurveTo(13, 2, 12, 18, 0, 18);
+          ctx.bezierCurveTo(-12, 18, -13, 2, 0, -16);
           ctx.fill();
           ctx.stroke();
           ctx.fillStyle = "#ffffff";
           ctx.beginPath();
-          ctx.ellipse(sx - 3.5, sy + 6, 2.5, 4.5, -0.3, 0, Math.PI * 2);
+          ctx.ellipse(-3.5, 6, 2.5, 4.5, -0.3, 0, Math.PI * 2);
           ctx.fill();
           ctx.restore();
         } else if (fx === "anger") {
           // Pulsing anime anger vein mark on right forehead
           const pulse = 1.0 + Math.sin(t * 9.0) * 0.1;
-          const ax = 1168;
-          const ay = 382;
+          const ac = Array.isArray(anchors.anger)
+            ? anchors.anger
+            : [em.right.cx + em.rx * 0.9, em.midY - em.ry * 3.87];
           ctx.save();
-          ctx.translate(ax, ay);
-          ctx.scale(pulse, pulse);
+          ctx.translate(ac[0], ac[1]);
+          ctx.scale(pulse * scaleK, pulse * scaleK);
           ctx.strokeStyle = "#e84a5f";
           ctx.lineWidth = 4.6;
           ctx.lineCap = "round";
@@ -1100,19 +1256,22 @@
           ctx.restore();
         } else if (fx === "sparkle") {
           // Twinkling 4-point anime sparkles around face
-          const stars = [
-            { x: 896, y: 434, r: 15, phase: 0.0, color: "#ffe680" },
-            { x: 1222, y: 408, r: 17, phase: 1.8, color: "#7ff5d4" },
-            { x: 1196, y: 526, r: 12, phase: 3.4, color: "#ffe680" },
-          ];
+          const stars =
+            Array.isArray(anchors.sparkle) && anchors.sparkle.length
+              ? anchors.sparkle
+              : [
+                  { x: em.midX - em.span * 1.06, y: em.midY - em.span * 0.42, r: 15 * scaleK, phase: 0.0, color: "#ffe680" },
+                  { x: em.midX + em.span * 1.08, y: em.midY - em.span * 0.59, r: 17 * scaleK, phase: 1.8, color: "#7ff5d4" },
+                  { x: em.midX + em.span * 0.91, y: em.midY + em.span * 0.18, r: 12 * scaleK, phase: 3.4, color: "#ffe680" },
+                ];
           for (const st of stars) {
-            const twinkle = 0.45 + 0.55 * Math.abs(Math.sin(t * 3.2 + st.phase));
-            const r = st.r * (0.75 + 0.3 * twinkle);
+            const twinkle = 0.45 + 0.55 * Math.abs(Math.sin(t * 3.2 + (st.phase || 0)));
+            const r = (st.r || 15 * scaleK) * (0.75 + 0.3 * twinkle);
             ctx.save();
             ctx.globalAlpha = twinkle * 0.88;
             ctx.translate(st.x, st.y);
-            ctx.rotate(Math.sin(t * 1.4 + st.phase) * 0.2);
-            ctx.fillStyle = st.color;
+            ctx.rotate(Math.sin(t * 1.4 + (st.phase || 0)) * 0.2);
+            ctx.fillStyle = st.color || "#ffe680";
             ctx.beginPath();
             ctx.moveTo(0, -r);
             ctx.quadraticCurveTo(0, 0, r, 0);

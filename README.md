@@ -26,7 +26,7 @@ MethodOfLoci\
 │       ├── prompt.md           # 모든 앱 공통 코어 프롬프트
 │       ├── avatar.gif | .png   # 선택적 페르소나별 포트레이트 아바타 (움짤/정적 이미지)
 │       └── addons\             # 앱별 추가 지침 (<addon_id>.md)
-├── personas.example\           # 공개 배포용 기본 페르소나 템플릿 (angela 기본 + assistant)
+├── personas.example\           # 공개 배포용 기본 페르소나 템플릿 (angela 2.5D 퍼펫 29파츠 + 아바타 + assistant)
 ├── assets\                     # 앱 아이콘(icon.png, icon.ico) 및 플러그인 기본 로고
 ├── addons\                     # 외부 앱 연동 애드온 디렉토리 (자동 탐색)
 │   ├── README.md               # 커스텀 애드온 제작 가이드 (Git 추적)
@@ -39,6 +39,7 @@ MethodOfLoci\
 │   ├── addons.py               # AddonPlugin 베이스 계약, FieldSpec, 동적 애드온 로더
 │   ├── registry.py             # 앱 중립 SSOT PersonaStore, mtime 핫 리로드 레지스트리
 │   ├── visuals.py              # Live2D·2.5D 퍼펫·스테이지·아바타 SSOT 비주얼 스토어
+│   ├── mood.py                 # 페르소나별 실시간 대화 감정·포즈 휘발성 상태 스토어
 │   ├── puppet.py               # 2.5D 다중 표정·포즈 퍼펫 자동 정합 및 파츠 빌더
 │   ├── storage.py              # SQLite3 WAL, 스키마, zlib 압축, contentless FTS5
 │   ├── search.py               # FTS5 trigram + 단문 LIKE + 본문 폴백 하이브리드 검색
@@ -46,7 +47,7 @@ MethodOfLoci\
 │   └── sync.py                 # loci_db + 설치된 addons/ 통합 동기화 및 단일 핫스왑 오케스트레이터
 ├── adapters\
 │   ├── cli.py                  # 터미널 CLI 진입점 (기억 + 페르소나 + 비주얼 + 애드온 관리)
-│   ├── mcp_server.py           # 무의존성 JSON-RPC 2.0 stdio MCP 서버 (툴 6개)
+│   ├── mcp_server.py           # 무의존성 JSON-RPC 2.0 stdio MCP 서버 (툴 7개 · loci_mood 포함)
 │   ├── persona_studio.py       # 무의존성 Tkinter 페르소나 스튜디오 (비주얼·Live2D·퍼펫 관리 통합)
 │   └── studio_system.py        # Windows 자동실행(winreg), 순수 Win32 트레이, 단일 인스턴스 및 저메모리 트림
 ├── sidecars\
@@ -73,7 +74,7 @@ MethodOfLoci\
 - **앱 중립 코어 + `addons/` 플러그인 구조**: 코어(`loci/`)와 UI(`adapters/persona_studio.py`)에는 특정 외부 앱 로직이 하드코딩되어 있지 않습니다. `addons/<id>/addon.py`를 추가하거나 제거하는 것만으로 Persona Studio의 설정 모달, 동기화 토글, 앱별 프롬프트 탭, 가져오기/핫스왑 UI와 CLI 명령어가 자동 반영됩니다.
 - **무재기동 단일 슬롯 핫스왑**: 공식 `addons/antigravity` 애드온은 하나의 활성 플러그인 슬롯의 `rules/AGENTS.md`와 `assets/logo.png`를 원자적으로 교체하고, MCP 서버는 `mtime` 감지로 기본 페르소나를 즉시 전환하므로 앱 재실행 없이 페르소나를 바꿀 수 있습니다.
 - **페르소나별 SSOT 포트레이트 아바타**: 각 페르소나 폴더(`personas/<id>/avatar.gif` 또는 `avatar.png`)에 정적 이미지나 움직이는 GIF를 연결할 수 있습니다. Persona Studio 좌측 포트레이트 카드에서 선택·클릭·저장·핫스왑 시 지연 로딩 캐시로 부팅 지연 없이 재생되며, 핫스왑 시 Antigravity 플러그인 로고(`logo.png`)까지 해당 페르소나의 아바타로 자동 연동됩니다.
-- **기본 배포 페르소나 안젤라 동봉**: 처음 실행 시 `personas.example/`에서 **안젤라** 배포판 페르소나(움직이는 4단 모션 아바타 GIF 포함)가 기본 지정되고 중립 `assistant` 템플릿이 함께 준비되어, 설치 직후 페르소나 전환과 핫스왑을 바로 체험할 수 있습니다.
+- 기본 배포 페르소나 안젤라 동봉: 처음 실행 시 `personas.example/`에서 안젤라 배포판 페르소나(29파츠 2.5D 다중 표정·포즈 퍼펫 및 4단 모션 아바타 GIF 포함)가 기본 지정되고 중립 `assistant` 템플릿이 함께 준비되어, 설치 직후 페르소나 전환·핫스왑·Persona Stage 2.5D 퍼펫을 바로 체험할 수 있습니다.
 - **통일된 Voltagent 다크 UI**: Windows 11 다크 타이틀바, 커스텀 다크 모달(알림·확인·입력), 앱 전용 아이콘까지 외부 GUI 프레임워크 없이 순수 Tkinter로 일관되게 구성했습니다.
 
 ## 사전 요구사항
@@ -105,7 +106,7 @@ py -3 adapters/persona_studio.py
 python3 adapters/persona_studio.py
 ```
 
-1. **자동 초기 부트스트랩**: 처음 실행 시 `personas/`가 없으면 `personas.example/`의 기본 페르소나(`angela` 기본 지정 + 아바타 GIF + 중립 `assistant` 템플릿)를 자동으로 복사해 준비합니다.
+1. 자동 초기 부트스트랩: 처음 실행 시 `personas/`가 없으면 `personas.example/`의 기본 페르소나(`angela` 기본 지정 + 29파츠 2.5D 퍼펫 + 아바타 GIF + 중립 `assistant` 템플릿)를 자동으로 복사해 준비합니다.
 2. **페르소나별 아바타 등록 (선택)**: 좌측 하단 포트레이트 카드의 `등록` / `교체`로 각 페르소나에 GIF·PNG·JPG 이미지를 지정할 수 있습니다. 애니메이션 GIF는 페르소나 선택·클릭·저장·핫스왑 시 재생되며, Pillow가 설치된 환경에서는 정사각형 크롭과 168x168 규격 정규화가 자동 적용됩니다.
 3. **Antigravity 원클릭 연동**: 상단 `전체 앱 동기화` 또는 좌측 `⚡ 이 페르소나로 즉시 핫스왑`을 누르면 `~/.gemini/config/plugins/Persona-Studio/` 경로가 자동 감지되어 `plugin.json`, `assets/logo.png`, `rules/AGENTS.md`, 그리고 `mcp_config.json`이 한 번에 생성됩니다.
 4. **글로벌 MCP 충돌 방지**: 사용자의 글로벌 `~/.gemini/config/mcp_config.json`에 이미 `method-of-loci` 서버가 수동 등록되어 있으면 중복 생성을 자동으로 건너뜁니다.
@@ -157,9 +158,10 @@ py -3 adapters/cli.py compact
 }
 ```
 
-## 4. 커스텀 애드온 추가
+## 4. 커스텀 애드온 추가 및 2.5D 퍼펫 제작 가이드
 
-외부 앱 연동 방법은 [addons/README.md](addons/README.md)를 참고하십시오. `addons/<my_app>/addon.py`를 추가하면 즉시 인식되며, `.gitignore`에 의해 개인 애드온은 공개 저장소에 섞이지 않습니다.
+- 외부 앱 연동 방법은 [addons/README.md](addons/README.md)를 참고하십시오. `addons/<my_app>/addon.py`를 추가하면 즉시 인식되며, `.gitignore`에 의해 개인 애드온은 공개 저장소에 섞이지 않습니다.
+- 유저와 AI 에이전트 공용 2.5D 퍼펫 제작 설명서는 [docs/PUPPET_25D_GUIDE.md](docs/PUPPET_25D_GUIDE.md)를 참고하십시오. 스탠딩 원화 한 장에서 좌표 캘리브레이션, 레이어 분리, 11종 표정·4종 포즈 생성 및 정합, 다크 배경 매팅 검수, `puppet.json` 자동 검증까지 전 과정을 다룹니다.
 
 ## 5. 테스트 실행
 
@@ -169,6 +171,7 @@ py -3 -m unittest discover -s tests -v
 
 ## 6. 최근 업데이트 내역
 
+- 실시간 대화 감정·포즈 연동 엔진 및 2.5D 퍼펫 제작 가이드: 코어 `loci/mood.py`, MCP 7번째 도구 `loci_mood`, CLI `mood` 서브커맨드로 사고 텍스트 노출 없이 실시간 표정·포즈를 Persona Stage와 Persona Studio에 스트리밍합니다. 또한 `loci/visuals.py` 무의존성 번들 검증기 `validate_puppet_bundle`, `loci/puppet.py` 공용 정합·매팅 헬퍼 및 다크 QA 시트 생성기, [docs/PUPPET_25D_GUIDE.md](docs/PUPPET_25D_GUIDE.md) 제작 설명서를 추가했습니다.
 - 초경량 네이티브 Antigravity Live2D·2.5D 퍼펫 사이드카 및 코어 비주얼 SSOT: `loci/visuals.py`와 `loci/puppet.py`가 Live2D 모델 경로(`personas/<id>/meta.json`), 2.5D 다중 표정·포즈 퍼펫 빌드, 단일 핫스왑(`PersonaSyncEngine.switch_persona`)을 중앙 관리하며 Persona Studio의 `04 비주얼 · 스테이지` 탭과 CLI `persona visual`로 모든 자산을 편집합니다. `sidecars/loci_stage/`는 0-훅·사고 독백 비출력 읽기 전용 AUX_PANE 뷰어로서 순수 WebGL2 Cubism 3·4·5, 2.5D 스프링 퍼펫, 원클릭 페르소나 전환, 증분 컨텍스트 압축 게이지, KV 캐시 적중률, Fail-Closed 할당량 바를 제공합니다.
 - Windows 자동실행 및 저메모리 트레이 모드: 외부 패키지 없이 `winreg` HKCU Run 키 등록, 순수 Win32 `Shell_NotifyIconW` 시스템 트레이(빠른 페르소나 핫스왑, 기억 진단, 자동실행 토글, 단일 인스턴스 복원), 최소화·닫기 시 포트레이트 캐시 해제 + `gc.collect()` + 워킹셋 트림, `--tray` 무창 기동을 지원합니다.
 - **기본 배포 페르소나 안젤라 탑재**: 원작자 허락을 받아 `personas.example/angela/`(배포용 프롬프트 + 4단 모션 아바타 GIF)를 기본 페르소나로 포함하고, 중립 `assistant` 템플릿을 함께 제공해 즉시 핫스왑 체험이 가능하도록 구성했습니다.

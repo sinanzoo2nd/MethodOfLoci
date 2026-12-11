@@ -48,6 +48,7 @@ from loci import (
     DEFAULT_PERSONAS_DIR,
     FieldSpec,
     MemoryPalace,
+    PersonaMoodStore,
     PersonaStore,
     PersonaSyncEngine,
     PersonaVisualStore,
@@ -771,6 +772,7 @@ class PersonaStudioApp:
         self.store = PersonaStore(personas_dir)
         self.store.ensure_initialized()
         self.visuals = PersonaVisualStore(self.store)
+        self.moods = PersonaMoodStore(self.db_path.parent / "persona_mood.json")
         self.engine = PersonaSyncEngine(
             personas_dir=personas_dir,
             db_path=db_path,
@@ -804,6 +806,7 @@ class PersonaStudioApp:
         self.var_visual_summary = tk.StringVar(value="활성 스테이지 모드를 확인하는 중입니다.")
         self.var_live2d_meta = tk.StringVar(value="연결된 Live2D 모델 없음")
         self.var_puppet_meta = tk.StringVar(value="2.5D 퍼펫 미생성")
+        self.var_live_mood = tk.StringVar(value="LIVE MOOD: default (대기)")
         self.visual_mode_pill: Optional[VoltPill] = None
 
         # Dynamic addon bindings
@@ -1732,6 +1735,26 @@ class PersonaStudioApp:
             pady=5,
         ).pack(side=tk.RIGHT)
 
+        mood_row = tk.Frame(card_mode, bg=VoltTheme.CANVAS)
+        mood_row.pack(fill=tk.X, pady=(8, 0))
+        tk.Label(
+            mood_row,
+            textvariable=self.var_live_mood,
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.PRIMARY_SOFT,
+            font=self.f_mono_sm,
+            anchor="w",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+        VoltButton(
+            mood_row,
+            text="실시간 감정 초기화",
+            command=self._clear_live_mood,
+            variant="ghost",
+            font=self.f_sm_bold,
+            padx=10,
+            pady=4,
+        ).pack(side=tk.RIGHT)
+
         # Card 2: Live2D Cubism Model SSOT Link (`meta.json -> visuals.live2d_path`)
         card_l2d = tk.Frame(
             page,
@@ -1905,6 +1928,7 @@ class PersonaStudioApp:
             self.var_visual_summary.set("페르소나를 선택하십시오.")
             self.var_live2d_meta.set("연결된 Live2D 모델 없음")
             self.var_puppet_meta.set("2.5D 퍼펫 미생성")
+            self.var_live_mood.set("LIVE MOOD: -")
             if self.visual_mode_pill is not None:
                 self.visual_mode_pill.set_text("MODE: -")
             return
@@ -1940,6 +1964,22 @@ class PersonaStudioApp:
             )
         else:
             self.var_puppet_meta.set("2.5D 퍼펫 미생성 — 투명 RGBA 스탠딩 PNG를 선택해 자동 빌드할 수 있습니다.")
+
+        lm = self.moods.get_mood(self.current_id)
+        if lm.get("active"):
+            pose_txt = f" · pose={lm['pose']}" if lm.get("pose") else ""
+            src_txt = f" ({lm['source']})" if lm.get("source") else ""
+            self.var_live_mood.set(f"LIVE MOOD: {lm['mood']}{pose_txt}{src_txt}")
+        else:
+            self.var_live_mood.set("LIVE MOOD: default (대기 · loci_mood로 실시간 연동)")
+
+    def _clear_live_mood(self) -> None:
+        if not self.current_id:
+            return
+        self.moods.clear_mood(self.current_id)
+        self._sync_external_baseline()
+        self._refresh_visuals_tab()
+        self._set_status(f"MOOD — {self.current_id} 실시간 감정 초기화 완료")
 
     def _pick_live2d_model(self) -> None:
         if not self.current_id:
@@ -3212,7 +3252,7 @@ class PersonaStudioApp:
         vis_mtime = 0
         if self.current_id:
             pdir = self.store.persona_dir(self.current_id)
-            for cand in (pdir / "meta.json", pdir / "puppet" / "puppet.json"):
+            for cand in (pdir / "meta.json", pdir / "puppet" / "puppet.json", self.moods.mood_path):
                 try:
                     vis_mtime ^= cand.stat().st_mtime_ns
                 except OSError:

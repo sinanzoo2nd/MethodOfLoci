@@ -201,8 +201,9 @@ class TestMethodOfLoci(unittest.TestCase):
 
             tools_resp = server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
-            self.assertEqual(len(tool_names), 6)
+            self.assertEqual(len(tool_names), 7)
             self.assertIn("loci_wakeup", tool_names)
+            self.assertIn("loci_mood", tool_names)
 
             rem_resp = server.handle_request(
                 {

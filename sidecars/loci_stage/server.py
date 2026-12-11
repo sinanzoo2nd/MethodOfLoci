@@ -38,6 +38,7 @@ from loci import (
     DEFAULT_ADDONS_DIR,
     DEFAULT_DB_PATH,
     DEFAULT_PERSONAS_DIR,
+    PersonaMoodStore,
     PersonaStore,
     PersonaSyncEngine,
     slugify_persona_id,
@@ -150,6 +151,7 @@ class SidecarState:
             addons_dir=self.addons_dir,
         )
         self.visuals = PersonaVisualResolver(self.store)
+        self.moods = PersonaMoodStore(self.db_path.parent / "persona_mood.json")
         self.scanner = scanner or IncrementalTranscriptScanner(app_data_dir=self.app_data_dir)
         self.quota = quota_client or FailClosedQuotaClient()
         self._preload_cache: Optional[str] = None
@@ -199,11 +201,24 @@ class SidecarState:
 
         telemetry = self.scanner.scan(conversation_id)
         quota = self.quota.fetch(force=force_quota)
+        raw_mood = self.moods.get_mood(default_id) if default_id else {"active": False, "mood": "default", "pose": ""}
+        # Omit continuously ticking `age_seconds` so ETag 304 caching remains effective when mood is steady
+        live_mood = {
+            "active": bool(raw_mood.get("active")),
+            "persona_id": str(raw_mood.get("persona_id") or default_id),
+            "mood": str(raw_mood.get("mood") or "default"),
+            "pose": str(raw_mood.get("pose") or ""),
+            "fx": raw_mood.get("fx"),
+            "source": str(raw_mood.get("source") or ""),
+            "updated_at": float(raw_mood.get("updated_at") or 0.0),
+            "expires_at": raw_mood.get("expires_at"),
+        }
 
         return {
             "ok": True,
             "active_persona": active_info,
             "personas": persona_rows,
+            "mood": live_mood,
             "telemetry": telemetry,
             "quota": quota,
             "runtime": {

@@ -1,0 +1,532 @@
+{
+  "version": 2,
+  "format": "loci-puppet-2.5d",
+  "canvas": {
+    "w": 2048,
+    "h": 2048
+  },
+  "default_camera": {
+    "center_x": 1058,
+    "top_y": 195,
+    "bottom_y": 1480,
+    "frame_width": 840,
+    "top_margin_frac": 0.11,
+    "zoom": 1.0
+  },
+  "skin_color": "#f8eae5",
+  "head_pivot": [
+    1058,
+    612
+  ],
+  "body_pivot": [
+    1058,
+    1020
+  ],
+  "eyes": {
+    "max_dx": 11.5,
+    "max_dy": 7.5,
+    "left": {
+      "cx": 981,
+      "cy": 498,
+      "rx": 39,
+      "ry": 30,
+      "lash_y": 468,
+      "close_y": 512
+    },
+    "right": {
+      "cx": 1133,
+      "cy": 498,
+      "rx": 39,
+      "ry": 30,
+      "lash_y": 468,
+      "close_y": 512
+    }
+  },
+  "physics": {
+    "twintail_stiffness": 58.0,
+    "twintail_damping": 5.8,
+    "twintail_max_deg": 14.0
+  },
+  "poses": [
+    {
+      "id": "default",
+      "label": "Default",
+      "part": "body"
+    },
+    {
+      "id": "arms_crossed",
+      "label": "Arms Crossed",
+      "part": "body_arms_crossed"
+    },
+    {
+      "id": "hands_on_hips",
+      "label": "Hands on Hips",
+      "part": "body_hands_on_hips"
+    },
+    {
+      "id": "thinking",
+      "label": "Thinking",
+      "part": "body_thinking"
+    }
+  ],
+  "expressions": [
+    {
+      "id": "default",
+      "label": "Default",
+      "mouth": "mouth_neutral",
+      "lid": 0.0,
+      "tilt": 0.0,
+      "pose": "default",
+      "fx": [],
+      "can_blink": true
+    },
+    {
+      "id": "smug",
+      "label": "Smug",
+      "face": "face_smug",
+      "mouth": "mouth_smug",
+      "lid": 0.0,
+      "tilt": 2.8,
+      "pose": "arms_crossed",
+      "fx": [
+        "sparkle"
+      ],
+      "can_blink": true
+    },
+    {
+      "id": "scorn",
+      "label": "Scorn",
+      "face": "face_scorn",
+      "mouth": "mouth_annoyed",
+      "lid": 0.0,
+      "tilt": -2.0,
+      "pose": "arms_crossed",
+      "fx": [
+        "gloom"
+      ],
+      "can_blink": true
+    },
+    {
+      "id": "happy_closed",
+      "label": "Happy",
+      "face": "face_happy_closed",
+      "mouth": "mouth_smile",
+      "lid": 0.0,
+      "tilt": -1.8,
+      "pose": "default",
+      "fx": [
+        "sparkle"
+      ],
+      "can_blink": false
+    },
+    {
+      "id": "flustered",
+      "label": "Flustered",
+      "face": "face_flustered",
+      "mouth": "mouth_open",
+      "lid": 0.0,
+      "tilt": 2.2,
+      "pose": "default",
+      "fx": [
+        "sweat"
+      ],
+      "can_blink": true
+    },
+    {
+      "id": "annoyed",
+      "label": "Annoyed",
+      "face": "face_annoyed",
+      "mouth": "mouth_annoyed",
+      "lid": 0.0,
+      "tilt": -3.0,
+      "pose": "arms_crossed",
+      "fx": [
+        "anger"
+      ],
+      "can_blink": true
+    },
+    {
+      "id": "serious",
+      "label": "Serious",
+      "face": "face_serious",
+      "mouth": "mouth_neutral",
+      "lid": 0.0,
+      "tilt": 1.6,
+      "pose": "thinking",
+      "fx": [],
+      "can_blink": true
+    },
+    {
+      "id": "dead_eyes",
+      "label": "Dead Eyes",
+      "face": "face_dead_eyes",
+      "mouth": "mouth_neutral",
+      "lid": 0.0,
+      "tilt": -1.2,
+      "pose": "default",
+      "fx": [
+        "gloom",
+        "sweat"
+      ],
+      "can_blink": true
+    },
+    {
+      "id": "teasing",
+      "label": "Teasing",
+      "face": "face_teasing",
+      "mouth": "mouth_smug",
+      "lid": 0.0,
+      "tilt": 3.4,
+      "pose": "hands_on_hips",
+      "fx": [
+        "sparkle"
+      ],
+      "can_blink": false
+    },
+    {
+      "id": "shocked",
+      "label": "Shocked",
+      "face": "face_shocked",
+      "mouth": "mouth_open",
+      "lid": 0.0,
+      "tilt": -1.5,
+      "pose": "default",
+      "fx": [
+        "sweat"
+      ],
+      "can_blink": true
+    },
+    {
+      "id": "gentle",
+      "label": "Gentle",
+      "face": "face_gentle",
+      "mouth": "mouth_smile",
+      "lid": 0.0,
+      "tilt": 1.2,
+      "pose": "default",
+      "fx": [],
+      "can_blink": true
+    }
+  ],
+  "parts": {
+    "twintail_l": {
+      "file": "twintail_l.png",
+      "x": 769,
+      "y": 287,
+      "w": 165,
+      "h": 362,
+      "pivot": [
+        894,
+        322
+      ]
+    },
+    "twintail_r": {
+      "file": "twintail_r.png",
+      "x": 1188,
+      "y": 286,
+      "w": 153,
+      "h": 358,
+      "pivot": [
+        1220,
+        322
+      ]
+    },
+    "body": {
+      "file": "body.png",
+      "x": 769,
+      "y": 583,
+      "w": 605,
+      "h": 1427,
+      "pivot": [
+        1058,
+        920
+      ]
+    },
+    "head_base": {
+      "file": "head_base.png",
+      "x": 844,
+      "y": 191,
+      "w": 430,
+      "h": 452,
+      "pivot": [
+        1058,
+        612
+      ]
+    },
+    "bangs": {
+      "file": "bangs.png",
+      "x": 934,
+      "y": 314,
+      "w": 249,
+      "h": 167,
+      "pivot": [
+        1058,
+        410
+      ]
+    },
+    "eye_sclera_l": {
+      "file": "eye_sclera_l.png",
+      "x": 944,
+      "y": 465,
+      "w": 83,
+      "h": 67,
+      "center": [
+        981,
+        498
+      ]
+    },
+    "eye_sclera_r": {
+      "file": "eye_sclera_r.png",
+      "x": 1088,
+      "y": 465,
+      "w": 80,
+      "h": 68,
+      "center": [
+        1133,
+        498
+      ]
+    },
+    "eye_iris_l": {
+      "file": "eye_iris_l.png",
+      "x": 959,
+      "y": 465,
+      "w": 63,
+      "h": 67,
+      "center": [
+        989,
+        498
+      ]
+    },
+    "eye_iris_r": {
+      "file": "eye_iris_r.png",
+      "x": 1092,
+      "y": 465,
+      "w": 62,
+      "h": 68,
+      "center": [
+        1124,
+        498
+      ]
+    },
+    "eye_lash_l": {
+      "file": "eye_lash_l.png",
+      "x": 929,
+      "y": 451,
+      "w": 100,
+      "h": 50,
+      "center": [
+        981,
+        474
+      ]
+    },
+    "eye_lash_r": {
+      "file": "eye_lash_r.png",
+      "x": 1087,
+      "y": 450,
+      "w": 91,
+      "h": 51,
+      "center": [
+        1133,
+        474
+      ]
+    },
+    "mouth_neutral": {
+      "file": "mouth_neutral.png",
+      "x": 1042,
+      "y": 569,
+      "w": 32,
+      "h": 15,
+      "center": [
+        1058,
+        574
+      ]
+    },
+    "mouth_smile": {
+      "file": "mouth_smile.png",
+      "x": 1026,
+      "y": 552,
+      "w": 64,
+      "h": 44,
+      "center": [
+        1058,
+        574
+      ]
+    },
+    "mouth_smug": {
+      "file": "mouth_smug.png",
+      "x": 1026,
+      "y": 552,
+      "w": 64,
+      "h": 44,
+      "center": [
+        1058,
+        574
+      ]
+    },
+    "mouth_open": {
+      "file": "mouth_open.png",
+      "x": 1026,
+      "y": 552,
+      "w": 64,
+      "h": 44,
+      "center": [
+        1058,
+        574
+      ]
+    },
+    "mouth_annoyed": {
+      "file": "mouth_annoyed.png",
+      "x": 1026,
+      "y": 552,
+      "w": 64,
+      "h": 44,
+      "center": [
+        1058,
+        574
+      ]
+    },
+    "body_arms_crossed": {
+      "file": "body_arms_crossed.png",
+      "x": 769,
+      "y": 583,
+      "w": 605,
+      "h": 1427,
+      "pivot": [
+        1058,
+        920
+      ]
+    },
+    "body_hands_on_hips": {
+      "file": "body_hands_on_hips.png",
+      "x": 769,
+      "y": 583,
+      "w": 605,
+      "h": 1427,
+      "pivot": [
+        1058,
+        920
+      ]
+    },
+    "body_thinking": {
+      "file": "body_thinking.png",
+      "x": 769,
+      "y": 583,
+      "w": 605,
+      "h": 1427,
+      "pivot": [
+        1058,
+        920
+      ]
+    },
+    "face_smug": {
+      "file": "face_smug.png",
+      "x": 905,
+      "y": 381,
+      "w": 307,
+      "h": 243,
+      "center": [
+        1058,
+        504
+      ]
+    },
+    "face_scorn": {
+      "file": "face_scorn.png",
+      "x": 905,
+      "y": 381,
+      "w": 307,
+      "h": 243,
+      "center": [
+        1058,
+        504
+      ]
+    },
+    "face_happy_closed": {
+      "file": "face_happy_closed.png",
+      "x": 905,
+      "y": 381,
+      "w": 307,
+      "h": 243,
+      "center": [
+        1058,
+        504
+      ]
+    },
+    "face_flustered": {
+      "file": "face_flustered.png",
+      "x": 905,
+      "y": 381,
+      "w": 307,
+      "h": 243,
+      "center": [
+        1058,
+        504
+      ]
+    },
+    "face_annoyed": {
+      "file": "face_annoyed.png",
+      "x": 905,
+      "y": 381,
+      "w": 307,
+      "h": 243,
+      "center": [
+        1058,
+        504
+      ]
+    },
+    "face_serious": {
+      "file": "face_serious.png",
+      "x": 905,
+      "y": 381,
+      "w": 307,
+      "h": 243,
+      "center": [
+        1058,
+        504
+      ]
+    },
+    "face_dead_eyes": {
+      "file": "face_dead_eyes.png",
+      "x": 905,
+      "y": 381,
+      "w": 307,
+      "h": 243,
+      "center": [
+        1058,
+        504
+      ]
+    },
+    "face_teasing": {
+      "file": "face_teasing.png",
+      "x": 905,
+      "y": 381,
+      "w": 307,
+      "h": 243,
+      "center": [
+        1058,
+        504
+      ]
+    },
+    "face_shocked": {
+      "file": "face_shocked.png",
+      "x": 905,
+      "y": 381,
+      "w": 307,
+      "h": 243,
+      "center": [
+        1058,
+        504
+      ]
+    },
+    "face_gentle": {
+      "file": "face_gentle.png",
+      "x": 905,
+      "y": 381,
+      "w": 307,
+      "h": 243,
+      "center": [
+        1058,
+        504
+      ]
+    }
+  }
+}

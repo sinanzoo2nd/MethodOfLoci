@@ -1,8 +1,9 @@
-# Local memory database (NEVER commit personal memories)
+# Local memory database & volatile live mood state (NEVER commit personal state)
 data/*.db
 data/*.db-wal
 data/*.db-shm
 data/*.db-journal
+data/persona_mood.json
 
 # Personal persona SSOT & generated compatibility registry (keep personas.example/ tracked)
 personas/

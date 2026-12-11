@@ -358,6 +358,27 @@
       this.activity = activity || "idle";
     }
 
+    async setLiveMood(moodObj) {
+      if (!this.expressions.length) return;
+      if (!moodObj || !moodObj.active || moodObj.mood === "default") {
+        return;
+      }
+      const needle = String(moodObj.mood || "").toLowerCase();
+      const idx = this.expressions.findIndex((e) => String(e.name || "").toLowerCase().includes(needle));
+      if (idx < 0 || idx === this.activeExpressionIdx) return;
+      this.activeExpressionIdx = idx;
+      const entry = this.expressions[idx];
+      if (!this.expressionCache.has(entry.file)) {
+        try {
+          const r = await sidecarFetch(this.modelBaseUrl + encodeURI(entry.file));
+          if (r.ok) {
+            const json = await r.json();
+            this.expressionCache.set(entry.file, Array.isArray(json.Parameters) ? json.Parameters : []);
+          }
+        } catch {}
+      }
+    }
+
     _initGL() {
       if (this.gl) return this.gl;
       const opts = { alpha: true, premultipliedAlpha: true, antialias: true, preserveDrawingBuffer: false };

@@ -460,6 +460,126 @@ class TestPersonaStageSidecar(unittest.TestCase):
         self.assertEqual(rc_clear, 0)
         self.assertEqual(PersonaVisualStore(self.store).describe_visuals("cattleya")["mode"], "placeholder")
 
+    def test_live_mood_store_mcp_cli_and_sidecar_streaming(self) -> None:
+        from adapters import cli
+        from adapters.mcp_server import LociMCPServer
+        from loci import PersonaMoodStore
+
+        mood_path = self.db_path.parent / "persona_mood.json"
+        moods = PersonaMoodStore(mood_path)
+
+        # 1. Alias normalization, per-persona isolation, and TTL expiration
+        res = moods.set_mood("angela", "wink", pose="akimbo", ttl_seconds=60, source="test")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mood"], "teasing")
+        self.assertEqual(res["pose"], "hands_on_hips")
+        self.assertFalse(moods.get_mood("cattleya")["active"])
+
+        # Expired timestamp automatically falls back to default
+        expired = moods.get_mood("angela", now=res["expires_at"] + 1.0)
+        self.assertFalse(expired["active"])
+        self.assertEqual(expired["mood"], "default")
+
+        # 2. MCP `loci_mood` tool updates core mood store
+        mcp = LociMCPServer(db_path=self.db_path, personas_dir=self.personas_dir)
+        try:
+            text, is_err = mcp.call_tool("loci_mood", {"mood": "smug", "pose": "arms_crossed", "ttl": 90})
+            self.assertFalse(is_err)
+            self.assertIn("smug", text)
+            live = moods.get_mood("angela")
+            self.assertTrue(live["active"])
+            self.assertEqual(live["mood"], "smug")
+            self.assertEqual(live["pose"], "arms_crossed")
+        finally:
+            mcp.close()
+
+        # 3. Sidecar snapshot exposes mood cleanly and preserves ETag 304 when steady
+        state = SidecarState(
+            personas_dir=self.personas_dir,
+            db_path=self.db_path,
+            addons_dir=self.empty_addons_dir,
+            app_data_dir=self.app_data,
+            quota_client=FailClosedQuotaClient(ls_address="", csrf_token=""),
+        )
+        snap1 = state.build_snapshot()
+        self.assertTrue(snap1["mood"]["active"])
+        self.assertEqual(snap1["mood"]["mood"], "smug")
+        self.assertNotIn("age_seconds", snap1["mood"])
+
+        # 4. CLI `loci mood --clear` resets cleanly
+        rc = cli.main(
+            [
+                "--db",
+                str(self.db_path),
+                "--personas-dir",
+                str(self.personas_dir),
+                "--addons-dir",
+                str(self.empty_addons_dir),
+                "mood",
+                "--clear",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        self.assertFalse(moods.get_mood("angela")["active"])
+
+    def test_validate_puppet_bundle_and_reusable_helpers(self) -> None:
+        from loci.visuals import validate_puppet_bundle
+
+        # Minimal valid 2x2 PNG bytes (stdlib-only check)
+        import struct
+        import zlib
+
+        def _make_png(w: int, h: int) -> bytes:
+            raw = b"".join(b"\x00" + b"\xff\x80\x80\xff" * w for _ in range(h))
+            def _chunk(tag: bytes, payload: bytes) -> bytes:
+                return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", zlib.crc32(tag + payload) & 0xFFFFFFFF)
+            ihdr = struct.pack(">IIBBBBB", w, h, 8, 6, 0, 0, 0)
+            return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", zlib.compress(raw)) + _chunk(b"IEND", b"")
+
+        pdir = self.store.persona_dir("angela") / "puppet"
+        pdir.mkdir(parents=True, exist_ok=True)
+        (pdir / "body.png").write_bytes(_make_png(16, 24))
+        (pdir / "head_base.png").write_bytes(_make_png(12, 12))
+        manifest = {
+            "version": 2,
+            "format": "loci-puppet-2.5d",
+            "canvas": {"w": 2048, "h": 2048},
+            "poses": [{"id": "default", "label": "Default", "part": "body"}],
+            "expressions": [
+                {"id": "default", "label": "Default", "pose": "default", "fx": [], "can_blink": True},
+            ],
+            "parts": {
+                "body": {"file": "body.png", "x": 100, "y": 200, "w": 16, "h": 24},
+                "head_base": {"file": "head_base.png", "x": 102, "y": 188, "w": 12, "h": 12},
+            },
+        }
+        (pdir / "puppet.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        ok_rep = validate_puppet_bundle(pdir)
+        self.assertTrue(ok_rep["ok"])
+        self.assertEqual(ok_rep["errors"], [])
+        self.assertEqual(ok_rep["parts_count"], 2)
+        self.assertIn("smug", ok_rep["missing_canonical_moods"])
+
+        # Missing referenced face part must fail validation cleanly
+        broken = dict(manifest)
+        broken["expressions"] = [{"id": "smug", "face": "face_missing", "pose": "default", "fx": ["sparkle"]}]
+        (pdir / "puppet.json").write_text(json.dumps(broken), encoding="utf-8")
+        bad_rep = validate_puppet_bundle(pdir)
+        self.assertFalse(bad_rep["ok"])
+        self.assertTrue(any("face_missing" in err for err in bad_rep["errors"]))
+
+        # Restore valid manifest and test dark QA sheet helper if Pillow/numpy are available
+        (pdir / "puppet.json").write_text(json.dumps(manifest), encoding="utf-8")
+        try:
+            from loci.puppet import render_dark_qa_sheet
+        except ImportError:
+            return
+        qa_png = self.root / "qa_sheet.png"
+        saved = render_dark_qa_sheet(pdir, qa_png)
+        self.assertTrue(saved.is_file())
+        self.assertGreater(saved.stat().st_size, 100)
+
     def test_antigravity_addon_bundles_native_sidecar_manifest(self) -> None:
         agy = AntigravityAddon()
         res = agy.sync(

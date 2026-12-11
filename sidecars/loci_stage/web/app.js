@@ -161,7 +161,7 @@
     return { url: "", label: "NO AVATAR" };
   }
 
-  async function syncVisualStage(activePersona, telemetry, runtime) {
+  async function syncVisualStage(activePersona, telemetry, runtime, liveMood) {
     const activity = (telemetry && telemetry.activity) || "idle";
     els.stageViewport.dataset.state = activity;
 
@@ -189,6 +189,7 @@
       const eng = ensureEngine();
       if (eng) {
         eng.setActivity(activity);
+        eng.setLiveMood(liveMood);
         if (state.activeVisualSig !== sig) {
           if (state.puppetEngine) state.puppetEngine.unload();
           state.activeVisualSig = sig;
@@ -227,6 +228,7 @@
       const peng = ensurePuppetEngine();
       if (peng) {
         peng.setActivity(activity);
+        peng.setLiveMood(liveMood);
         if (state.activeVisualSig !== sig) {
           if (state.live2dEngine) state.live2dEngine.unloadModel();
           state.activeVisualSig = sig;
@@ -237,6 +239,7 @@
           els.stageExprLabel.textContent = "";
           try {
             const info = await peng.loadPuppet(activePersona.id, vis.puppet.manifest_url);
+            peng.setLiveMood(liveMood);
             els.stageModeTag.textContent = "2.5D PUPPET";
             els.btnCamReset.classList.remove("hidden");
             if (info.expressions && info.expressions.length > 1) {
@@ -251,6 +254,9 @@
                 els.btnPose.classList.add("hidden");
               }
             }
+            if (liveMood && liveMood.active && liveMood.mood && liveMood.mood !== "default") {
+              els.stageExprLabel.textContent = `MOOD · ${String(liveMood.mood).toUpperCase()}`;
+            }
             return;
           } catch (err) {
             state.puppetFailedUrl = vis.puppet.manifest_url;
@@ -258,6 +264,13 @@
             showToast(`2.5D 퍼펫 로드 실패 (${err.message})`);
           }
         } else {
+          if (!peng.reactionOverride && peng.exprIdx === 0) {
+            if (liveMood && liveMood.active && liveMood.mood && liveMood.mood !== "default") {
+              els.stageExprLabel.textContent = `MOOD · ${String(liveMood.mood).toUpperCase()}`;
+            } else if (els.stageExprLabel.textContent.startsWith("MOOD ·")) {
+              els.stageExprLabel.textContent = "";
+            }
+          }
           return;
         }
       }
@@ -511,7 +524,7 @@
         renderTelemetry(data.telemetry);
         renderQuota(data.quota, data.telemetry);
         renderSwitcher(data.personas);
-        await syncVisualStage(data.active_persona, data.telemetry, data.runtime);
+        await syncVisualStage(data.active_persona, data.telemetry, data.runtime, data.mood);
       }
     } catch {
       // Silent retry on next poll tick

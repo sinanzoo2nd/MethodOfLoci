@@ -525,6 +525,19 @@ class TestPersonaHubAndDynamicAddons(unittest.TestCase):
         self.assertIsNotNone(av)
         self.assertEqual(av.name, "avatar.gif")
 
+        from loci.visuals import PersonaVisualStore, validate_puppet_bundle
+
+        vis = PersonaVisualStore(store)
+        desc = vis.describe_visuals("angela")
+        self.assertEqual(desc["mode"], "puppet")
+        self.assertIsNotNone(desc["puppet"])
+        self.assertEqual(desc["puppet"]["parts_count"], 29)
+        val = validate_puppet_bundle(vis.puppet_dir("angela"))
+        self.assertTrue(val["ok"])
+        self.assertEqual(val["errors"], [])
+        self.assertEqual(val["missing_canonical_moods"], [])
+        self.assertEqual(val["missing_canonical_poses"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

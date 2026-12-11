@@ -17,6 +17,7 @@ from loci import (
     DEFAULT_DB_PATH,
     DEFAULT_PERSONAS_DIR,
     MemoryPalace,
+    PersonaMoodStore,
     PersonaStore,
     PersonaSyncEngine,
     PersonaVisualStore,
@@ -167,6 +168,13 @@ def build_parser() -> argparse.ArgumentParser:
     s_id.add_argument("--display-name", default=None)
     s_id.add_argument("--set", dest="summary", default=None)
 
+    s_mood = sub.add_parser("mood", help="Get or set live Persona Stage mood/pose signal")
+    s_mood.add_argument("mood", nargs="?", default=None, help="Expression id (e.g. smug, scorn, teasing, gentle)")
+    s_mood.add_argument("--pose", default=None, help="Optional pose override (auto, default, arms_crossed, hands_on_hips, thinking)")
+    s_mood.add_argument("--fx", default=None, help="Optional comma-separated FX override (gloom,sweat,anger,sparkle)")
+    s_mood.add_argument("--ttl", type=float, default=None, help="Seconds before returning to neutral (default: 120, 0=hold)")
+    s_mood.add_argument("--clear", action="store_true", help="Reset live mood to neutral")
+
     sub.add_parser("stats", help="Show DB size and compression stats")
     sub.add_parser("compact", help="Checkpoint WAL and VACUUM database")
 
@@ -222,6 +230,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_vis.add_argument("--clear-live2d", action="store_true", help="Unlink Live2D model from meta.json")
     p_vis.add_argument("--build-puppet", default=None, help="Build 2.5D puppet from a standing PNG")
     p_vis.add_argument("--clear-puppet", action="store_true", help="Delete generated personas/<id>/puppet/ directory")
+    p_vis.add_argument("--validate-puppet", action="store_true", help="Validate personas/<id>/puppet/ manifest and parts")
+    p_vis.add_argument("--qa-sheet", default=None, help="Render dark-background QA inspection PNG for personas/<id>/puppet/")
 
     return p
 
@@ -362,10 +372,22 @@ def _handle_persona_cmd(args: argparse.Namespace) -> int:
                     visuals.puppet_dir(args.id),
                     sources_dir=visuals.puppet_sources_dir(args.id),
                 )
+            if args.qa_sheet:
+                from loci.puppet import render_dark_qa_sheet
+
+                render_dark_qa_sheet(visuals.puppet_dir(args.id), args.qa_sheet)
         except Exception as exc:
             print(f"Visual update failed: {exc}", file=sys.stderr)
             return 1
-        _print_result(visuals.describe_visuals(args.id), True)
+        out = visuals.describe_visuals(args.id)
+        if args.validate_puppet:
+            from loci.visuals import validate_puppet_bundle
+
+            val = validate_puppet_bundle(visuals.puppet_dir(args.id))
+            out["puppet_validation"] = val
+            _print_result(out, True)
+            return 0 if val.get("ok") else 1
+        _print_result(out, True)
         return 0
 
     if args.pcmd == "sync":
@@ -526,6 +548,29 @@ def main(argv: Optional[List[str]] = None) -> int:
             else:
                 res = palace.get_identity(target) or {"scope": target, "summary": ""}
             _print_result(res, args.json)
+            return 0
+
+        if args.cmd == "mood":
+            moods = PersonaMoodStore(Path(args.db).parent / "persona_mood.json")
+            target_pid = palace.registry.resolve_persona_id(args.persona)
+            try:
+                if args.clear:
+                    res = moods.clear_mood(target_pid)
+                elif args.mood is not None or args.pose is not None or args.fx is not None:
+                    res = moods.set_mood(
+                        target_pid,
+                        args.mood or "default",
+                        pose=args.pose,
+                        fx=args.fx,
+                        ttl_seconds=args.ttl,
+                        source="cli",
+                    )
+                else:
+                    res = moods.get_mood(target_pid)
+            except Exception as exc:
+                print(f"Mood error: {exc}", file=sys.stderr)
+                return 1
+            _print_result(res, True)
             return 0
 
         if args.cmd == "stats":

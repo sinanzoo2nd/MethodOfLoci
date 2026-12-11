@@ -19,7 +19,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from loci import DEFAULT_DB_PATH, MemoryPalace
+from loci import CANONICAL_MOODS, DEFAULT_DB_PATH, MemoryPalace, PersonaMoodStore
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
@@ -147,6 +147,37 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "required": ["scope"],
         },
     },
+    {
+        "name": "loci_mood",
+        "description": "Update live Persona Stage expression/pose for the active persona during emotionally expressive turns.",
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mood": {
+                    "type": "string",
+                    "enum": list(CANONICAL_MOODS),
+                    "description": "Live expression id (default resets to neutral)",
+                },
+                "pose": {
+                    "type": "string",
+                    "enum": ["auto", "default", "arms_crossed", "hands_on_hips", "thinking"],
+                    "description": "Optional body pose override (omit/auto to follow expression)",
+                },
+                "ttl": {
+                    "type": "integer",
+                    "description": "Seconds to hold expression before returning to neutral (default: 120)",
+                },
+                "persona": {"type": "string", "description": "Active persona id/alias (omit to use default_persona)"},
+            },
+            "required": ["mood"],
+        },
+    },
 ]
 
 
@@ -178,6 +209,7 @@ class LociMCPServer:
         self.db_path = str(db_path)
         self.default_persona = default_persona
         self.palace = MemoryPalace(db_path=self.db_path, personas_dir=personas_dir)
+        self.moods = PersonaMoodStore(Path(self.db_path).parent / "persona_mood.json")
 
     def close(self) -> None:
         self.palace.close()
@@ -271,6 +303,18 @@ class LociMCPServer:
                 if not cur:
                     return f"L0[{scope}] is empty.", False
                 return f"L0[{cur['scope']}]: {cur['summary']}", False
+
+            if name == "loci_mood":
+                resolved_pid = self.palace.registry.resolve_persona_id(persona)
+                res = self.moods.set_mood(
+                    resolved_pid,
+                    str(args.get("mood") or "default"),
+                    pose=args.get("pose"),
+                    ttl_seconds=float(args["ttl"]) if args.get("ttl") is not None else None,
+                    source="mcp",
+                )
+                pose_part = f" pose={res['pose']}" if res.get("pose") else ""
+                return f"mood[{res['persona_id']}]: {res['mood']}{pose_part}", False
 
             return f"Unknown tool: {name}", True
         except Exception as exc:

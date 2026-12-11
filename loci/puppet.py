@@ -974,12 +974,290 @@ def build_angela_puppet(
 
 build_persona_puppet = build_angela_puppet
 
+# Public reusable low-level helpers for custom persona puppet scripts
+smooth_mask = _smooth_mask
+ellipse_mask = _ellipse_mask
+poly_mask = _poly_mask
+inpaint_region_from_ring = _inpaint_region_from_ring
+remove_small_islands = _remove_small_islands
+extract_cropped_part = _extract_cropped_part
+draw_mouth_variant = _draw_mouth_variant
+build_sclera_and_iris_masks = _build_sclera_and_iris_masks
+find_best_shift = _find_best_shift
+shift_image_array = _shift_image_array
+remove_white_background_flood = _remove_white_background_flood
+
+
+def flatten_rgba_on_white(arr: np.ndarray) -> np.ndarray:
+    """Flattens an HxWx4 RGBA uint8 array onto solid white (#FFFFFF) for alignment calibration."""
+    white_bg = np.full((arr.shape[0], arr.shape[1], 3), 255.0, dtype=np.float32)
+    alpha = arr[:, :, 3:4].astype(np.float32) / 255.0
+    return np.clip(arr[:, :, :3].astype(np.float32) * alpha + white_bg * (1.0 - alpha), 0, 255).astype(np.uint8)
+
+
+def build_face_overlay_part(
+    ref_rgba: np.ndarray,
+    cand_img: Image.Image | Path | str,
+    *,
+    crop_box: Tuple[int, int, int, int],
+    align_mask: np.ndarray,
+    overlay_mask: np.ndarray,
+    skin_anchor_box: Optional[Tuple[int, int, int, int]] = None,
+    max_shift: int = 5,
+) -> Tuple[Image.Image, Tuple[int, int, int, int], Tuple[int, int]]:
+    """Aligns a generated expression crop to `ref_rgba`, matches skin tint, and extracts a feathered RGBA overlay."""
+    h, w = ref_rgba.shape[:2]
+    fx0, fy0, fw, fh = crop_box
+    ref_flat = flatten_rgba_on_white(ref_rgba)
+    ref_crop = ref_flat[fy0 : fy0 + fh, fx0 : fx0 + fw]
+
+    im = Image.open(cand_img) if not isinstance(cand_img, Image.Image) else cand_img
+    cand_rgb = np.asarray(im.convert("RGB").resize((fw, fh), Image.Resampling.LANCZOS), dtype=np.uint8)
+    dx, dy = _find_best_shift(ref_crop, cand_rgb, align_mask, max_shift=max_shift)
+    aligned_rgb = _shift_image_array(cand_rgb, dx, dy, fill_val=255)
+
+    expr_canvas = np.zeros((h, w, 4), dtype=np.uint8)
+    expr_canvas[fy0 : fy0 + fh, fx0 : fx0 + fw, :3] = aligned_rgb
+    expr_canvas[fy0 : fy0 + fh, fx0 : fx0 + fw, 3] = 255
+
+    if skin_anchor_box is not None:
+        sx0, sy0, sx1, sy1 = skin_anchor_box
+        ref_skin = ref_flat[sy0:sy1, sx0:sx1].astype(np.float32).mean(axis=(0, 1))
+        cand_skin = expr_canvas[sy0:sy1, sx0:sx1, :3].astype(np.float32).mean(axis=(0, 1))
+        delta = np.clip(ref_skin - cand_skin, -14.0, 14.0)
+        expr_canvas[fy0 : fy0 + fh, fx0 : fx0 + fw, :3] = np.clip(
+            expr_canvas[fy0 : fy0 + fh, fx0 : fx0 + fw, :3].astype(np.float32) + delta[None, None, :],
+            0,
+            255,
+        ).astype(np.uint8)
+
+    part_img, part_box = _extract_cropped_part(expr_canvas, overlay_mask)
+    return part_img, part_box, (dx, dy)
+
+
+def build_pose_body_part(
+    ref_rgba: np.ndarray,
+    default_body_rgba: np.ndarray,
+    body_mask: np.ndarray,
+    cand_img: Image.Image | Path | str,
+    *,
+    crop_box: Tuple[int, int, int, int],
+    align_mask: np.ndarray,
+    stitch_y: float,
+    stitch_span: float = 24.0,
+    hole_boxes: Optional[List[Tuple[int, int, int, int]]] = None,
+    neck_box: Optional[Tuple[int, int, int, int]] = None,
+    neck_sample_y: Optional[Tuple[int, int]] = None,
+    max_shift: int = 6,
+) -> Tuple[Image.Image, Tuple[int, int, int, int], Tuple[int, int]]:
+    """Aligns a white-background upper-body pose crop, removes background safely (`seed_bottom=False`), and stitches onto lower body."""
+    h, w = ref_rgba.shape[:2]
+    yy, _xx = np.ogrid[:h, :w]
+    ux0, uy0, uw, uh = crop_box
+    ref_flat = flatten_rgba_on_white(ref_rgba)
+    ref_crop = ref_flat[uy0 : uy0 + uh, ux0 : ux0 + uw]
+
+    im = Image.open(cand_img) if not isinstance(cand_img, Image.Image) else cand_img
+    cand_rgb = np.asarray(im.convert("RGB").resize((uw, uh), Image.Resampling.LANCZOS), dtype=np.uint8)
+    dx, dy = _find_best_shift(ref_crop, cand_rgb, align_mask, max_shift=max_shift)
+    aligned_rgb = _shift_image_array(cand_rgb, dx, dy, fill_val=255)
+    aligned_rgba = _remove_white_background_flood(
+        aligned_rgb,
+        seed_bottom=False,
+        extra_seed_boxes=hole_boxes,
+    )
+
+    pose_canvas = np.zeros((h, w, 4), dtype=np.uint8)
+    pose_canvas[uy0 : uy0 + uh, ux0 : ux0 + uw] = aligned_rgba
+    pose_canvas[:, :, 3] = np.clip(pose_canvas[:, :, 3].astype(np.float32) * body_mask, 0, 255).astype(np.uint8)
+
+    if neck_box is not None and neck_sample_y is not None:
+        nx0, ny0, nx1, ny1 = neck_box
+        sy0, sy1 = neck_sample_y
+        neck_row = ref_rgba[sy0:sy1, nx0:nx1, :].mean(axis=0).astype(np.uint8)
+        for ny in range(ny0, ny1):
+            fade = min(1.0, (ny - ny0) / 10.0)
+            for idx in range(nx1 - nx0):
+                nx = nx0 + idx
+                if pose_canvas[ny, nx, 3] < 240 and neck_row[idx, 3] > 200:
+                    pose_canvas[ny, nx, :3] = neck_row[idx, :3]
+                    pose_canvas[ny, nx, 3] = max(pose_canvas[ny, nx, 3], int(255 * fade))
+
+    blend_lower = np.clip((yy.astype(np.float32) - float(stitch_y)) / max(1.0, float(stitch_span)), 0.0, 1.0)[:, :, None]
+    p_a = (pose_canvas[:, :, 3:4].astype(np.float32) / 255.0) * (1.0 - blend_lower)
+    b_a = (default_body_rgba[:, :, 3:4].astype(np.float32) / 255.0) * blend_lower
+    tot_a = np.clip(p_a + b_a, 0.0, 1.0)
+    safe_tot = np.maximum(tot_a, 1e-5)
+    mixed_rgb = (pose_canvas[:, :, :3].astype(np.float32) * p_a + default_body_rgba[:, :, :3].astype(np.float32) * b_a) / safe_tot
+
+    stitched = np.zeros((h, w, 4), dtype=np.uint8)
+    stitched[:, :, :3] = np.clip(mixed_rgb, 0, 255).astype(np.uint8)
+    stitched[:, :, 3] = np.clip(tot_a[:, :, 0] * 255.0, 0, 255).astype(np.uint8)
+    stitched = _remove_small_islands(stitched, min_pixels=600)
+
+    part_img, part_box = _extract_cropped_part(stitched, np.ones((h, w), dtype=np.float32))
+    return part_img, part_box, (dx, dy)
+
+
+def render_dark_qa_sheet(
+    puppet_dir: Path | str,
+    out_png: Path | str,
+    *,
+    bg_rgb: Tuple[int, int, int] = (30, 30, 30),
+) -> Path:
+    """Renders a dark-background QA sheet inspecting all poses and face overlays for matting holes or seam drift."""
+    pdir = Path(puppet_dir)
+    manifest = json.loads((pdir / "puppet.json").read_text(encoding="utf-8"))
+    parts = manifest.get("parts") or {}
+    canvas_w = int((manifest.get("canvas") or {}).get("w") or 2048)
+    canvas_h = int((manifest.get("canvas") or {}).get("h") or 2048)
+
+    loaded: Dict[str, Image.Image] = {}
+
+    def _get(name: str) -> Optional[Image.Image]:
+        if name in loaded:
+            return loaded[name]
+        meta = parts.get(name)
+        if not isinstance(meta, dict) or not meta.get("file"):
+            return None
+        path = pdir / meta["file"]
+        if not path.is_file():
+            return None
+        img = Image.open(path).convert("RGBA")
+        loaded[name] = img
+        return img
+
+    def _paste_part(dst: Image.Image, name: str) -> None:
+        meta = parts.get(name)
+        img = _get(name)
+        if meta is None or img is None:
+            return
+        dst.alpha_composite(img, (int(meta["x"]), int(meta["y"])))
+
+    poses = manifest.get("poses") or [{"id": "default", "label": "Default", "part": "body"}]
+    exprs = manifest.get("expressions") or []
+
+    # Row 1: Upper-body pose cards on dark background (exposes apron holes / white fringes immediately)
+    hb = parts.get("head_base") or {"x": 844, "y": 191, "w": 430, "h": 452}
+    bd = parts.get("body") or {"x": 769, "y": 583, "w": 605, "h": 1427}
+    ux0 = max(0, min(int(hb["x"]), int(bd["x"])) - 60)
+    uy0 = max(0, int(hb["y"]) - 40)
+    ux1 = min(canvas_w, max(int(hb["x"]) + int(hb["w"]), int(bd["x"]) + int(bd["w"])) + 60)
+    uy1 = min(canvas_h, int(bd["y"]) + int(bd["h"] * 0.62))
+
+    pose_tiles: List[Tuple[str, Image.Image]] = []
+    for pose in poses:
+        pid = str(pose.get("id") or "default")
+        ppart = str(pose.get("part") or "body")
+        tile = Image.new("RGBA", (canvas_w, canvas_h), (*bg_rgb, 255))
+        _paste_part(tile, ppart)
+        _paste_part(tile, "twintail_l")
+        _paste_part(tile, "twintail_r")
+        _paste_part(tile, "head_base")
+        _paste_part(tile, "eye_sclera_l")
+        _paste_part(tile, "eye_sclera_r")
+        _paste_part(tile, "eye_iris_l")
+        _paste_part(tile, "eye_iris_r")
+        _paste_part(tile, "eye_lash_l")
+        _paste_part(tile, "eye_lash_r")
+        _paste_part(tile, "mouth_neutral")
+        _paste_part(tile, "bangs")
+        cropped = tile.crop((ux0, uy0, ux1, uy1))
+        cropped.thumbnail((360, 460), Image.Resampling.LANCZOS)
+        pose_tiles.append((f"pose:{pid}", cropped))
+
+    # Row 2+: Head/face close-ups on dark background
+    hx0 = max(0, int(hb["x"]) - 40)
+    hy0 = max(0, int(hb["y"]) - 20)
+    hx1 = min(canvas_w, int(hb["x"]) + int(hb["w"]) + 40)
+    hy1 = min(canvas_h, int(hb["y"]) + int(hb["h"]) + 40)
+
+    face_tiles: List[Tuple[str, Image.Image]] = []
+    for exp in exprs:
+        eid = str(exp.get("id") or "default")
+        face_part = str(exp.get("face") or "")
+        tile = Image.new("RGBA", (canvas_w, canvas_h), (*bg_rgb, 255))
+        _paste_part(tile, "body")
+        _paste_part(tile, "twintail_l")
+        _paste_part(tile, "twintail_r")
+        _paste_part(tile, "head_base")
+        if face_part:
+            _paste_part(tile, face_part)
+        else:
+            _paste_part(tile, "eye_sclera_l")
+            _paste_part(tile, "eye_sclera_r")
+            _paste_part(tile, "eye_iris_l")
+            _paste_part(tile, "eye_iris_r")
+            _paste_part(tile, "eye_lash_l")
+            _paste_part(tile, "eye_lash_r")
+            _paste_part(tile, str(exp.get("mouth") or "mouth_neutral"))
+            _paste_part(tile, "bangs")
+        cropped = tile.crop((hx0, hy0, hx1, hy1))
+        cropped.thumbnail((240, 260), Image.Resampling.LANCZOS)
+        face_tiles.append((f"expr:{eid}", cropped))
+
+    pad = 16
+    label_h = 22
+    pose_w = max((im.width for _, im in pose_tiles), default=320)
+    pose_h = max((im.height for _, im in pose_tiles), default=400)
+    face_w = max((im.width for _, im in face_tiles), default=220)
+    face_h = max((im.height for _, im in face_tiles), default=240)
+
+    pose_row_w = len(pose_tiles) * (pose_w + pad) + pad
+    face_cols = max(1, min(6, len(face_tiles)))
+    face_rows = (len(face_tiles) + face_cols - 1) // face_cols if face_tiles else 0
+    face_grid_w = face_cols * (face_w + pad) + pad
+
+    sheet_w = max(pose_row_w, face_grid_w, 400)
+    sheet_h = pad + (pose_h + label_h + pad) + face_rows * (face_h + label_h + pad) + pad
+
+    sheet = Image.new("RGB", (sheet_w, sheet_h), (18, 18, 22))
+    draw = ImageDraw.Draw(sheet)
+
+    y_cur = pad
+    for idx, (label, tile) in enumerate(pose_tiles):
+        x_cur = pad + idx * (pose_w + pad)
+        sheet.paste(tile.convert("RGB"), (x_cur, y_cur))
+        draw.text((x_cur + 4, y_cur + pose_h + 3), label, fill=(220, 226, 238))
+
+    y_cur += pose_h + label_h + pad
+    for idx, (label, tile) in enumerate(face_tiles):
+        r_idx = idx // face_cols
+        c_idx = idx % face_cols
+        x_cur = pad + c_idx * (face_w + pad)
+        yy_cur = y_cur + r_idx * (face_h + label_h + pad)
+        sheet.paste(tile.convert("RGB"), (x_cur, yy_cur))
+        draw.text((x_cur + 4, yy_cur + face_h + 3), label, fill=(220, 226, 238))
+
+    out_path = Path(out_png)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    sheet.save(out_path, format="PNG", optimize=True)
+    return out_path
+
 
 if __name__ == "__main__":
-    import sys
+    import argparse
+
+    from .visuals import validate_puppet_bundle
+
+    parser = argparse.ArgumentParser(description="Method of Loci 2.5D puppet builder, validator, and dark-QA renderer")
+    parser.add_argument("source", nargs="?", default=None, help="Source RGBA standing PNG for default build")
+    parser.add_argument("output", nargs="?", default=None, help="Output puppet directory")
+    parser.add_argument("--validate", default=None, help="Validate an existing puppet directory")
+    parser.add_argument("--qa-sheet", nargs=2, metavar=("PUPPET_DIR", "OUT_PNG"), help="Render dark-background QA sheet")
+    ns = parser.parse_args()
+
+    if ns.validate:
+        report = validate_puppet_bundle(ns.validate)
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        raise SystemExit(0 if report.get("ok") else 1)
+    if ns.qa_sheet:
+        saved = render_dark_qa_sheet(ns.qa_sheet[0], ns.qa_sheet[1])
+        print(f"Rendered dark QA sheet -> {saved}")
+        raise SystemExit(0)
 
     root = Path(__file__).resolve().parents[1]
-    src = sys.argv[1] if len(sys.argv) > 1 else str(root / "assets" / "angela_live2d_target.png")
-    dst = sys.argv[2] if len(sys.argv) > 2 else str(root / "personas" / "angela" / "puppet")
+    src = ns.source or str(root / "assets" / "angela_live2d_target.png")
+    dst = ns.output or str(root / "personas" / "angela" / "puppet")
     res = build_persona_puppet(src, dst)
     print(f"Built puppet -> {dst} ({len(res['parts'])} parts, skin={res['skin_color']})")

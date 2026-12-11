@@ -29,6 +29,7 @@ DEFAULT_ANTIGRAVITY_MEMORY_ADDON = """# Method of Loci — 기억 궁전 연동 
 - 증류 저장: 대화 원문을 통째로 저장하지 않는다. 지속 가치가 있는 사실, 취향, 결정, 에피소드만 3~5문장 이내로 압축해 중요한 분기점이나 세션 마무리 시점에만 `loci_remember`를 호출한다.
 - 사실 갱신: 기존 기억이 바뀌었으면 중복 저장 대신 `loci_supersede`로 구 서랍을 만료 처리한다.
 - 스코프 분리: 객관 프로필, 프로젝트 구조, 공용 라운지는 `scope="shared"`에, 현재 페르소나만의 1대1 에피소드와 관계 맥락은 전용 스코프에 저장한다.
+- 실시간 표정 연출: 감정이 뚜렷한 대화 분기점에서는 `loci_mood`로 현재 표정(`smug`, `scorn`, `happy_closed`, `flustered`, `annoyed`, `serious`, `dead_eyes`, `teasing`, `shocked`, `gentle`)과 포즈를 가볍게 갱신해 Persona Stage에 실시간 반영한다.
 - 보안 금지: API 키, 비밀번호, OAuth 토큰 등 민감 자격 증명은 절대 저장하지 않는다.
 """
 
