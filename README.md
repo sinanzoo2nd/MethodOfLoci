@@ -222,5 +222,6 @@ py -3 -m unittest discover -s tests -v
 
 - 본 프로젝트는 [MIT License](LICENSE)로 배포됩니다.
 - 기본 배포 페르소나 템플릿(`personas.example/angela/prompt.md`)은 원작자의 허락을 받아 포함되었습니다. 출처: https://arca.live/b/characterai/191400379
+- Persona Stage 사이드카의 Antigravity 네이티브 `AUX_PANE` 연동과 컨텍스트 압축 · KV 캐시 · Fail-Closed 할당량 HUD 컨셉은 `AGY SUITE`(제작자 `BBsouS`)에서 영감을 받아 Python 표준 라이브러리 기반 0-훅 · 사고 독백 비출력 구조로 독자 구현했습니다. 출처: https://github.com/BBsouS/agy-suite
 - `data/palace.db`, `data/persona_mood.json`, `personas/`, `personas.json`, 그리고 공식 애드온을 제외한 `addons/*`는 `.gitignore`로 제외되어 개인 기억, 커스텀 페르소나, 개인 앱 연동 코드가 저장소에 유출되지 않습니다.
 - 처음 복제한 사용자는 별도 파일 복사 없이 `persona_studio.pyw`만 실행하면 `personas.example/`에서 자동으로 초기화됩니다.
