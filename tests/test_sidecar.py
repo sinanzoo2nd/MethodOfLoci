@@ -490,6 +490,38 @@ class TestPersonaStageSidecar(unittest.TestCase):
             self.assertTrue(live["active"])
             self.assertEqual(live["mood"], "smug")
             self.assertEqual(live["pose"], "arms_crossed")
+
+            # 2B. Per-persona custom expression/pose declared in puppet.json is accepted, unknown IDs still rejected
+            helena_puppet_dir = self.personas_dir / "helena" / "puppet"
+            helena_puppet_dir.mkdir(parents=True, exist_ok=True)
+            (helena_puppet_dir / "puppet.json").write_text(
+                json.dumps(
+                    {
+                        "version": 2,
+                        "expressions": [{"id": "default"}, {"id": "excited"}, {"id": "pout_teary"}],
+                        "poses": [{"id": "default", "part": "body"}, {"id": "teddy", "part": "body_teddy"}, {"id": "eureka", "part": "body_eureka"}],
+                        "parts": {"body": {"file": "body.png"}, "head_base": {"file": "head_base.png"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # Verify web-mode describe_persona_visuals includes puppet mtime_ns without NameError
+            from sidecars.loci_stage.assets_resolver import PersonaVisualResolver
+
+            vres = PersonaVisualResolver(self.store)
+            hvis = vres.describe_persona_visuals("helena")
+            self.assertEqual(hvis["mode"], "puppet")
+            self.assertGreater(int(hvis["puppet"]["mtime_ns"]), 0)
+
+            custom_moods = PersonaMoodStore(mood_path, personas_dir=self.personas_dir)
+            cres = custom_moods.set_mood("helena", "excited", pose="eureka", ttl_seconds=60, source="test")
+            self.assertTrue(cres["ok"])
+            self.assertEqual(cres["mood"], "excited")
+            self.assertEqual(cres["pose"], "eureka")
+            with self.assertRaises(ValueError):
+                custom_moods.set_mood("helena", "not_a_real_mood_xyz", ttl_seconds=60)
+            with self.assertRaises(ValueError):
+                custom_moods.set_mood("angela", "excited", pose="teddy", ttl_seconds=60)
         finally:
             mcp.close()
 
@@ -580,6 +612,288 @@ class TestPersonaStageSidecar(unittest.TestCase):
         self.assertTrue(saved.is_file())
         self.assertGreater(saved.stat().st_size, 100)
 
+    def test_remote_gateway_security_conversations_and_cli(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from adapters import cli
+        from loci.remote import RemoteGatewayStore, SESSION_COOKIE_NAME
+        from sidecars.loci_stage.server import RemoteGatewayManager
+        from sidecars.loci_stage.telemetry import ConversationServiceClient
+
+        # 1. Core store + CLI `remote` lifecycle
+        rstore = RemoteGatewayStore(self.db_path.parent / "remote_gateway.json")
+        rc = cli.main(
+            [
+                "--db",
+                str(self.db_path),
+                "--personas-dir",
+                str(self.personas_dir),
+                "--addons-dir",
+                str(self.empty_addons_dir),
+                "remote",
+                "--enable",
+                "--port",
+                "18766",
+                "--default-model",
+                "pro",
+                "--default-project",
+                "proj-demo-123",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        cfg = rstore.load()
+        self.assertTrue(cfg["enabled"])
+        self.assertEqual(cfg["host"], "127.0.0.1")
+        self.assertEqual(cfg["port"], 18766)
+        self.assertGreaterEqual(len(cfg["token"]), 32)
+        tok = cfg["token"]
+
+        # 2. Mock local Antigravity ConversationService RPC server
+        rpc_calls = []
+
+        class _FakeLS(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                ln = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(ln).decode("utf-8") or "{}")
+                rpc_calls.append((self.path, self.headers.get("x-antigravity-csrf-token"), body))
+                if self.path.endswith("/ListConversations"):
+                    resp = {
+                        "conversations": [
+                            {
+                                "id": "conv-1111",
+                                "metadata": {"projectId": "proj-demo-123"},
+                                "annotations": {"title": "Existing Session"},
+                                "state": {"runState": "RUN_STATE_IDLE"},
+                            }
+                        ]
+                    }
+                elif self.path.endswith("/CreateConversation"):
+                    resp = {
+                        "conversation": {
+                            "id": "conv-new-9999",
+                            "metadata": {"projectId": body.get("projectId", "")},
+                            "annotations": {"title": body.get("title", "")},
+                            "state": {"summary": "New remote chat", "runState": "RUN_STATE_RUNNING"},
+                        }
+                    }
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                payload = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        fake_ls = HTTPServer(("127.0.0.1", 0), _FakeLS)
+        ls_port = fake_ls.server_address[1]
+        ls_thread = threading.Thread(target=fake_ls.serve_forever, daemon=True)
+        ls_thread.start()
+
+        conv_client = ConversationServiceClient(ls_address=f"127.0.0.1:{ls_port}", csrf_token="csrf-xyz")
+        state = SidecarState(
+            personas_dir=self.personas_dir,
+            db_path=self.db_path,
+            addons_dir=self.empty_addons_dir,
+            app_data_dir=self.app_data,
+            quota_client=FailClosedQuotaClient(ls_address="", csrf_token=""),
+            conversations_client=conv_client,
+            remote_store=rstore,
+        )
+        remote_srv, _ = create_server(host="127.0.0.1", port=0, state=state, gateway_mode="remote")
+        rport = remote_srv.server_address[1]
+        rthread = threading.Thread(target=remote_srv.serve_forever, daemon=True)
+        rthread.start()
+
+        try:
+            base = f"http://127.0.0.1:{rport}"
+
+            # Public healthz & PWA manifest succeed without auth
+            with urllib.request.urlopen(f"{base}/healthz", timeout=3) as resp:
+                self.assertEqual(json.loads(resp.read().decode("utf-8"))["mode"], "remote")
+            with urllib.request.urlopen(f"{base}/manifest.json", timeout=3) as resp:
+                self.assertEqual(json.loads(resp.read().decode("utf-8"))["display"], "standalone")
+
+            # Unauthenticated snapshot is strictly rejected (401)
+            with self.assertRaises(urllib.error.HTTPError) as ctx401:
+                urllib.request.urlopen(f"{base}/api/snapshot", timeout=3)
+            self.assertEqual(ctx401.exception.code, 401)
+            ctx401.exception.close()
+
+            # Wrong login token -> 401
+            bad_req = urllib.request.Request(
+                f"{base}/api/auth/login",
+                data=json.dumps({"token": "wrong-token"}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                urllib.request.urlopen(bad_req, timeout=3)
+            self.assertEqual(ctx_bad.exception.code, 401)
+            ctx_bad.exception.close()
+
+            # Valid login returns HttpOnly session cookie
+            login_req = urllib.request.Request(
+                f"{base}/api/auth/login",
+                data=json.dumps({"token": tok}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json"},
+            )
+            with urllib.request.urlopen(login_req, timeout=3) as resp:
+                set_cookie = resp.headers.get("Set-Cookie") or ""
+                self.assertIn(f"{SESSION_COOKIE_NAME}=", set_cookie)
+                self.assertIn("HttpOnly", set_cookie)
+                cookie_pair = set_cookie.split(";", 1)[0]
+
+            # Authenticated GET /api/conversations works via HttpOnly cookie & includes human-readable project_items
+            conv_req = urllib.request.Request(f"{base}/api/conversations", headers={"Cookie": cookie_pair})
+            with urllib.request.urlopen(conv_req, timeout=3) as resp:
+                cdata = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(cdata["available"])
+                self.assertEqual(cdata["projects"], ["proj-demo-123"])
+                self.assertEqual(len(cdata["project_items"]), 1)
+                self.assertIn("Existing Session", cdata["project_items"][0]["label"])
+
+            # Save custom project alias via POST /api/projects/alias and verify label updates
+            alias_req = urllib.request.Request(
+                f"{base}/api/projects/alias",
+                data=json.dumps({"project_id": "proj-demo-123", "alias": "MethodOfLoci"}).encode("utf-8"),
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Cookie": cookie_pair,
+                    "X-Requested-With": "loci-stage",
+                },
+            )
+            with urllib.request.urlopen(alias_req, timeout=3) as resp:
+                ares = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(ares["ok"])
+                self.assertEqual(ares["alias"], "MethodOfLoci")
+
+            with urllib.request.urlopen(conv_req, timeout=3) as resp:
+                cdata2 = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(cdata2["project_items"][0]["label"].startswith("MethodOfLoci"))
+
+            # Cookie POST without CSRF header is blocked (403)
+            no_csrf = urllib.request.Request(
+                f"{base}/api/conversations/create",
+                data=json.dumps({"title": "No CSRF"}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json", "Cookie": cookie_pair},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_csrf:
+                urllib.request.urlopen(no_csrf, timeout=3)
+            self.assertEqual(ctx_csrf.exception.code, 403)
+            ctx_csrf.exception.close()
+
+            # Cookie POST with CSRF header switches persona & calls CreateConversation
+            create_req = urllib.request.Request(
+                f"{base}/api/conversations/create",
+                data=json.dumps(
+                    {
+                        "persona_id": "cattleya",
+                        "title": "Mobile Test",
+                        "model": "pro",
+                        "prompt": "Hello from mobile",
+                    }
+                ).encode("utf-8"),
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "Cookie": cookie_pair,
+                    "X-Requested-With": "loci-stage",
+                },
+            )
+            with urllib.request.urlopen(create_req, timeout=3) as resp:
+                created = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(created["ok"])
+                self.assertEqual(created["switched_persona"], "cattleya")
+                self.assertEqual(created["conversation"]["id"], "conv-new-9999")
+                self.assertEqual(self.store.load_config()["default_persona"], "cattleya")
+
+            # Verify CreateConversation forwarded csrf token, projectId, and prompt
+            create_rpc = [c for c in rpc_calls if c[0].endswith("/CreateConversation")]
+            self.assertEqual(len(create_rpc), 1)
+            self.assertEqual(create_rpc[0][1], "csrf-xyz")
+            self.assertEqual(create_rpc[0][2]["projectId"], "proj-demo-123")
+            self.assertEqual(create_rpc[0][2]["prompt"], [{"text": "Hello from mobile"}])
+
+            # Rotating token immediately invalidates old session cookie
+            rstore.configure(rotate_token=True)
+            with self.assertRaises(urllib.error.HTTPError) as ctx_rot:
+                urllib.request.urlopen(
+                    urllib.request.Request(f"{base}/api/snapshot", headers={"Cookie": cookie_pair}),
+                    timeout=3,
+                )
+            self.assertEqual(ctx_rot.exception.code, 401)
+            ctx_rot.exception.close()
+
+            # Disabling allow_new_chat blocks remote CreateConversation (403)
+            new_tok = rstore.load()["token"]
+            rstore.configure(allow_new_chat=False)
+            dis_req = urllib.request.Request(
+                f"{base}/api/conversations/create",
+                data=json.dumps({"title": "Blocked"}).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/json", "Authorization": f"Bearer {new_tok}"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_dis:
+                urllib.request.urlopen(dis_req, timeout=3)
+            self.assertEqual(ctx_dis.exception.code, 403)
+            ctx_dis.exception.close()
+
+            # Invalid port or invalid/public host is rejected cleanly
+            with self.assertRaises(ValueError):
+                rstore.configure(enabled=True, port=0)
+            with self.assertRaises(ValueError):
+                rstore.configure(host="not-an-ip")
+            with self.assertRaises(ValueError):
+                rstore.configure(host="8.8.8.8")
+
+            # Custom LAN/VPN host persists across project alias edits and CLI --host
+            rc_host = cli.main(
+                [
+                    "--db",
+                    str(self.db_path),
+                    "--personas-dir",
+                    str(self.personas_dir),
+                    "--addons-dir",
+                    str(self.empty_addons_dir),
+                    "remote",
+                    "--host",
+                    "192.168.1.34",
+                ]
+            )
+            self.assertEqual(rc_host, 0)
+            self.assertEqual(rstore.load()["host"], "192.168.1.34")
+            rstore.set_project_alias("proj-demo-123", "MethodOfLociLAN")
+            self.assertEqual(rstore.load()["host"], "192.168.1.34")
+
+            # RemoteGatewayManager hot-reconciles start, host rebind, and stop on a valid high port
+            rstore.configure(enabled=True, host="127.0.0.1", port=59876)
+            mgr = RemoteGatewayManager(state, poll_interval=10.0)
+            mgr.reconcile_once()
+            self.assertEqual(state._remote_bound_host, "127.0.0.1")
+            self.assertEqual(state._remote_bound_port, 59876)
+            rstore.configure(host="0.0.0.0")
+            mgr.reconcile_once()
+            self.assertEqual(state._remote_bound_host, "0.0.0.0")
+            self.assertEqual(state._remote_bound_port, 59876)
+            rstore.configure(enabled=False)
+            mgr.reconcile_once()
+            self.assertEqual(state._remote_bound_host, "")
+            self.assertEqual(state._remote_bound_port, 0)
+            mgr.stop()
+        finally:
+            remote_srv.shutdown()
+            remote_srv.server_close()
+            fake_ls.shutdown()
+            fake_ls.server_close()
+
     def test_antigravity_addon_bundles_native_sidecar_manifest(self) -> None:
         agy = AntigravityAddon()
         res = agy.sync(
@@ -597,7 +911,293 @@ class TestPersonaStageSidecar(unittest.TestCase):
         self.assertTrue(manifest["has_web_ui"])
         self.assertEqual(manifest["ui_config"]["views"][0]["entrypoint"], "SIDECAR_UI_ENTRYPOINT_AUX_PANE")
         self.assertTrue(manifest["args"][0].endswith("server.py"))
-        self.assertFalse((self.plugins_dir / "Persona-Studio" / "hooks.json").exists())
+        self.assertTrue(res["hooks_bundled"])
+        hooks_path = self.plugins_dir / "Persona-Studio" / "hooks.json"
+        self.assertTrue(hooks_path.is_file())
+        hooks_data = json.loads(hooks_path.read_text(encoding="utf-8"))
+        self.assertIn("loci-persona-switch-guard", hooks_data)
+        self.assertIn("PreInvocation", hooks_data["loci-persona-switch-guard"])
+
+    def test_sidecar_snapshot_and_switch_report_antigravity_slot_sync(self) -> None:
+        import shutil
+
+        iso_addons = self.root / "iso_agy_addons"
+        shutil.copytree(ROOT_DIR / "addons" / "antigravity", iso_addons / "antigravity")
+        self.store.set_addon_config(
+            "antigravity",
+            {"plugins_dir": str(self.plugins_dir), "slot_plugin": "Persona-Studio"},
+        )
+        state = SidecarState(
+            personas_dir=self.personas_dir,
+            db_path=self.db_path,
+            addons_dir=iso_addons,
+            app_data_dir=self.app_data,
+            auth_token="slot-test-token",
+            quota_client=FailClosedQuotaClient(ls_address="", csrf_token=""),
+        )
+        snap_before = state.build_snapshot()
+        slot_before = snap_before["runtime"]["antigravity_slot"]
+        self.assertTrue(slot_before["configured"])
+        self.assertFalse(slot_before["synced"])
+
+        sw = state.switch_persona("cattleya")
+        self.assertTrue(sw["ok"])
+        self.assertTrue(sw["antigravity_slot"]["synced"])
+        self.assertEqual(sw["antigravity_slot"]["detected_persona"], "cattleya")
+
+        snap_after = state.build_snapshot()
+        slot_after = snap_after["runtime"]["antigravity_slot"]
+        self.assertTrue(slot_after["synced"])
+        self.assertEqual(slot_after["active_persona"], "cattleya")
+        self.assertEqual(slot_after["detected_persona"], "cattleya")
+        self.assertIn("specialty", snap_after["active_persona"])
+        self.assertEqual(snap_after["active_persona"]["council_model"], "inherit")
+
+    def test_mood_store_concurrent_thread_and_multiprocess_locking(self) -> None:
+        import subprocess
+        from concurrent.futures import ThreadPoolExecutor
+        from loci import PersonaMoodStore
+
+        mood_path = self.db_path.parent / "persona_mood.json"
+        moods = PersonaMoodStore(mood_path, personas_dir=self.personas_dir)
+
+        # 1. Multi-thread contention across 4 personas: zero lost updates
+        targets = [
+            ("angela", "smug", "arms_crossed"),
+            ("helena", "teasing", "thinking"),
+            ("cattleya", "happy_closed", "default"),
+            ("sophia", "serious", "hands_on_hips"),
+        ]
+
+        def _worker_thread(item: tuple[str, str, str]) -> None:
+            pid, md, ps = item
+            local_store = PersonaMoodStore(mood_path, personas_dir=self.personas_dir)
+            for _ in range(12):
+                local_store.set_mood(pid, md, pose=ps, ttl_seconds=120, source="thread")
+
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            list(ex.map(_worker_thread, targets))
+
+        all_moods = moods.get_all_moods()
+        self.assertEqual(set(all_moods.keys()), {"angela", "helena", "cattleya", "sophia"})
+        for pid, md, ps in targets:
+            self.assertTrue(all_moods[pid]["active"])
+            self.assertEqual(all_moods[pid]["mood"], md)
+            self.assertEqual(all_moods[pid]["pose"], ps)
+
+        # 2. Multi-process contention: 4 concurrent Python processes updating distinct personas simultaneously
+        mood_path.unlink(missing_ok=True)
+        code = (
+            "import sys; sys.path.insert(0, sys.argv[1]); "
+            "from loci import PersonaMoodStore; "
+            "s = PersonaMoodStore(sys.argv[2]); "
+            "[s.set_mood(sys.argv[3], sys.argv[4], ttl_seconds=120, source='mp') for _ in range(10)]"
+        )
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", code, str(ROOT_DIR), str(mood_path), pid, md],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            for pid, md, _ps in targets
+        ]
+        for proc in procs:
+            _, err = proc.communicate(timeout=20)
+            self.assertEqual(proc.returncode, 0, err)
+
+        mp_moods = moods.get_all_moods()
+        self.assertEqual(set(mp_moods.keys()), {"angela", "helena", "cattleya", "sophia"})
+        for pid, md, _ps in targets:
+            self.assertTrue(mp_moods[pid]["active"])
+            self.assertEqual(mp_moods[pid]["mood"], md)
+
+    def test_council_prefs_endpoint_cache_etag_and_detail_payload(self) -> None:
+        from loci import CouncilStateStore
+
+        self.store.save_persona(persona_id="helena", display_name="헬레나", prompt="# Role: Helena")
+        state = SidecarState(
+            personas_dir=self.personas_dir,
+            db_path=self.db_path,
+            addons_dir=self.empty_addons_dir,
+            app_data_dir=self.app_data,
+            auth_token="council-tok-123",
+            quota_client=FailClosedQuotaClient(ls_address="", csrf_token=""),
+        )
+        srv, _ = create_server(host="127.0.0.1", port=0, state=state, gateway_mode="sidecar")
+        t = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        t.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        try:
+            # 1. POST /api/council/prefs requires valid sidecar token
+            req_unauth = urllib.request.Request(
+                f"{base}/api/council/prefs",
+                data=json.dumps({"enabled": True}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                urllib.request.urlopen(req_unauth, timeout=5)
+            self.assertEqual(ctx_err.exception.code, 401)
+            ctx_err.exception.close()
+
+            # 2. Valid token updates and persists council prefs in SSOT config.json
+            req_ok = urllib.request.Request(
+                f"{base}/api/council/prefs",
+                data=json.dumps({"enabled": True, "personas": ["angela", "helena", "ghost"], "rounds": 2}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Sidecar-Token": "council-tok-123"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_ok, timeout=5) as resp:
+                self.assertEqual(resp.status, 200)
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(body["ok"])
+                self.assertTrue(body["prefs"]["enabled"])
+                self.assertEqual(body["prefs"]["personas"], ["angela", "helena"])
+                self.assertEqual(body["prefs"]["rounds"], 2)
+
+            # 3. Write live council state + moods; verify snapshot payload & ETag 304 stability
+            state.moods.set_mood("angela", "smug", ttl_seconds=120, source="council")
+            state.moods.set_mood("helena", "teasing", ttl_seconds=120, source="council")
+            cstore = CouncilStateStore(self.db_path.parent / "council_state.json")
+            cstore.start_session(
+                session_id="sess-live-1",
+                topic="스테이지 3단계 검증",
+                participants=[
+                    {"id": "angela", "display_name": "안젤라", "specialty": "아키텍처", "model": "pro", "effort": "auto"},
+                    {"id": "helena", "display_name": "헬레나", "specialty": "리서치", "model": "flash", "effort": "auto"},
+                ],
+                chair_id="angela",
+                total_rounds=2,
+                backend="workflow",
+            )
+            cstore.update_round(
+                current_round=1,
+                phase="Round 1 · 독립 발제",
+                round_results=[
+                    (
+                        {"id": "angela", "display_name": "안젤라"},
+                        {"stance": "스포트라이트 우선", "speech": "전체 발언 본문 A입니다.", "_synced_mood": "smug"},
+                    )
+                ],
+            )
+
+            with urllib.request.urlopen(f"{base}/api/snapshot", timeout=5) as r1:
+                self.assertEqual(r1.status, 200)
+                etag1 = r1.headers.get("ETag")
+                self.assertTrue(etag1)
+                snap1 = json.loads(r1.read().decode("utf-8"))
+                self.assertTrue(snap1["council"]["prefs"]["enabled"])
+                self.assertEqual(snap1["council"]["prefs"]["rounds"], 2)
+                self.assertTrue(snap1["council"]["live"]["active"])
+                self.assertEqual(snap1["council"]["live"]["participants"][0]["latest_speech"], "전체 발언 본문 A입니다.")
+                self.assertEqual(snap1["moods"]["angela"]["mood"], "smug")
+                self.assertEqual(snap1["moods"]["helena"]["mood"], "teasing")
+                self.assertNotIn("age_seconds", snap1["moods"]["angela"])
+                self.assertIn("visuals", snap1["personas"][0])
+
+            # Same state -> HTTP 304 Not Modified
+            req_304 = urllib.request.Request(f"{base}/api/snapshot", headers={"If-None-Match": etag1})
+            with self.assertRaises(urllib.error.HTTPError) as ctx_304:
+                urllib.request.urlopen(req_304, timeout=5)
+            self.assertEqual(ctx_304.exception.code, 304)
+            ctx_304.exception.close()
+
+            # 4. Transient malformed JSON preserves last-known-good state without throwing
+            good_raw = cstore.state_path.read_text(encoding="utf-8")
+            cstore.state_path.write_text("{corrupt partial write", encoding="utf-8")
+            with urllib.request.urlopen(f"{base}/api/snapshot", timeout=5) as r_corrupt:
+                snap_corrupt = json.loads(r_corrupt.read().decode("utf-8"))
+                self.assertTrue(snap_corrupt["council"]["live"]["active"])
+                self.assertEqual(snap_corrupt["council"]["live"]["topic"], "스테이지 3단계 검증")
+            cstore.state_path.write_text(good_raw, encoding="utf-8")
+
+            # 5. Completed inactive session shrinks speech in /api/snapshot while /api/council/detail serves full text
+            cstore.finish_session(
+                status="completed",
+                consensus={"summary": "1+3 스포트라이트 확정", "consensus_points": ["B안 채택"]},
+            )
+            with urllib.request.urlopen(f"{base}/api/snapshot", timeout=5) as r_done:
+                snap_done = json.loads(r_done.read().decode("utf-8"))
+                live_done = snap_done["council"]["live"]
+                self.assertFalse(live_done["active"])
+                self.assertTrue(live_done["has_detail"])
+                self.assertEqual(live_done["consensus_summary"], "1+3 스포트라이트 확정")
+                self.assertNotIn("latest_speech", live_done["participants"][0])
+
+            with urllib.request.urlopen(f"{base}/api/council/detail", timeout=5) as r_det:
+                detail_body = json.loads(r_det.read().decode("utf-8"))
+                self.assertTrue(detail_body["ok"])
+                self.assertEqual(detail_body["live"]["participants"][0]["latest_speech"], "전체 발언 본문 A입니다.")
+                self.assertEqual(detail_body["live"]["consensus"]["consensus_points"], ["B안 채택"])
+                self.assertIn("seq", detail_body["live"])
+                self.assertIn("state", detail_body["live"]["participants"][0])
+
+            # 6. Selecting more than 4 personas returns HTTP 400
+            for extra_id in ("p3", "p4", "p5"):
+                self.store.save_persona(persona_id=extra_id, display_name=extra_id, prompt=f"# {extra_id}")
+            req_over = urllib.request.Request(
+                f"{base}/api/council/prefs",
+                data=json.dumps({"personas": ["angela", "helena", "cattleya", "p3", "p4"]}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Sidecar-Token": "council-tok-123"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_over:
+                urllib.request.urlopen(req_over, timeout=5)
+            self.assertEqual(ctx_over.exception.code, 400)
+            ctx_over.exception.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_agy_usage_quota_parsing_and_ls_merge(self) -> None:
+        from sidecars.loci_stage.telemetry import parse_agy_usage_output, _merge_quota_with_agy_usage
+
+        raw_usage = (
+            "Gemini Models\tWeekly Limit Remaining\t82%\t2026-12-18T13:27:58Z\n"
+            "Gemini Models\tFive Hour Limit Remaining\t73%\t2026-12-12T16:14:45Z\n"
+            "Claude and GPT models\tWeekly Limit Remaining\t95%\t2026-12-19T13:49:46Z\n"
+            "Claude and GPT models\tFive Hour Limit Remaining\t91%\t2026-12-12T18:49:46Z\n"
+        )
+        parsed = parse_agy_usage_output(raw_usage)
+        self.assertTrue(parsed["available"])
+        by_fam = {b["family"]: b for b in parsed["buckets"]}
+        self.assertEqual(by_fam["Gemini"]["five_hour_pct"], 73.0)
+        self.assertEqual(by_fam["Gemini"]["weekly_pct"], 82.0)
+        self.assertEqual(by_fam["Claude"]["display_label"], "Claude / GPT")
+        self.assertEqual(by_fam["Claude"]["five_hour_pct"], 91.0)
+        self.assertEqual(by_fam["Claude"]["weekly_pct"], 95.0)
+
+        # Merge overrides stale LS 100% Claude bucket with live agy usage while keeping LS tier & models
+        ls_stub = parse_user_status_quota(
+            {
+                "userStatus": {
+                    "userTier": {"name": "Google AI Ultra"},
+                    "cascadeModelConfigData": {
+                        "clientModelConfigs": [
+                            {
+                                "label": "Claude Opus 5.5 (High)",
+                                "modelId": "claude-opus-5-5-high",
+                                "quotaInfo": {"remainingFraction": 1.0, "resetTime": "2026-12-12T18:00:00Z"},
+                            },
+                            {
+                                "label": "Gemini 4 Neon",
+                                "modelId": "gemini-4-neon",
+                                "quotaInfo": {"remainingFraction": 0.8, "resetTime": "2026-12-12T18:00:00Z"},
+                            },
+                        ]
+                    },
+                }
+            }
+        )
+        merged = _merge_quota_with_agy_usage(ls_stub, parsed)
+        self.assertEqual(merged["tier"], "Google AI Ultra")
+        self.assertEqual(merged["source"], "ls+agy_usage")
+        self.assertEqual(len(merged["models"]), 2)
+        m_by_fam = {b["family"]: b for b in merged["buckets"]}
+        self.assertEqual(m_by_fam["Claude"]["five_hour_pct"], 91.0)
+        self.assertEqual(m_by_fam["Claude"]["weekly_pct"], 95.0)
 
 
 if __name__ == "__main__":

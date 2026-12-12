@@ -12,6 +12,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
+import subprocess
 import threading
 import time
 import urllib.error
@@ -504,21 +506,38 @@ def parse_user_status_quota(payload: Dict[str, Any]) -> Dict[str, Any]:
         }
 
     grouped: Dict[str, Dict[str, Any]] = {}
+    models_out: List[Dict[str, Any]] = []
+    seen_model_ids = set()
     for entry in configs:
         if not isinstance(entry, dict):
             continue
         label = str(entry.get("label") or "").strip()
+        model_id = str(entry.get("modelId") or "").strip()
         qinfo = entry.get("quotaInfo")
-        if not label or not isinstance(qinfo, dict):
+        rem: Optional[float] = None
+        reset_time = ""
+        if isinstance(qinfo, dict):
+            reset_time = str(qinfo.get("resetTime") or "").strip()
+            if "remainingFraction" in qinfo:
+                try:
+                    rem = max(0.0, min(1.0, float(qinfo["remainingFraction"])))
+                except Exception:
+                    rem = None
+
+        if label and model_id and not bool(entry.get("disabled")) and model_id not in seen_model_ids:
+            seen_model_ids.add(model_id)
+            models_out.append(
+                {
+                    "id": model_id,
+                    "label": label,
+                    "family": _classify_model_family(label),
+                    "remaining_pct": round(rem * 100.0, 1) if rem is not None else None,
+                    "tag": str(entry.get("tagTitle") or "").strip(),
+                }
+            )
+
+        if not label or rem is None:
             continue
-        if "remainingFraction" not in qinfo:
-            continue
-        try:
-            rem = float(qinfo["remainingFraction"])
-        except Exception:
-            continue
-        rem = max(0.0, min(1.0, rem))
-        reset_time = str(qinfo.get("resetTime") or "").strip()
         family = _classify_model_family(label)
         cur = grouped.get(family)
         if cur is None:
@@ -547,6 +566,7 @@ def parse_user_status_quota(payload: Dict[str, Any]) -> Dict[str, Any]:
             "reason": "no_quota_entries",
             "tier": tier_name,
             "buckets": [],
+            "models": models_out,
         }
 
     order = {"Gemini": 0, "Claude": 1, "GPT": 2, "Other": 3}
@@ -557,12 +577,148 @@ def parse_user_status_quota(payload: Dict[str, Any]) -> Dict[str, Any]:
         "reason": "",
         "tier": tier_name or "Antigravity",
         "buckets": buckets,
+        "models": models_out,
         "fetched_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
     }
 
 
+def _resolve_agy_usage_executable() -> Optional[str]:
+    """Finds official Antigravity CLI (`agy`) binary for 5-hour / weekly quota queries."""
+    for cand in ("agy", "agy.exe", "agy.cmd"):
+        found = shutil.which(cand)
+        if found:
+            return found
+    if os.name == "nt":
+        local_app = os.environ.get("LOCALAPPDATA") or str(Path.home() / "AppData" / "Local")
+        for rel in (Path(local_app) / "agy" / "bin" / "agy.exe", Path(local_app) / "agy" / "agy.exe"):
+            if rel.is_file():
+                return str(rel)
+    return None
+
+
+def parse_agy_usage_output(raw_text: str) -> Dict[str, Any]:
+    """Parses official `agy usage` tab-delimited output into 5-hour + weekly Fail-Closed buckets."""
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for raw_line in str(raw_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in line.split("\t") if p.strip()]
+        if len(parts) < 3:
+            continue
+        group_raw, window_raw, pct_raw = parts[0], parts[1], parts[2]
+        reset_iso = parts[3] if len(parts) >= 4 else ""
+        pct_match = re.search(r"(\d+(?:\.\d+)?)\s*%", pct_raw)
+        if not pct_match:
+            continue
+        pct = max(0.0, min(100.0, float(pct_match.group(1))))
+
+        low_grp = group_raw.lower()
+        if "gemini" in low_grp or "orchestrator" in low_grp:
+            family = "Gemini"
+            display_label = "Gemini"
+        elif "claude" in low_grp:
+            family = "Claude"
+            display_label = "Claude / GPT" if "gpt" in low_grp else "Claude"
+        elif "gpt" in low_grp:
+            family = "GPT"
+            display_label = "GPT"
+        else:
+            family = "Other"
+            display_label = group_raw
+
+        entry = grouped.setdefault(
+            family,
+            {
+                "family": family,
+                "display_label": display_label,
+                "remaining_fraction": pct / 100.0,
+                "remaining_pct": round(pct, 1),
+                "reset_time": reset_iso,
+                "five_hour_pct": None,
+                "five_hour_reset": "",
+                "weekly_pct": None,
+                "weekly_reset": "",
+                "model_count": 1,
+                "sample_labels": [group_raw],
+                "source": "agy_usage",
+            },
+        )
+        low_win = window_raw.lower()
+        if "five hour" in low_win or "5 hour" in low_win or "5h" in low_win:
+            entry["five_hour_pct"] = round(pct, 1)
+            entry["five_hour_reset"] = reset_iso
+        elif "week" in low_win:
+            entry["weekly_pct"] = round(pct, 1)
+            entry["weekly_reset"] = reset_iso
+
+        # Primary bar shows the tightest active limit (5h prioritized for reset countdown)
+        vals = [v for v in (entry["five_hour_pct"], entry["weekly_pct"]) if v is not None]
+        if vals:
+            min_pct = min(vals)
+            entry["remaining_pct"] = round(min_pct, 1)
+            entry["remaining_fraction"] = round(min_pct / 100.0, 4)
+        if entry["five_hour_reset"]:
+            entry["reset_time"] = entry["five_hour_reset"]
+        elif entry["weekly_reset"] and not entry["reset_time"]:
+            entry["reset_time"] = entry["weekly_reset"]
+
+    if not grouped:
+        return {
+            "available": False,
+            "status": "fail_closed",
+            "reason": "agy_usage_empty",
+            "tier": "",
+            "buckets": [],
+        }
+
+    order = {"Gemini": 0, "Claude": 1, "GPT": 2, "Other": 3}
+    buckets = sorted(grouped.values(), key=lambda b: (order.get(b["family"], 9), b["family"]))
+    return {
+        "available": True,
+        "status": "live",
+        "reason": "",
+        "tier": "AGY USAGE",
+        "source": "agy_usage",
+        "buckets": buckets,
+        "models": [],
+        "fetched_at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+    }
+
+
+def _merge_quota_with_agy_usage(ls_res: Dict[str, Any], agy_res: Dict[str, Any]) -> Dict[str, Any]:
+    """Merges LS `GetUserStatus` models/tier with official `agy usage` 5-hour + weekly buckets."""
+    if not agy_res.get("available"):
+        return ls_res
+    if not ls_res.get("available"):
+        return agy_res
+
+    agy_by_fam = {str(b.get("family") or ""): dict(b) for b in (agy_res.get("buckets") or []) if isinstance(b, dict)}
+    merged_buckets: List[Dict[str, Any]] = []
+    seen = set()
+    for fam in ("Gemini", "Claude", "GPT", "Other"):
+        if fam in agy_by_fam:
+            merged_buckets.append(agy_by_fam[fam])
+            seen.add(fam)
+    for b in ls_res.get("buckets") or []:
+        if not isinstance(b, dict):
+            continue
+        fam = str(b.get("family") or "")
+        # Claude / GPT combined bucket in `agy usage` covers GPT as well when display_label mentions GPT
+        if fam == "GPT" and "Claude" in agy_by_fam and "gpt" in str(agy_by_fam["Claude"].get("display_label") or "").lower():
+            continue
+        if fam not in seen:
+            merged_buckets.append(dict(b))
+            seen.add(fam)
+
+    out = dict(ls_res)
+    out["buckets"] = merged_buckets
+    out["source"] = "ls+agy_usage"
+    return out
+
+
 class FailClosedQuotaClient:
-    """Queries official Antigravity LanguageServerService/GetUserStatus when env is present.
+    """Queries official Antigravity LanguageServerService/GetUserStatus and `agy usage` (5h + weekly).
 
     Strictly Fail-Closed: never guesses, fabricates, or probes undocumented ports.
     """
@@ -574,84 +730,373 @@ class FailClosedQuotaClient:
         csrf_token: Optional[str] = None,
         ttl_seconds: float = 20.0,
         timeout_seconds: float = 2.5,
+        enable_agy_usage: Optional[bool] = None,
+        agy_bin: Optional[str] = None,
+        agy_usage_ttl_seconds: float = 30.0,
     ) -> None:
         self._ls_address = ls_address
         self._csrf_token = csrf_token
         self._ttl_seconds = ttl_seconds
         self._timeout_seconds = timeout_seconds
+        # Preserve strict offline test isolation when caller explicitly passes empty LS credentials
+        if enable_agy_usage is None:
+            self._enable_agy_usage = ls_address is None
+        else:
+            self._enable_agy_usage = bool(enable_agy_usage)
+        self._agy_bin = agy_bin
+        self._agy_usage_ttl_seconds = float(agy_usage_ttl_seconds)
         self._lock = threading.Lock()
         self._cached_at: float = 0.0
         self._cached_result: Optional[Dict[str, Any]] = None
+        self._usage_cached_at: float = 0.0
+        self._usage_cached_result: Optional[Dict[str, Any]] = None
+        self._usage_in_flight: bool = False
+        self._usage_error_retry_sec: float = 8.0
+        if self._enable_agy_usage:
+            self._trigger_agy_usage_background()
 
     def _resolve_credentials(self) -> Tuple[str, str]:
         addr = (self._ls_address if self._ls_address is not None else os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")).strip()
         tok = (self._csrf_token if self._csrf_token is not None else os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")).strip()
         return addr, tok
 
+    def _run_agy_usage_subprocess(self) -> Dict[str, Any]:
+        exe = self._agy_bin or _resolve_agy_usage_executable()
+        if not exe:
+            return {"available": False, "status": "fail_closed", "reason": "agy_not_found", "buckets": []}
+        try:
+            kwargs: Dict[str, Any] = {
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
+                "timeout": 15.0,
+                "check": False,
+            }
+            if os.name == "nt":
+                kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run([exe, "usage"], **kwargs)
+            if proc.returncode != 0:
+                return {
+                    "available": False,
+                    "status": "fail_closed",
+                    "reason": f"agy_usage_exit_{proc.returncode}",
+                    "buckets": [],
+                }
+            return parse_agy_usage_output(proc.stdout)
+        except Exception as exc:
+            return {
+                "available": False,
+                "status": "fail_closed",
+                "reason": f"agy_usage_failed:{type(exc).__name__}",
+                "buckets": [],
+            }
+
+    def _trigger_agy_usage_background(self) -> None:
+        with self._lock:
+            if not self._enable_agy_usage or self._usage_in_flight:
+                return
+            self._usage_in_flight = True
+
+        def _worker() -> None:
+            res = self._run_agy_usage_subprocess()
+            done_at = time.monotonic()
+            with self._lock:
+                self._usage_in_flight = False
+                if res.get("available"):
+                    self._usage_cached_result = res
+                    self._usage_cached_at = done_at
+                    # Invalidate outer LS+usage merged cache so next poll picks up fresh 5h/weekly immediately
+                    self._cached_at = 0.0
+                else:
+                    # Keep last-good agy usage if we had one, and retry sooner on transient failure
+                    if self._usage_cached_result is None or not self._usage_cached_result.get("available"):
+                        self._usage_cached_result = res
+                    self._usage_cached_at = done_at - max(0.0, self._agy_usage_ttl_seconds - self._usage_error_retry_sec)
+
+        threading.Thread(target=_worker, name="loci-agy-usage", daemon=True).start()
+
+    def _fetch_agy_usage(self, *, force: bool = False) -> Dict[str, Any]:
+        if not self._enable_agy_usage:
+            return {"available": False, "status": "fail_closed", "reason": "agy_usage_disabled", "buckets": []}
+        now = time.monotonic()
+        if force:
+            res = self._run_agy_usage_subprocess()
+            with self._lock:
+                self._usage_cached_at = time.monotonic()
+                if res.get("available") or self._usage_cached_result is None:
+                    self._usage_cached_result = res
+                return dict(self._usage_cached_result)
+
+        with self._lock:
+            cached = dict(self._usage_cached_result) if self._usage_cached_result is not None else None
+            stale = cached is None or (now - self._usage_cached_at) >= self._agy_usage_ttl_seconds
+        if stale:
+            self._trigger_agy_usage_background()
+        return cached or {"available": False, "status": "fail_closed", "reason": "agy_usage_warming", "buckets": []}
+
+    @staticmethod
+    def _quota_semantic_key(res: Optional[Dict[str, Any]]) -> Any:
+        if not isinstance(res, dict):
+            return None
+        return (
+            bool(res.get("available")),
+            str(res.get("status") or ""),
+            str(res.get("reason") or ""),
+            str(res.get("tier") or ""),
+            str(res.get("source") or ""),
+            res.get("buckets"),
+            res.get("models"),
+        )
+
     def fetch(self, *, force: bool = False) -> Dict[str, Any]:
         now = time.monotonic()
         with self._lock:
             if not force and self._cached_result is not None and (now - self._cached_at) < self._ttl_seconds:
                 return dict(self._cached_result)
+            prev_cached = dict(self._cached_result) if self._cached_result is not None else None
 
         addr, tok = self._resolve_credentials()
         if not addr or not tok:
-            res = {
+            ls_res: Dict[str, Any] = {
                 "available": False,
                 "status": "fail_closed",
                 "reason": "ls_env_unavailable",
                 "tier": "",
                 "buckets": [],
             }
-            with self._lock:
-                self._cached_at = now
-                self._cached_result = res
-            return dict(res)
+        else:
+            host_part = addr.split(":", 1)[0].lower()
+            if host_part not in ("localhost", "127.0.0.1", "[::1]"):
+                ls_res = {
+                    "available": False,
+                    "status": "fail_closed",
+                    "reason": "non_loopback_rejected",
+                    "tier": "",
+                    "buckets": [],
+                }
+            else:
+                url = f"http://{addr}/exa.language_server_pb.LanguageServerService/GetUserStatus"
+                req = urllib.request.Request(
+                    url,
+                    data=b"{}",
+                    method="POST",
+                    headers={
+                        "Content-Type": "application/json",
+                        "x-codeium-csrf-token": tok,
+                    },
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=self._timeout_seconds) as resp:
+                        if getattr(resp, "status", 200) != 200:
+                            raise RuntimeError(f"http_{getattr(resp, 'status', 0)}")
+                        raw = resp.read(512 * 1024)
+                    data = json.loads(raw.decode("utf-8", errors="replace"))
+                    if not isinstance(data, dict):
+                        raise ValueError("invalid_json_object")
+                    ls_res = parse_user_status_quota(data)
+                except Exception as exc:
+                    ls_res = {
+                        "available": False,
+                        "status": "fail_closed",
+                        "reason": f"rpc_failed:{type(exc).__name__}",
+                        "tier": "",
+                        "buckets": [],
+                    }
 
-        # Restrict to loopback host only
-        host_part = addr.split(":", 1)[0].lower()
-        if host_part not in ("localhost", "127.0.0.1", "[::1]"):
-            res = {
-                "available": False,
-                "status": "fail_closed",
-                "reason": "non_loopback_rejected",
-                "tier": "",
-                "buckets": [],
-            }
-            with self._lock:
-                self._cached_at = now
-                self._cached_result = res
-            return dict(res)
+        agy_res = self._fetch_agy_usage(force=force)
+        res = _merge_quota_with_agy_usage(ls_res, agy_res)
 
-        url = f"http://{addr}/exa.language_server_pb.LanguageServerService/GetUserStatus"
-        req = urllib.request.Request(
-            url,
-            data=b"{}",
-            method="POST",
-            headers={
-                "Content-Type": "application/json",
-                "x-codeium-csrf-token": tok,
-            },
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=self._timeout_seconds) as resp:
-                if getattr(resp, "status", 200) != 200:
-                    raise RuntimeError(f"http_{getattr(resp, 'status', 0)}")
-                raw = resp.read(512 * 1024)
-            data = json.loads(raw.decode("utf-8", errors="replace"))
-            if not isinstance(data, dict):
-                raise ValueError("invalid_json_object")
-            res = parse_user_status_quota(data)
-        except Exception as exc:
-            res = {
-                "available": False,
-                "status": "fail_closed",
-                "reason": f"rpc_failed:{type(exc).__name__}",
-                "tier": "",
-                "buckets": [],
-            }
+        # Preserve `fetched_at` when quota data is unchanged so `/api/snapshot` ETag 304 stays steady
+        if prev_cached and self._quota_semantic_key(prev_cached) == self._quota_semantic_key(res):
+            if "fetched_at" in prev_cached:
+                res["fetched_at"] = prev_cached["fetched_at"]
 
         with self._lock:
             self._cached_at = now
             self._cached_result = res
         return dict(res)
+
+
+def _is_loopback_address(addr: str) -> bool:
+    host_part = str(addr or "").strip().split(":", 1)[0].lower()
+    return host_part in ("localhost", "127.0.0.1", "[::1]")
+
+
+def _sanitize_conversation_item(raw: Any) -> Optional[Dict[str, Any]]:
+    """Extracts strictly non-reasoning metadata from an Antigravity Conversation object."""
+    if not isinstance(raw, dict):
+        return None
+    cid = str(raw.get("id") or "").strip()
+    if not cid:
+        return None
+    meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
+    ann = raw.get("annotations") if isinstance(raw.get("annotations"), dict) else {}
+    st = raw.get("state") if isinstance(raw.get("state"), dict) else {}
+    title = str(ann.get("title") or "").strip()
+    summary = str(st.get("summary") or "").strip()
+    return {
+        "id": cid,
+        "title": title or summary or f"Session {cid[:8]}",
+        "has_custom_title": bool(title),
+        "project_id": str(meta.get("projectId") or "").strip(),
+        "run_state": str(st.get("runState") or "RUN_STATE_IDLE"),
+        "update_time": str(st.get("updateTime") or meta.get("createTime") or ""),
+        "pinned": bool(ann.get("pinned", False)),
+    }
+
+
+class ConversationServiceClient:
+    """Official loopback Connect HTTP+JSON client for Antigravity ConversationService.
+
+    Strictly uses `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN`.
+    Never reads or exposes message transcripts or reasoning text.
+    """
+
+    def __init__(
+        self,
+        *,
+        ls_address: Optional[str] = None,
+        csrf_token: Optional[str] = None,
+        timeout_seconds: float = 5.0,
+    ) -> None:
+        self._ls_address = ls_address
+        self._csrf_token = csrf_token
+        self._timeout_seconds = timeout_seconds
+
+    def _resolve_credentials(self) -> Tuple[str, str]:
+        addr = (
+            self._ls_address if self._ls_address is not None else os.environ.get("ANTIGRAVITY_LS_ADDRESS", "")
+        ).strip()
+        tok = (
+            self._csrf_token if self._csrf_token is not None else os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")
+        ).strip()
+        return addr, tok
+
+    def is_available(self) -> bool:
+        addr, tok = self._resolve_credentials()
+        return bool(addr and tok and _is_loopback_address(addr))
+
+    def _post_rpc(self, method: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+        addr, tok = self._resolve_credentials()
+        if not addr or not tok:
+            raise RuntimeError("ls_env_unavailable")
+        if not _is_loopback_address(addr):
+            raise RuntimeError("non_loopback_rejected")
+
+        url = f"http://{addr}/product.v1.ConversationService/{method}"
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "x-antigravity-csrf-token": tok,
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout_seconds) as resp:
+                raw = resp.read(1024 * 1024)
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read(4096).decode("utf-8", errors="replace").strip()
+            except Exception:
+                pass
+            raise RuntimeError(f"http_{exc.code}: {err_body[:180] or exc.reason}") from exc
+        data = json.loads(raw.decode("utf-8", errors="replace") or "{}")
+        if not isinstance(data, dict):
+            raise RuntimeError("invalid_json_object")
+        return data
+
+    def list_conversations(self, *, page_size: int = 40, include_archived: bool = False) -> Dict[str, Any]:
+        if not self.is_available():
+            return {
+                "available": False,
+                "reason": "ls_env_unavailable",
+                "conversations": [],
+                "projects": [],
+                "project_items": [],
+            }
+        try:
+            data = self._post_rpc(
+                "ListConversations",
+                {
+                    "pageSize": max(1, min(100, int(page_size))),
+                    "includeArchived": bool(include_archived),
+                },
+            )
+            items: List[Dict[str, Any]] = []
+            projects: List[str] = []
+            proj_meta: Dict[str, Dict[str, Any]] = {}
+            for raw_conv in data.get("conversations") or []:
+                cleaned = _sanitize_conversation_item(raw_conv)
+                if cleaned is None:
+                    continue
+                items.append(cleaned)
+                pid = cleaned.get("project_id") or ""
+                if pid and pid != "outside-of-project":
+                    if pid not in proj_meta:
+                        projects.append(pid)
+                        proj_meta[pid] = {
+                            "id": pid,
+                            "sample_title": cleaned.get("title") or "",
+                            "conversation_count": 1,
+                            "last_update": cleaned.get("update_time") or "",
+                        }
+                    else:
+                        proj_meta[pid]["conversation_count"] += 1
+                        if not proj_meta[pid]["sample_title"] and cleaned.get("title"):
+                            proj_meta[pid]["sample_title"] = cleaned["title"]
+            return {
+                "available": True,
+                "reason": "",
+                "conversations": items,
+                "projects": projects,
+                "project_items": [proj_meta[p] for p in projects],
+            }
+        except Exception as exc:
+            return {
+                "available": False,
+                "reason": str(exc)[:200],
+                "conversations": [],
+                "projects": [],
+                "project_items": [],
+            }
+
+    def create_conversation(
+        self,
+        *,
+        title: str = "",
+        prompt: str = "",
+        model: str = "pro",
+        project_id: str = "",
+        tags: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {}
+        cleaned_title = str(title or "").strip()[:160]
+        cleaned_prompt = str(prompt or "").strip()[:16000]
+        cleaned_model = str(model or "pro").strip()[:80]
+        cleaned_proj = str(project_id or "").strip()[:160]
+
+        if cleaned_title:
+            payload["title"] = cleaned_title
+        if cleaned_model:
+            payload["model"] = cleaned_model
+        if cleaned_proj and cleaned_proj != "outside-of-project":
+            payload["projectId"] = cleaned_proj
+        if tags:
+            cleaned_tags = [str(t).strip()[:40] for t in tags if str(t).strip()]
+            if cleaned_tags:
+                payload["tags"] = cleaned_tags[:8]
+        if cleaned_prompt:
+            payload["prompt"] = [{"text": cleaned_prompt}]
+
+        data = self._post_rpc("CreateConversation", payload)
+        conv = _sanitize_conversation_item(data.get("conversation"))
+        if conv is None:
+            raise RuntimeError("conversation_missing_in_response")
+        return conv

@@ -354,6 +354,21 @@ class TestStudioStartupAndLowMemoryTray(unittest.TestCase):
             app.restore_from_tray()
             self.assertEqual(app.current_id, "vega")
             self.assertEqual(app.portrait_card.memory_stats()["active_frames"], 1)  # type: ignore[union-attr]
+
+            # 4. External edit to prompt.md & addons/antigravity.md must NOT be misclassified as unsaved draft
+            time.sleep(0.02)
+            self.store.save_persona(
+                persona_id="vega",
+                display_name="베가",
+                aliases=["vega", "베가"],
+                description="테스트 페르소나 2",
+                l0_summary="베가 L0",
+                prompt="# Role: Vega External Updated",
+                addons={"antigravity": "# External Antigravity Rule"},
+            )
+            self.assertFalse(app._has_unsaved_edits())
+            self.assertTrue(app.poll_external_changes())
+            self.assertIn("Vega External Updated", app.txt_prompt.get("1.0", tk.END))
         finally:
             try:
                 app.quit_app()

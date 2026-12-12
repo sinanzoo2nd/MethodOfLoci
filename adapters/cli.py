@@ -13,6 +13,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from loci import (
+    CouncilStateStore,
     DEFAULT_ADDONS_DIR,
     DEFAULT_DB_PATH,
     DEFAULT_PERSONAS_DIR,
@@ -21,6 +22,11 @@ from loci import (
     PersonaStore,
     PersonaSyncEngine,
     PersonaVisualStore,
+    RemoteGatewayStore,
+    discover_available_models,
+    resolve_chair_id,
+    resolve_council_participants,
+    run_agy_council_async,
 )
 
 
@@ -175,6 +181,19 @@ def build_parser() -> argparse.ArgumentParser:
     s_mood.add_argument("--ttl", type=float, default=None, help="Seconds before returning to neutral (default: 120, 0=hold)")
     s_mood.add_argument("--clear", action="store_true", help="Reset live mood to neutral")
 
+    s_rem_gw = sub.add_parser("remote", help="Configure fixed-port remote gateway (LAN/VPN or Cloudflare Tunnel)")
+    s_rem_gw.add_argument("--enable", action="store_true", help="Enable fixed-port remote gateway")
+    s_rem_gw.add_argument("--disable", action="store_true", help="Disable remote gateway")
+    s_rem_gw.add_argument("--host", default=None, help="Bind IP address (default: 127.0.0.1; e.g. 192.168.1.34 or 0.0.0.0)")
+    s_rem_gw.add_argument("--port", type=int, default=None, help="Fixed listen port (default: 8766)")
+    s_rem_gw.add_argument("--allow-new-chat", action="store_true", help="Allow remote Antigravity CreateConversation")
+    s_rem_gw.add_argument("--no-new-chat", action="store_true", help="Disallow remote CreateConversation")
+    s_rem_gw.add_argument("--default-model", default=None, help="Default model ID/tier for new chats (e.g. gemini-4-neon-high)")
+    s_rem_gw.add_argument("--default-project", default=None, help="Default Antigravity projectId for new chats")
+    s_rem_gw.add_argument("--project-alias", action="append", default=None, help="Map project UUID to readable name (ID=Name)")
+    s_rem_gw.add_argument("--rotate-token", action="store_true", help="Generate a new 256-bit secret token (invalidates sessions)")
+    s_rem_gw.add_argument("--show-token", action="store_true", help="Print the full unmasked remote secret token")
+
     sub.add_parser("stats", help="Show DB size and compression stats")
     sub.add_parser("compact", help="Checkpoint WAL and VACUUM database")
 
@@ -202,6 +221,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_save.add_argument("--aliases", default="")
     p_save.add_argument("--description", default="")
     p_save.add_argument("--l0", default="")
+    p_save.add_argument("--specialty", default=None, help="Persona Council specialty/domain (e.g. 아키텍처·구현·성능·리뷰)")
+    p_save.add_argument("--council-model", default=None, help="Persona Council tier or exact model ID (e.g. inherit, pro, gemini-4-neon-xhigh, claude-opus-5-5)")
+    p_save.add_argument("--council-effort", default=None, help="Persona Council reasoning effort (auto, none, low, medium, high, xhigh, max)")
     p_save.add_argument("--prompt", default="")
     p_save.add_argument("--prompt-file", default=None)
     p_save.add_argument("--targets", default=None, help="Comma-separated sync targets (default: loci_db + existing)")
@@ -232,6 +254,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_vis.add_argument("--clear-puppet", action="store_true", help="Delete generated personas/<id>/puppet/ directory")
     p_vis.add_argument("--validate-puppet", action="store_true", help="Validate personas/<id>/puppet/ manifest and parts")
     p_vis.add_argument("--qa-sheet", default=None, help="Render dark-background QA inspection PNG for personas/<id>/puppet/")
+
+    # Persona Council CLI (exact model IDs & reasoning effort via agy CLI)
+    s_cnl = sub.add_parser("council", help="Run a multi-persona roundtable via agy CLI or list available models")
+    s_cnl.add_argument("topic", nargs="?", default="", help="Council topic / question")
+    s_cnl.add_argument("--models-list", action="store_true", help="List available exact models & efforts from agy CLI")
+    s_cnl.add_argument("--personas", default="", help="Comma-separated persona IDs/aliases (default: all)")
+    s_cnl.add_argument("--rounds", type=int, default=3, help="Number of rounds (1-3, default: 3)")
+    s_cnl.add_argument("--models", default=None, help="JSON map of persona -> model ID/tier")
+    s_cnl.add_argument("--efforts", default=None, help="JSON map of persona -> effort level")
+    s_cnl.add_argument("--specialties", default=None, help="JSON map of persona -> specialty override")
+    s_cnl.add_argument("--chair", default=None, help="Chair persona ID/alias")
+    s_cnl.add_argument("--context", default="", help="Additional context / constraints")
+    s_cnl.add_argument("--no-consensus", action="store_true", help="Skip chair consensus turn")
+    s_cnl.add_argument("--timeout", type=int, default=180, help="Per-turn agy timeout in seconds")
 
     return p
 
@@ -323,6 +359,9 @@ def _handle_persona_cmd(args: argparse.Namespace) -> int:
             aliases=aliases,
             description=args.description,
             l0_summary=args.l0,
+            specialty=args.specialty,
+            council_model=args.council_model,
+            council_effort=args.council_effort,
             prompt=prompt_text,
             targets=targets,
             addon_meta=addon_meta,
@@ -418,6 +457,92 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.cmd == "persona":
         return _handle_persona_cmd(args)
+
+    if args.cmd == "council":
+        if args.models_list:
+            cat = discover_available_models(force=True)
+            if args.json:
+                _print_result(cat, True)
+            else:
+                print(f"source={cat['source']} available={cat['available']} tiers={','.join(cat['tiers'])}")
+                for m in cat.get("exact_models") or []:
+                    print(f"  {m['id']:<32} {m['label']}")
+            return 0
+        if not str(args.topic or "").strip():
+            print("Council topic is required (or pass --models-list).", file=sys.stderr)
+            return 1
+        import asyncio
+
+        store = PersonaStore(args.personas_dir)
+        data_dir = Path(args.db).parent
+        mood_store = PersonaMoodStore(data_dir / "persona_mood.json", personas_dir=args.personas_dir)
+        council_store = CouncilStateStore(data_dir / "council_state.json")
+        req_personas = [x.strip() for x in args.personas.split(",") if x.strip()] or None
+        models_ov = json.loads(args.models) if args.models else None
+        efforts_ov = json.loads(args.efforts) if args.efforts else None
+        specs_ov = json.loads(args.specialties) if args.specialties else None
+        participants = resolve_council_participants(
+            store,
+            requested=req_personas,
+            models_override=models_ov,
+            efforts_override=efforts_ov,
+            specialties_override=specs_ov,
+        )
+        chair_id = resolve_chair_id(participants, store, requested_chair=args.chair)
+        res = asyncio.run(
+            run_agy_council_async(
+                topic=args.topic,
+                participants=participants,
+                chair_id=chair_id,
+                mood_store=mood_store,
+                council_store=council_store,
+                rounds=args.rounds,
+                context=args.context,
+                include_consensus=not args.no_consensus,
+                turn_timeout=args.timeout,
+                log_fn=lambda msg: print(msg, file=sys.stderr),
+            )
+        )
+        _print_result(res if args.json else res["report"], args.json)
+        return 0
+
+    if args.cmd == "remote":
+        rstore = RemoteGatewayStore(Path(args.db).parent / "remote_gateway.json")
+        if args.enable and args.disable:
+            print("Cannot combine --enable and --disable.", file=sys.stderr)
+            return 1
+        if args.allow_new_chat and args.no_new_chat:
+            print("Cannot combine --allow-new-chat and --no-new-chat.", file=sys.stderr)
+            return 1
+        enabled_arg = True if args.enable else (False if args.disable else None)
+        allow_chat_arg = True if args.allow_new_chat else (False if args.no_new_chat else None)
+        has_mut = any(
+            x is not None
+            for x in (enabled_arg, args.host, args.port, allow_chat_arg, args.default_model, args.default_project)
+        ) or bool(args.rotate_token)
+        try:
+            if has_mut:
+                rstore.configure(
+                    enabled=enabled_arg,
+                    host=args.host,
+                    port=args.port,
+                    allow_new_chat=allow_chat_arg,
+                    default_model=args.default_model,
+                    default_project_id=args.default_project,
+                    rotate_token=bool(args.rotate_token),
+                )
+            for raw_pair in args.project_alias or []:
+                if "=" not in raw_pair:
+                    raise ValueError(f"Invalid --project-alias '{raw_pair}', expected ID=Name")
+                pid_part, name_part = raw_pair.split("=", 1)
+                rstore.set_project_alias(pid_part.strip(), name_part.strip())
+        except Exception as exc:
+            print(f"Remote config error: {exc}", file=sys.stderr)
+            return 1
+        summary = rstore.public_summary(include_token=bool(args.show_token or args.rotate_token))
+        summary["cloudflare_tunnel_service"] = summary["local_url"]
+        _print_result(summary, True)
+        return 0
 
     with MemoryPalace(db_path=args.db, personas_dir=args.personas_dir) as palace:
         if args.cmd == "wakeup":
@@ -551,7 +676,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
         if args.cmd == "mood":
-            moods = PersonaMoodStore(Path(args.db).parent / "persona_mood.json")
+            moods = PersonaMoodStore(
+                Path(args.db).parent / "persona_mood.json",
+                personas_dir=args.personas_dir,
+            )
             target_pid = palace.registry.resolve_persona_id(args.persona)
             try:
                 if args.clear:

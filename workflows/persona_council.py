@@ -1,0 +1,442 @@
+"""Method of Loci — Multi-Persona 3-Round Council Workflow (`run_workflow`).
+
+Hybrid orchestration engine:
+- When all participants use native tiers (`inherit` | `pro` | `flash` | `flash_lite`) with
+  `effort="auto"`, runs natively via `run_workflow` persistent `agent()` sessions.
+- When any participant specifies an exact model ID (e.g. `gemini-4-neon-xhigh`,
+  `claude-opus-5-5-high`, `claude-sonnet-5-5`) or explicit reasoning effort (`low`..`max`),
+  automatically routes to the `agy` CLI parallel runner (`--model`, `--effort`, `--resume`,
+  `--json-schema`) using the user's Antigravity subscription quota.
+"""
+
+import os
+import sys
+from pathlib import Path
+
+
+def _resolve_loci_root(raw_args):
+    candidates = []
+    explicit = str(raw_args.get("loci_root") or "").strip()
+    if explicit:
+        candidates.append(Path(explicit))
+    env_root = os.environ.get("LOCI_ROOT_DIR", "").strip()
+    if env_root:
+        candidates.append(Path(env_root))
+    if "__file__" in globals():
+        candidates.append(Path(__file__).resolve().parent.parent)
+    for ws in globals().get("WORKSPACES") or ():
+        candidates.append(Path(ws))
+    candidates.append(Path.cwd())
+
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if (resolved / "loci" / "council.py").is_file():
+            return resolved
+    raise RuntimeError(
+        "Could not locate Method of Loci root containing loci/council.py. "
+        "Pass Args.loci_root explicitly."
+    )
+
+
+raw_args = globals().get("args") or {}
+if not isinstance(raw_args, dict):
+    raise ValueError("Workflow Args must be a JSON object.")
+
+topic = str(raw_args.get("topic") or "").strip()
+if not topic:
+    raise ValueError("Args['topic'] is required for Persona Council.")
+
+loci_root = _resolve_loci_root(raw_args)
+if str(loci_root) not in sys.path:
+    sys.path.insert(0, str(loci_root))
+
+from loci.council import (  # noqa: E402
+    CONSENSUS_SCHEMA,
+    CouncilReplayLogger,
+    DEFAULT_AGY_TURN_TIMEOUT_SEC,
+    ROUND1_SCHEMA,
+    ROUND2_SCHEMA,
+    ROUND3_SCHEMA,
+    CouncilStateStore,
+    _build_absent_member_result,
+    build_consensus_prompt,
+    build_round1_turn_prompt,
+    build_round2_turn_prompt,
+    build_round3_turn_prompt,
+    build_standing_prompt,
+    format_council_report,
+    format_model_spec_label,
+    mask_sensitive_text,
+    requires_agy_backend,
+    resolve_chair_id,
+    resolve_council_participants,
+    run_agy_council_async,
+    safe_sync_persona_mood,
+    sanitize_council_turn_output,
+)
+from loci.mood import PersonaMoodStore  # noqa: E402
+from loci.registry import PersonaStore, is_council_tier  # noqa: E402
+
+personas_dir = Path(str(raw_args.get("personas_dir") or (loci_root / "personas")))
+data_dir = Path(str(raw_args.get("data_dir") or (loci_root / "data")))
+
+raw_personas = raw_args.get("personas")
+explicit_all_personas = False
+if isinstance(raw_personas, str):
+    if raw_personas.strip().lower() in ("all", "*"):
+        explicit_all_personas = True
+        requested_personas = None
+    else:
+        requested_personas = [x.strip() for x in raw_personas.split(",") if x.strip()]
+elif isinstance(raw_personas, list):
+    cleaned_list = [str(x).strip() for x in raw_personas if str(x).strip()]
+    if cleaned_list in (["all"], ["*"]):
+        explicit_all_personas = True
+        requested_personas = None
+    else:
+        requested_personas = cleaned_list or None
+else:
+    requested_personas = None
+
+context_text = str(raw_args.get("context") or "").strip()
+readonly = bool(raw_args.get("readonly", True))
+include_memory = bool(raw_args.get("include_memory", True))
+include_consensus = bool(raw_args.get("include_consensus", True))
+save_state = bool(raw_args.get("save_state", True))
+mood_ttl = float(raw_args.get("mood_ttl") or 180.0)
+backend_pref = str(raw_args.get("backend") or "auto").strip().lower()
+if backend_pref not in ("auto", "workflow", "agy"):
+    raise ValueError(f"Unsupported Args['backend']='{backend_pref}'. Use 'auto', 'workflow', or 'agy'.")
+turn_timeout = int(raw_args.get("turn_timeout") or DEFAULT_AGY_TURN_TIMEOUT_SEC)
+
+store = PersonaStore(personas_dir)
+stage_council_prefs = store.get_council_prefs()
+if requested_personas is None and not explicit_all_personas:
+    pref_members = stage_council_prefs.get("personas") or []
+    if pref_members:
+        requested_personas = list(pref_members)
+
+raw_rounds = raw_args.get("rounds")
+if raw_rounds is None or str(raw_rounds).strip() == "":
+    rounds = max(1, min(3, int(stage_council_prefs.get("rounds") or 3)))
+else:
+    rounds = max(1, min(3, int(raw_rounds)))
+
+mood_store = PersonaMoodStore(data_dir / "persona_mood.json", personas_dir=personas_dir)
+council_store = CouncilStateStore(data_dir / "council_state.json")
+
+participants = resolve_council_participants(
+    store,
+    requested=requested_personas,
+    models_override=raw_args.get("models"),
+    efforts_override=raw_args.get("efforts"),
+    specialties_override=raw_args.get("specialties"),
+    default_model=raw_args.get("default_model"),
+    default_effort=raw_args.get("default_effort"),
+)
+chair_id = resolve_chair_id(participants, store, requested_chair=raw_args.get("chair"))
+chair_member = next(p for p in participants if p["id"] == chair_id)
+
+use_agy = backend_pref == "agy" or (backend_pref == "auto" and requires_agy_backend(participants))
+active_backend = "agy" if use_agy else "workflow"
+
+roster_line = ", ".join(
+    f"{p['display_name']}({format_model_spec_label(p['model'], p.get('effort', 'auto'))})"
+    for p in participants
+)
+log(f"[Persona Council | {active_backend}] 안건: {topic}")
+log(f"[Persona Council] 참여({len(participants)}명 · {rounds}R · 의장={chair_member['display_name']}): {roster_line}")
+
+session_id = f"{globals().get('CONVERSATION_ID', 'local')}:{globals().get('STEP_INDEX', 0)}"
+
+if use_agy:
+    agy_res = await run_agy_council_async(
+        topic=topic,
+        participants=participants,
+        chair_id=chair_id,
+        mood_store=mood_store,
+        council_store=council_store,
+        session_id=session_id,
+        rounds=rounds,
+        context=context_text,
+        readonly=readonly,
+        include_memory=include_memory,
+        include_consensus=include_consensus,
+        save_state=save_state,
+        mood_ttl=mood_ttl,
+        turn_timeout=turn_timeout,
+        cwd=Path.cwd(),
+        agy_bin=raw_args.get("agy_bin"),
+        log_fn=log,
+        phase_fn=phase,
+    )
+    print(agy_res["report"])
+else:
+    replay_logger = CouncilReplayLogger(data_dir / "council_replays", session_id=session_id) if save_state else None
+    if save_state:
+        st0 = council_store.start_session(
+            session_id=session_id,
+            topic=topic,
+            participants=participants,
+            chair_id=chair_id,
+            total_rounds=rounds,
+            backend="workflow",
+            replay_file=str(replay_logger.log_path) if replay_logger else "",
+        )
+        if replay_logger is not None:
+            replay_logger.record("session_start", round_id=1, seq=st0.get("seq"), extra={"topic": topic, "rounds": rounds})
+
+    # Persistent multi-turn native workflow agents keep prompt & codebase context warm across rounds
+    member_agents = {}
+    for p in participants:
+        short_spec = p["specialty"][:24]
+        tier_model = p["model"] if is_council_tier(p["model"]) else "inherit"
+        member_agents[p["id"]] = agent(
+            build_standing_prompt(
+                p,
+                participants,
+                topic=topic,
+                context=context_text,
+                readonly=readonly,
+                include_memory_hint=include_memory,
+            ),
+            role=f"{p['display_name']} · {short_spec}",
+            type_name="self",
+            workspace="inherit",
+            model=tier_model,
+        )
+
+    async def _run_wf_member(p, round_num, turn_prompt, schema):
+        import time as _t
+
+        pid = p["id"]
+        t0 = _t.monotonic()
+        try:
+            res = await member_agents[pid](turn_prompt, schema)
+            dur_ms = int(round((_t.monotonic() - t0) * 1000))
+            raw_dict = dict(res) if isinstance(res, dict) else {"stance": "", "speech": str(res), "mood": "default"}
+            item = sanitize_council_turn_output(raw_dict, round_num=round_num)
+            synced = safe_sync_persona_mood(mood_store, pid, item.get("mood"), ttl_seconds=mood_ttl, fallback="default")
+            item["_synced_mood"] = synced
+            item["_state"] = "done"
+            item["_duration_ms"] = dur_ms
+            if save_state:
+                stance_val = str(item.get("final_verdict") or item.get("stance") or item.get("shift") or "")
+                st_u = council_store.update_participant(
+                    pid,
+                    round_id=round_num,
+                    mood=synced,
+                    state="done",
+                    error_reason="",
+                    latest_stance=stance_val,
+                    latest_speech=str(item.get("speech") or ""),
+                    speaking=False,
+                    duration_ms=dur_ms,
+                )
+                if replay_logger is not None:
+                    replay_logger.record(
+                        "member_done",
+                        round_id=round_num,
+                        seq=st_u.get("seq"),
+                        persona_id=pid,
+                        model=p["model"],
+                        effort=p.get("effort", "auto"),
+                        prompt_text=turn_prompt,
+                        duration_ms=dur_ms,
+                        schema_ok=True,
+                        state="done",
+                        structured_output=item,
+                    )
+            return p, item
+        except Exception as exc:
+            dur_ms = int(round((_t.monotonic() - t0) * 1000))
+            err_msg = str(exc)
+            cat = "timeout" if "timeout" in err_msg.lower() else "error"
+            safe_sync_persona_mood(mood_store, pid, "default", ttl_seconds=mood_ttl, fallback="default")
+            absent = _build_absent_member_result(p, category=cat, error_text=err_msg, round_num=round_num)
+            absent["_duration_ms"] = dur_ms
+            if save_state:
+                st_f = council_store.update_participant(
+                    pid,
+                    round_id=round_num,
+                    mood="default",
+                    state=absent["_state"],
+                    error_reason=absent["_error"],
+                    latest_stance=absent["stance"],
+                    latest_speech=absent["speech"],
+                    speaking=False,
+                    duration_ms=dur_ms,
+                )
+                if replay_logger is not None:
+                    replay_logger.record(
+                        "member_failed",
+                        round_id=round_num,
+                        seq=st_f.get("seq"),
+                        persona_id=pid,
+                        model=p["model"],
+                        effort=p.get("effort", "auto"),
+                        prompt_text=turn_prompt,
+                        duration_ms=dur_ms,
+                        schema_ok=False,
+                        state=absent["_state"],
+                        error=err_msg,
+                    )
+            log(f"[R{round_num}] {p['display_name']} 불참 ({absent['_state']}): {absent['_error'][:120]}")
+            return p, absent
+
+    rounds_data = []
+    consensus_result = None
+
+    try:
+        # ── Round 1: Independent specialty opening statements ─────────
+        phase("Round 1 · 독립 발제")
+        r1_pairs = list(
+            await parallel(
+                participants,
+                lambda p: _run_wf_member(p, 1, build_round1_turn_prompt(p, total_rounds=rounds), ROUND1_SCHEMA),
+            )
+        )
+        if not any(not item.get("_absent") for _p, item in r1_pairs):
+            raise RuntimeError("All council participants failed in Round 1 (quorum not met).")
+        for p, item in r1_pairs:
+            if not item.get("_absent"):
+                log(f"[R1] {p['display_name']} ({item['_synced_mood']}): {item.get('stance') or ''}")
+
+        rounds_data.append(
+            {
+                "round": 1,
+                "title": "독립 발제",
+                "entries": [{"member": p, "result": item} for p, item in r1_pairs],
+            }
+        )
+        if save_state:
+            council_store.update_round(
+                current_round=2 if rounds >= 2 else 1,
+                phase="Round 2 · 교차 토론" if rounds >= 2 else "Round 1 완료",
+                round_results=r1_pairs,
+                speaking_next=(rounds >= 2),
+            )
+
+        final_pairs = r1_pairs
+
+        # ── Round 2: Cross-examination & peer debate ──────────────────
+        if rounds >= 2:
+            phase("Round 2 · 교차 토론")
+            r2_pairs = list(
+                await parallel(
+                    participants,
+                    lambda p: _run_wf_member(
+                        p,
+                        2,
+                        build_round2_turn_prompt(p, r1_pairs, total_rounds=rounds),
+                        ROUND2_SCHEMA,
+                    ),
+                )
+            )
+            if not any(not item.get("_absent") for _p, item in r2_pairs):
+                raise RuntimeError("All council participants failed in Round 2 (quorum not met).")
+            for p, item in r2_pairs:
+                if not item.get("_absent"):
+                    log(f"[R2] {p['display_name']} ({item.get('shift', 'maintain')} · {item['_synced_mood']})")
+
+            rounds_data.append(
+                {
+                    "round": 2,
+                    "title": "교차 토론",
+                    "entries": [{"member": p, "result": item} for p, item in r2_pairs],
+                }
+            )
+            if save_state:
+                council_store.update_round(
+                    current_round=3 if rounds >= 3 else 2,
+                    phase="Round 3 · 최종 정리" if rounds >= 3 else "의장 종합 정리",
+                    round_results=r2_pairs,
+                    speaking_next=(rounds >= 3 or include_consensus),
+                )
+            final_pairs = r2_pairs
+
+        # ── Round 3: Final verdicts & action items ────────────────────
+        if rounds >= 3:
+            phase("Round 3 · 최종 정리")
+            r3_pairs = list(
+                await parallel(
+                    participants,
+                    lambda p: _run_wf_member(
+                        p,
+                        3,
+                        build_round3_turn_prompt(p, final_pairs, total_rounds=rounds),
+                        ROUND3_SCHEMA,
+                    ),
+                )
+            )
+            if not any(not item.get("_absent") for _p, item in r3_pairs):
+                raise RuntimeError("All council participants failed in Round 3 (quorum not met).")
+            for p, item in r3_pairs:
+                if not item.get("_absent"):
+                    log(f"[R3] {p['display_name']} ({item['_synced_mood']}): {item.get('final_verdict') or ''}")
+
+            rounds_data.append(
+                {
+                    "round": 3,
+                    "title": "최종 정리",
+                    "entries": [{"member": p, "result": item} for p, item in r3_pairs],
+                }
+            )
+            if save_state:
+                council_store.update_round(
+                    current_round=3,
+                    phase="의장 종합 정리" if include_consensus else "완료",
+                    round_results=r3_pairs,
+                    speaking_next=include_consensus,
+                )
+            final_pairs = r3_pairs
+
+        # ── Chair Consensus Synthesis ─────────────────────────────────
+        if include_consensus and len(participants) >= 2 and rounds >= 2:
+            present_members = [m for m, r in final_pairs if not r.get("_absent")]
+            effective_chair = chair_member
+            if present_members and all(m["id"] != chair_id for m in present_members):
+                effective_chair = present_members[0]
+            phase(f"최종 종합 · 의장 {effective_chair['display_name']}")
+            try:
+                cons_raw = await member_agents[effective_chair["id"]](
+                    build_consensus_prompt(effective_chair, final_pairs, topic=topic),
+                    CONSENSUS_SCHEMA,
+                )
+                consensus_result = dict(cons_raw) if isinstance(cons_raw, dict) else {"summary": str(cons_raw)}
+                log(f"[Consensus] {consensus_result.get('summary', '')[:120]}")
+            except Exception as exc:
+                log(f"[Consensus] 의장 합의 생략 ({exc})")
+                consensus_result = {
+                    "summary": f"의장 종합 정리 중 오류가 발생해 토론 원문만 저장했습니다 ({mask_sensitive_text(str(exc))[:140]}).",
+                    "consensus_points": [],
+                    "open_tradeoffs": [],
+                    "recommended_next_steps": [],
+                }
+
+        if save_state:
+            st_fin = council_store.finish_session(status="completed", consensus=consensus_result)
+            if replay_logger is not None:
+                replay_logger.record("session_finish", round_id=rounds, seq=st_fin.get("seq"), state="completed")
+
+        report = format_council_report(
+            topic=topic,
+            participants=participants,
+            chair_id=chair_id,
+            rounds_data=rounds_data,
+            consensus=consensus_result,
+            backend="workflow",
+        )
+        print(report)
+    except Exception as exc:
+        if save_state:
+            st_err = council_store.finish_session(status="error", error=str(exc))
+            if replay_logger is not None:
+                replay_logger.record("session_finish", round_id=rounds, seq=st_err.get("seq"), state="error", error=str(exc))
+        raise
+    finally:
+        for pid in list(member_agents.keys()):
+            del member_agents[pid]

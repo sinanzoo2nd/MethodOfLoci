@@ -242,6 +242,9 @@ def validate_puppet_bundle(puppet_dir: Path | str) -> Dict[str, Any]:
                     pose_ids.append(pid)
                 if not ppart or ppart not in parts:
                     errors.append(f"Pose '{pid or idx}' references unknown part '{ppart}'.")
+                poverlay = str(pose.get("overlay") or "").strip()
+                if poverlay and poverlay not in parts:
+                    errors.append(f"Pose '{pid or idx}' references unknown overlay part '{poverlay}'.")
     else:
         pose_ids = ["default"]
 
@@ -540,6 +543,10 @@ class PersonaVisualStore:
                 }
                 if include_web_urls:
                     puppet_info["manifest_url"] = f"/api/puppet/{pid}/puppet.json"
+                    try:
+                        puppet_info["mtime_ns"] = int(puppet_manifest.stat().st_mtime_ns)
+                    except OSError:
+                        puppet_info["mtime_ns"] = 0
 
         stage_out: Dict[str, str] = (
             {state: f"/api/media/stage/{pid}/{state}" for state in stage_map}

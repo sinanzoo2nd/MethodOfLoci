@@ -6,5 +6,15 @@
     "antigravity": {
       "slot_plugin": "Persona-Studio"
     }
+  },
+  "council": {
+    "enabled": false,
+    "personas": [
+      "angela",
+      "cattleya",
+      "helena",
+      "sophia"
+    ],
+    "rounds": 3
   }
 }

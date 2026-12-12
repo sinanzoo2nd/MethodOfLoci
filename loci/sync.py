@@ -75,6 +75,9 @@ class PersonaSyncEngine:
                 "display_name": p["display_name"],
                 "aliases": p["aliases"],
                 "description": p["description"],
+                "specialty": p.get("specialty") or "",
+                "council_model": p.get("council_model") or "inherit",
+                "council_effort": p.get("council_effort") or "auto",
                 "addon_meta": p.get("addon_meta") or {},
             }
         compat_payload = {

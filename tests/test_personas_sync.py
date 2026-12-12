@@ -21,8 +21,11 @@ from adapters.persona_studio import PersonaStudioApp
 from addons.antigravity import (
     AntigravityAddon,
     DEFAULT_ANTIGRAVITY_MEMORY_ADDON,
+    HOOK_NAME,
+    PERSONA_OVERRIDE_MARKER,
     build_plugin_mcp_config,
 )
+from addons.antigravity import persona_switch_hook
 from loci import (
     DEFAULT_ADDONS_DIR,
     MemoryPalace,
@@ -514,29 +517,580 @@ class TestPersonaHubAndDynamicAddons(unittest.TestCase):
         store.ensure_initialized()
         cfg = store.load_config()
         self.assertEqual(cfg["default_persona"], "angela")
-        self.assertEqual(store.list_ids(), ["angela", "assistant"])
+        self.assertEqual(store.list_ids(), ["angela", "assistant", "cattleya", "helena", "sophia"])
+        self.assertEqual(cfg["council"]["enabled"], False)
+        self.assertEqual(cfg["council"]["personas"], ["angela", "cattleya", "helena", "sophia"])
+        self.assertEqual(cfg["council"]["rounds"], 3)
 
-        angela = store.get_persona("angela")
-        self.assertIsNotNone(angela)
-        self.assertEqual(angela["targets"], ["loci_db"])
-        self.assertEqual(angela["addon_meta"], {})
-        self.assertIn("사용자는 형식상 주인님이다.", angela["prompt"])
-        av = store.get_avatar_path("angela")
-        self.assertIsNotNone(av)
-        self.assertEqual(av.name, "avatar.gif")
+        expected_release = [
+            ("angela", "avatar.gif", 29, "사용자는 형식상 주인님이다."),
+            ("cattleya", "avatar.png", 37, "사용자님"),
+            ("helena", "avatar.png", 34, "의뢰인 씨"),
+            ("sophia", "avatar.png", 37, "오죠사마"),
+        ]
 
         from loci.visuals import PersonaVisualStore, validate_puppet_bundle
 
         vis = PersonaVisualStore(store)
-        desc = vis.describe_visuals("angela")
-        self.assertEqual(desc["mode"], "puppet")
-        self.assertIsNotNone(desc["puppet"])
-        self.assertEqual(desc["puppet"]["parts_count"], 29)
-        val = validate_puppet_bundle(vis.puppet_dir("angela"))
-        self.assertTrue(val["ok"])
-        self.assertEqual(val["errors"], [])
-        self.assertEqual(val["missing_canonical_moods"], [])
-        self.assertEqual(val["missing_canonical_poses"], [])
+        for pid, expected_avatar, expected_parts, expected_prompt_snippet in expected_release:
+            rec = store.get_persona(pid)
+            self.assertIsNotNone(rec)
+            self.assertEqual(rec["targets"], ["loci_db"])
+            self.assertEqual(rec["addon_meta"], {})
+            self.assertEqual(rec["council_model"], "inherit")
+            self.assertEqual(rec["council_effort"], "auto")
+            self.assertIn(expected_prompt_snippet, rec["prompt"])
+            av = store.get_avatar_path(pid)
+            self.assertIsNotNone(av)
+            self.assertEqual(av.name, expected_avatar)
+            desc = vis.describe_visuals(pid)
+            self.assertEqual(desc["mode"], "puppet")
+            self.assertIsNotNone(desc["puppet"])
+            self.assertEqual(desc["puppet"]["parts_count"], expected_parts)
+            val = validate_puppet_bundle(vis.puppet_dir(pid))
+            self.assertTrue(val["ok"], f"{pid} puppet invalid: {val}")
+            self.assertEqual(val["errors"], [])
+            self.assertEqual(val["missing_canonical_moods"], [])
+            self.assertEqual(val["missing_canonical_poses"], [])
+
+    def test_antigravity_hotswap_preserves_manifest_and_detects_slot_desync(self) -> None:
+        import time
+
+        self.store.save_persona(
+            persona_id="nova",
+            display_name="노바",
+            l0_summary="L0 노바 요약",
+            prompt="# Role: Nova Core",
+            addons={"antigravity": DEFAULT_ANTIGRAVITY_MEMORY_ADDON},
+        )
+        self.store.save_persona(
+            persona_id="echo",
+            display_name="에코",
+            l0_summary="L0 에코 요약",
+            prompt="# Role: Echo Core",
+        )
+        plugins_dir = self.root / "agy_stable_slot"
+        plugins_dir.mkdir(parents=True, exist_ok=True)
+        cfg = {"plugins_dir": str(plugins_dir), "slot_plugin": "Persona-Studio"}
+        agy = AntigravityAddon()
+
+        self.store.set_default_persona("nova")
+        r1 = agy.sync(store=self.store, addon_cfg=cfg, db_path=self.db_path, legacy_json_path=self.legacy_json)
+        self.assertTrue(r1["ok"])
+        slot_dir = plugins_dir / "Persona-Studio"
+        pjson = slot_dir / "plugin.json"
+        logo = slot_dir / "assets" / "logo.png"
+        agents = slot_dir / "rules" / "AGENTS.md"
+        pjson_mtime1 = pjson.stat().st_mtime_ns
+        logo_mtime1 = logo.stat().st_mtime_ns if logo.is_file() else 0
+
+        st1 = agy.inspect_slot_status(self.store, cfg)
+        self.assertTrue(st1["configured"])
+        self.assertTrue(st1["synced"])
+        self.assertEqual(st1["active_persona"], "nova")
+        self.assertEqual(st1["detected_persona"], "nova")
+
+        # Hotswap to echo: only AGENTS.md updates; plugin.json & logo.png stay untouched
+        time.sleep(0.02)
+        self.store.set_default_persona("echo")
+        r2 = agy.sync(store=self.store, addon_cfg=cfg, db_path=self.db_path, legacy_json_path=self.legacy_json)
+        self.assertTrue(r2["ok"])
+        self.assertEqual(pjson.stat().st_mtime_ns, pjson_mtime1)
+        if logo_mtime1:
+            self.assertEqual(logo.stat().st_mtime_ns, logo_mtime1)
+        self.assertIn("# Role: Echo Core", agents.read_text(encoding="utf-8"))
+
+        # Desync detection: change config.json default_persona without syncing AGENTS.md
+        self.store.set_default_persona("nova")
+        st_desync = agy.inspect_slot_status(self.store, cfg)
+        self.assertTrue(st_desync["configured"])
+        self.assertFalse(st_desync["synced"])
+        self.assertEqual(st_desync["active_persona"], "nova")
+        self.assertEqual(st_desync["detected_persona"], "echo")
+        self.assertIn("≠", agy.hotswap_status_label(self.store, cfg))
+
+    def test_council_schema_preservation_cli_and_studio_ui(self) -> None:
+        # 1. Save with specialty + council_model and validate strict rejection of invalid model tier
+        saved = self.store.save_persona(
+            persona_id="nova",
+            display_name="노바",
+            specialty="아키텍처·구현·성능·리뷰",
+            council_model="pro",
+            prompt="# Role: Nova",
+        )
+        self.assertEqual(saved["specialty"], "아키텍처·구현·성능·리뷰")
+        self.assertEqual(saved["council_model"], "pro")
+
+        with self.assertRaises(ValueError):
+            self.store.save_persona(
+                persona_id="nova",
+                display_name="노바",
+                council_model="invalid_tier_xyz",
+            )
+
+        # 2. Re-saving without specialty/council_model preserves existing values
+        resaved = self.store.save_persona(
+            persona_id="nova",
+            display_name="노바 v2",
+            prompt="# Role: Nova v2",
+        )
+        self.assertEqual(resaved["specialty"], "아키텍처·구현·성능·리뷰")
+        self.assertEqual(resaved["council_model"], "pro")
+
+        # 3. CLI `persona save --specialty --council-model` + sync_loci_db compat export
+        rc = cli_main(
+            [
+                "--db", str(self.db_path),
+                "--personas-dir", str(self.personas_dir),
+                "--addons-dir", str(self.empty_addons_dir),
+                "persona", "save", "helena",
+                "--name", "헬레나",
+                "--specialty", "리서치·최신 스펙·대안·에지 케이스",
+                "--council-model", "flash",
+                "--prompt", "# Role: Helena",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        helena = self.store.get_persona("helena")
+        self.assertEqual(helena["specialty"], "리서치·최신 스펙·대안·에지 케이스")
+        self.assertEqual(helena["council_model"], "flash")
+
+        engine = PersonaSyncEngine(
+            personas_dir=self.personas_dir,
+            db_path=self.db_path,
+            legacy_json_path=self.legacy_json,
+            addons_dir=self.empty_addons_dir,
+        )
+        engine.sync_loci_db()
+        compat = json.loads(self.legacy_json.read_text(encoding="utf-8"))
+        self.assertEqual(compat["personas"]["helena"]["specialty"], "리서치·최신 스펙·대안·에지 케이스")
+        self.assertEqual(compat["personas"]["helena"]["council_model"], "flash")
+
+        # 4. Headless Tkinter Persona Studio loads, tracks dirty state, and saves council fields
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = PersonaStudioApp(
+                root,
+                personas_dir=self.personas_dir,
+                db_path=self.db_path,
+                addons_dir=self.empty_addons_dir,
+            )
+            root.update_idletasks()
+            app.load_persona("helena")
+            self.assertEqual(app.var_specialty.get(), "리서치·최신 스펙·대안·에지 케이스")
+            self.assertEqual(app.var_council_model.get(), "flash")
+            self.assertFalse(app._has_unsaved_edits())
+
+            app.var_specialty.set("스펙 검증·벤치마크")
+            # Choosing explicit effort on a suffixed model strips the conflicting suffix automatically
+            app.var_council_model.set("gemini-4-neon-low")
+            app.var_council_effort.set("xhigh")
+            self.assertEqual(app.var_council_model.get(), "gemini-4-neon")
+            self.assertIn("agy CLI", app.var_council_route_hint.get())
+
+            # Non-blocking model picker opens immediately from disk cache without freezing Tk loop
+            app._model_catalog_mem = {
+                "available": True,
+                "source": "disk_cache",
+                "tiers": ["inherit", "pro", "flash", "flash_lite"],
+                "efforts": ["auto", "low", "medium", "high", "xhigh"],
+                "base_models": [
+                    {"id": "claude-opus-5-5", "label": "Claude Opus 5.5", "family": "Claude", "efforts": ["low", "medium", "high"]},
+                ],
+                "exact_models": [
+                    {"id": "claude-opus-5-5-high", "label": "Claude Opus 5.5 (High)", "base_id": "claude-opus-5-5", "effort": "high", "family": "Claude"},
+                ],
+            }
+            t0 = time.monotonic()
+            picker = app._open_council_model_picker()
+            self.assertLess(time.monotonic() - t0, 1.0)
+            picker.destroy()
+
+            app.var_council_model.set("claude-opus-5-5")
+            app.var_council_effort.set("high")
+            self.assertTrue(app._has_unsaved_edits())
+            self.assertTrue(app.save_current(play_portrait=False))
+            self.assertFalse(app._has_unsaved_edits())
+
+            reloaded = self.store.get_persona("helena")
+            self.assertEqual(reloaded["specialty"], "스펙 검증·벤치마크")
+            self.assertEqual(reloaded["council_model"], "claude-opus-5-5")
+            self.assertEqual(reloaded["council_effort"], "high")
+        finally:
+            root.destroy()
+
+    def test_agents_md_override_guard_and_preinvocation_switch_hook(self) -> None:
+        import subprocess
+
+        self.store.save_persona(
+            persona_id="nova",
+            display_name="노바",
+            l0_summary="아키텍처 담당 노바",
+            prompt="# Role: Nova Core",
+            addons={"antigravity": "# Custom Antigravity Memory Rule\n- keep brief"},
+        )
+        self.store.save_persona(
+            persona_id="echo",
+            display_name="에코",
+            l0_summary="QA 담당 에코",
+            prompt="# Role: Echo Core",
+        )
+        plugins_dir = self.root / "agy_hooks_plugins"
+        plugins_dir.mkdir(parents=True, exist_ok=True)
+        cfg = {"plugins_dir": str(plugins_dir), "slot_plugin": "Persona-Studio"}
+        agy = AntigravityAddon()
+
+        # 1. Override guard is injected into both custom-addon and default-addon AGENTS.md without duplication
+        self.store.set_default_persona("nova")
+        r1 = agy.sync(store=self.store, addon_cfg=cfg, db_path=self.db_path, legacy_json_path=self.legacy_json)
+        self.assertTrue(r1["ok"])
+        self.assertTrue(r1["hooks_bundled"])
+        slot_dir = plugins_dir / "Persona-Studio"
+        agents_text = (slot_dir / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertIn("# Custom Antigravity Memory Rule", agents_text)
+        self.assertEqual(agents_text.count(PERSONA_OVERRIDE_MARKER), 1)
+
+        hooks_json_path = slot_dir / "hooks.json"
+        self.assertTrue(hooks_json_path.is_file())
+        hooks_cfg = json.loads(hooks_json_path.read_text(encoding="utf-8"))
+        self.assertIn(HOOK_NAME, hooks_cfg)
+        pre_cmd = hooks_cfg[HOOK_NAME]["PreInvocation"][0]["command"]
+        self.assertTrue(pre_cmd.endswith("--hook"))
+        hooks_mtime1 = hooks_json_path.stat().st_mtime_ns
+
+        # Hotswapping preserves hooks.json mtime (no unnecessary plugin reload)
+        time.sleep(0.02)
+        self.store.set_default_persona("echo")
+        r2 = agy.sync(store=self.store, addon_cfg=cfg, db_path=self.db_path, legacy_json_path=self.legacy_json)
+        self.assertTrue(r2["ok"])
+        self.assertEqual(hooks_json_path.stat().st_mtime_ns, hooks_mtime1)
+        self.assertEqual(
+            (slot_dir / "rules" / "AGENTS.md").read_text(encoding="utf-8").count(PERSONA_OVERRIDE_MARKER),
+            1,
+        )
+
+        # Standalone export does NOT bundle hot-swap switch hooks
+        exp_dir = self.root / "standalone_no_hooks"
+        exp_res = agy.export_standalone_plugin(self.store, "echo", exp_dir)
+        self.assertFalse(exp_res["hooks_bundled"])
+        self.assertFalse((exp_dir / "persona-echo" / "hooks.json").exists())
+
+        # 2. SessionStart + PreInvocation hook lifecycle & guards
+        self.store.set_default_persona("nova")
+        art_dir = self.root / "conv_art_1"
+        conv_id = "conv-switch-test-1"
+
+        # SessionStart records initial persona silently
+        out_start = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "SessionStart",
+                "conversationId": conv_id,
+                "artifactDirectoryPath": str(art_dir),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertEqual(out_start, {})
+
+        # Same persona at turn start -> silent
+        out_same = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_id,
+                "invocationNum": 0,
+                "initialNumSteps": 2,
+                "lastUserInput": "안녕",
+                "artifactDirectoryPath": str(art_dir),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertEqual(out_same, {})
+
+        # Mid-conversation hot-swap nova -> echo
+        self.store.set_default_persona("echo")
+
+        # Debounce: invocationNum > 0 is silent and does not consume the switch notification
+        out_mid_turn = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_id,
+                "invocationNum": 2,
+                "initialNumSteps": 6,
+                "lastUserInput": "계속해",
+                "artifactDirectoryPath": str(art_dir),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertEqual(out_mid_turn, {})
+
+        # Override guard: delegated / council prompt is silent and does not consume state
+        out_override = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_id,
+                "invocationNum": 0,
+                "initialNumSteps": 6,
+                "lastUserInput": f"{PERSONA_OVERRIDE_MARKER} persona=nova 원탁 의견 제출",
+                "artifactDirectoryPath": str(art_dir),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertEqual(out_override, {})
+
+        # Normal user turn after switch -> injects one-shot protojson systemMessage
+        out_switch = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_id,
+                "invocationNum": 0,
+                "initialNumSteps": 6,
+                "lastUserInput": "이제 에코가 대답해줘",
+                "artifactDirectoryPath": str(art_dir),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertEqual(set(out_switch.keys()), {"injectSteps", "terminationBehavior"})
+        self.assertEqual(out_switch["terminationBehavior"], "")
+        sys_msg = out_switch["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("노바(nova) -> 에코(echo)", sys_msg)
+        self.assertIn('persona="echo"', sys_msg)
+        self.assertIn("QA 담당 에코", sys_msg)
+
+        # Next turn on echo -> silent (idempotent, no duplicate injection)
+        out_after = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_id,
+                "invocationNum": 0,
+                "initialNumSteps": 8,
+                "lastUserInput": "고마워",
+                "artifactDirectoryPath": str(art_dir),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertEqual(out_after, {})
+
+        # 3. Pre-existing long conversation (no hook state yet) catches switch via last_switch vs transcript start
+        legacy_transcript = self.root / "legacy_transcript.jsonl"
+        legacy_transcript.write_text(
+            json.dumps({"step_index": 0, "created_at": "2020-01-01T00:00:00Z"}) + "\n",
+            encoding="utf-8",
+        )
+        legacy_art = self.root / "conv_art_legacy"
+        out_legacy = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-legacy-1",
+                "invocationNum": 0,
+                "initialNumSteps": 10,
+                "transcriptPath": str(legacy_transcript),
+                "lastUserInput": "전환됐나?",
+                "artifactDirectoryPath": str(legacy_art),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertIn("injectSteps", out_legacy)
+        self.assertIn("노바(nova) -> 에코(echo)", out_legacy["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Fresh conversation (initialNumSteps <= 2) must NEVER inject even right after a switch
+        fresh_art = self.root / "conv_art_fresh"
+        out_fresh = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-fresh-1",
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "transcriptPath": str(legacy_transcript),
+                "lastUserInput": "새 채팅 시작",
+                "artifactDirectoryPath": str(fresh_art),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertEqual(out_fresh, {})
+
+        # 4. End-to-end subprocess stdin/stdout smoke check via hook CLI script
+        hook_script = ROOT_DIR / "addons" / "antigravity" / "persona_switch_hook.py"
+        self.store.set_default_persona("nova")
+        proc = subprocess.run(
+            [sys.executable, str(hook_script), "--personas-dir", str(self.personas_dir), "--hook"],
+            input=json.dumps(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": conv_id,
+                    "invocationNum": 0,
+                    "initialNumSteps": 10,
+                    "lastUserInput": "노바로 복귀",
+                    "artifactDirectoryPath": str(art_dir),
+                }
+            ),
+            text=True,
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        cli_out = json.loads(proc.stdout)
+        self.assertIn("에코(echo) -> 노바(nova)", cli_out["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+    def test_stage_council_remote_hook_trigger_and_guards(self) -> None:
+        from addons.antigravity import persona_switch_hook
+
+        self.store.save_persona(persona_id="nova", display_name="노바", prompt="# Role: Nova")
+        self.store.save_persona(persona_id="echo", display_name="에코", prompt="# Role: Echo")
+        self.store.save_persona(persona_id="vega", display_name="베가", prompt="# Role: Vega")
+        self.store.set_default_persona("nova")
+
+        conv_id = "conv-council-remote-1"
+        art_dir = self.root / "conv_art_council"
+        persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "SessionStart",
+                "conversationId": conv_id,
+                "artifactDirectoryPath": str(art_dir),
+            },
+            personas_dir=self.personas_dir,
+        )
+
+        # Council OFF -> silent
+        self.assertEqual(
+            persona_switch_hook.handle_hook_event(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": conv_id,
+                    "invocationNum": 0,
+                    "lastUserInput": "이 구조 리뷰해줘",
+                    "artifactDirectoryPath": str(art_dir),
+                },
+                personas_dir=self.personas_dir,
+            ),
+            {},
+        )
+
+        # Turn Council ON for nova + echo, 2R
+        prefs = self.store.set_council_prefs(enabled=True, personas=["nova", "echo"], rounds=2)
+        self.assertTrue(prefs["enabled"])
+        self.assertEqual(prefs["personas"], ["nova", "echo"])
+        self.assertEqual(prefs["rounds"], 2)
+
+        out_on = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_id,
+                "invocationNum": 0,
+                "lastUserInput": "캐시 아키텍처 장단점 검토해줘",
+                "artifactDirectoryPath": str(art_dir),
+            },
+            personas_dir=self.personas_dir,
+        )
+        msg_on = out_on["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[LOCI_COUNCIL_MODE: ON]", msg_on)
+        self.assertIn("persona_council.py", msg_on)
+        self.assertIn('"personas": ["nova", "echo"]', msg_on)
+        self.assertIn('"rounds": 2', msg_on)
+
+        # Guards: invocationNum > 0, [LOCI_PERSONA_OVERRIDE], and slash commands stay silent
+        for bad_payload in [
+            {"invocationNum": 1, "lastUserInput": "후속 툴 호출"},
+            {"invocationNum": 0, "lastUserInput": "[LOCI_PERSONA_OVERRIDE] persona=echo"},
+            {"invocationNum": 0, "lastUserInput": "/compact"},
+        ]:
+            ev = {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_id,
+                "artifactDirectoryPath": str(art_dir),
+                **bad_payload,
+            }
+            self.assertEqual(persona_switch_hook.handle_hook_event(ev, personas_dir=self.personas_dir), {})
+
+        # Background wakeup guard: transcript ending on PLANNER_RESPONSE (not fresh USER_INPUT) must stay silent
+        tx_path = self.root / "council_wakeup_tx.jsonl"
+        tx_path.write_text(
+            json.dumps({"step_index": 10, "type": "USER_INPUT", "content": "안건"}) + "\n",
+            encoding="utf-8",
+        )
+        out_fresh_tx = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_id,
+                "invocationNum": 0,
+                "lastUserInput": "안건",
+                "transcriptPath": str(tx_path),
+                "artifactDirectoryPath": str(art_dir),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertIn("[LOCI_COUNCIL_MODE: ON]", out_fresh_tx["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Same user_step or wakeup after PLANNER_RESPONSE -> silent
+        with tx_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 11, "type": "PLANNER_RESPONSE", "content": "실행 중"}) + "\n")
+        self.assertEqual(
+            persona_switch_hook.handle_hook_event(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": conv_id,
+                    "invocationNum": 0,
+                    "lastUserInput": "안건",
+                    "transcriptPath": str(tx_path),
+                    "artifactDirectoryPath": str(art_dir),
+                },
+                personas_dir=self.personas_dir,
+            ),
+            {},
+        )
+
+        # Fresh USER_INPUT step with identical text re-triggers cleanly
+        with tx_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 12, "type": "USER_INPUT", "content": "안건"}) + "\n")
+        out_next_tx = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_id,
+                "invocationNum": 0,
+                "lastUserInput": "안건",
+                "transcriptPath": str(tx_path),
+                "artifactDirectoryPath": str(art_dir),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertIn("[LOCI_COUNCIL_MODE: ON]", out_next_tx["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Combined persona switch + council ON merges cleanly into one systemMessage
+        self.store.set_default_persona("echo")
+        out_both = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_id,
+                "invocationNum": 0,
+                "lastUserInput": "전환 후 원탁 진행",
+                "artifactDirectoryPath": str(art_dir),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertEqual(len(out_both["injectSteps"]), 1)
+        both_msg = out_both["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[LOCI_PERSONA_SWITCH: 노바(nova) -> 에코(echo)]", both_msg)
+        self.assertIn("[LOCI_COUNCIL_MODE: ON]", both_msg)
+
+        # Turning Council OFF immediately restores 1-on-1 silence (still on echo)
+        self.store.set_council_prefs(enabled=False)
+        self.assertEqual(
+            persona_switch_hook.handle_hook_event(
+                {
+                    "hookEventName": "PreInvocation",
+                    "conversationId": conv_id,
+                    "invocationNum": 0,
+                    "lastUserInput": "다시 1대1 대화",
+                    "artifactDirectoryPath": str(art_dir),
+                },
+                personas_dir=self.personas_dir,
+            ),
+            {},
+        )
+
+        # Deleting a selected persona prunes it cleanly from config.json -> council.personas
+        self.store.delete_persona("echo")
+        self.assertEqual(self.store.get_council_prefs()["personas"], ["nova"])
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ import ctypes
 import os
 import subprocess
 import sys
+import threading
 import tkinter as tk
 import tkinter.font as tkfont
 from pathlib import Path
@@ -44,6 +45,8 @@ from adapters.studio_system import (
 from loci import (
     AddonPlugin,
     DEFAULT_ADDONS_DIR,
+    DEFAULT_COUNCIL_EFFORT,
+    DEFAULT_COUNCIL_MODEL,
     DEFAULT_DB_PATH,
     DEFAULT_PERSONAS_DIR,
     FieldSpec,
@@ -52,7 +55,17 @@ from loci import (
     PersonaStore,
     PersonaSyncEngine,
     PersonaVisualStore,
+    RemoteGatewayStore,
+    VALID_COUNCIL_EFFORTS,
+    VALID_COUNCIL_MODELS,
+    VALID_COUNCIL_TIERS,
+    discover_available_models,
+    is_council_tier,
+    load_cached_model_catalog,
+    normalize_council_effort,
+    normalize_council_model,
     slugify_persona_id,
+    split_model_effort_suffix,
 )
 
 
@@ -361,6 +374,65 @@ class VoltToggle(tk.Frame):
         self.box.create_polygon(pts, smooth=True, fill=fill, outline=outline, width=1)
         if checked:
             self.box.create_line(4, 8, 7, 11, 12, 5, fill=VoltTheme.ON_PRIMARY, width=2, capstyle=tk.ROUND, joinstyle=tk.ROUND)
+
+
+class VoltSegmentedControl(tk.Frame):
+    """Voltagent dark hairline segmented selector bound to a tk.StringVar."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        options: Sequence[Tuple[str, str]],
+        variable: tk.StringVar,
+        font: tuple,
+        bg: str = VoltTheme.CANVAS,
+        padx: int = 10,
+        pady: int = 5,
+        gap: int = 6,
+    ) -> None:
+        super().__init__(parent, bg=bg)
+        self._var = variable
+        self._bg = bg
+        self._items: Dict[str, Tuple[tk.Frame, tk.Label]] = {}
+
+        for idx, (value, label) in enumerate(options):
+            cell = tk.Frame(
+                self,
+                bg=VoltTheme.CANVAS_SOFT,
+                highlightbackground=VoltTheme.HAIRLINE,
+                highlightthickness=1,
+                padx=padx,
+                pady=pady,
+                cursor="hand2",
+            )
+            cell.pack(side=tk.LEFT, padx=(0 if idx == 0 else gap, 0))
+            lbl = tk.Label(
+                cell,
+                text=label,
+                bg=VoltTheme.CANVAS_SOFT,
+                fg=VoltTheme.BODY,
+                font=font,
+                cursor="hand2",
+            )
+            lbl.pack()
+            for w in (cell, lbl):
+                w.bind("<Button-1>", lambda _e, v=value: self._var.set(v))
+            self._items[value] = (cell, lbl)
+
+        self._var.trace_add("write", lambda *_: self._refresh())
+        self._refresh()
+
+    def _refresh(self) -> None:
+        cur = self._var.get().strip()
+        for value, (cell, lbl) in self._items.items():
+            active = value == cur
+            if active:
+                cell.configure(bg="#112922", highlightbackground=VoltTheme.PRIMARY)
+                lbl.configure(bg="#112922", fg=VoltTheme.PRIMARY)
+            else:
+                cell.configure(bg=VoltTheme.CANVAS_SOFT, highlightbackground=VoltTheme.HAIRLINE)
+                lbl.configure(bg=VoltTheme.CANVAS_SOFT, fg=VoltTheme.BODY)
 
 
 class VoltPortraitCard(tk.Frame):
@@ -773,6 +845,7 @@ class PersonaStudioApp:
         self.store.ensure_initialized()
         self.visuals = PersonaVisualStore(self.store)
         self.moods = PersonaMoodStore(self.db_path.parent / "persona_mood.json")
+        self.remote_gw = RemoteGatewayStore(self.db_path.parent / "remote_gateway.json")
         self.engine = PersonaSyncEngine(
             personas_dir=personas_dir,
             db_path=db_path,
@@ -798,8 +871,13 @@ class PersonaStudioApp:
         self._minimize_scheduled: bool = False
         self._pending_reload_id: Optional[str] = None
         self._external_poll_id: Optional[str] = None
+        self._catalog_warm_after_id: Optional[str] = None
         self._last_external_sig: Tuple[int, int, int] = (0, 0, 0)
         self._last_observed_default: str = ""
+        self._loaded_editor_snapshot: Optional[Tuple[Any, ...]] = None
+        self._model_catalog_cache_path: Path = self.db_path.parent / ".agy_models_cache.json"
+        self._model_catalog_mem: Optional[Dict[str, Any]] = None
+        self._syncing_council_fields: bool = False
 
         # Stage Visuals tab bindings (SSOT managed by PersonaVisualStore)
         self.var_live2d_path = tk.StringVar()
@@ -808,6 +886,12 @@ class PersonaStudioApp:
         self.var_puppet_meta = tk.StringVar(value="2.5D 퍼펫 미생성")
         self.var_live_mood = tk.StringVar(value="LIVE MOOD: default (대기)")
         self.visual_mode_pill: Optional[VoltPill] = None
+        self.var_remote_enabled = tk.BooleanVar(value=False)
+        self.var_remote_allow_chat = tk.BooleanVar(value=True)
+        self.var_remote_host = tk.StringVar(value="127.0.0.1")
+        self.var_remote_port = tk.StringVar(value="8766")
+        self.var_remote_model = tk.StringVar(value="pro")
+        self.var_remote_status = tk.StringVar(value="원격 게이트웨이 비활성 (LAN/VPN · 터널 준비)")
 
         # Dynamic addon bindings
         self.addon_field_specs: List[Tuple[AddonPlugin, FieldSpec]] = []
@@ -855,6 +939,8 @@ class PersonaStudioApp:
                 self._update_tray_tooltip()
             if self.portrait_card is not None:
                 self.root.after(140, lambda: self._play_portrait(restart=True))
+            if self.addons:
+                self._catalog_warm_after_id = self.root.after(700, self._warm_model_catalog_async)
 
     def _play_portrait(self, *, restart: bool = True) -> None:
         if self.portrait_card is not None:
@@ -1517,6 +1603,95 @@ class PersonaStudioApp:
         card_top.columnconfigure(1, weight=1)
         card_top.columnconfigure(3, weight=1)
 
+        # Card 1B: Persona Council Role, Exact Model & Reasoning Effort
+        card_council = tk.Frame(
+            page,
+            bg=VoltTheme.CANVAS,
+            highlightbackground=VoltTheme.HAIRLINE,
+            highlightthickness=1,
+            padx=20,
+            pady=12,
+        )
+        card_council.pack(fill=tk.X, pady=(0, 12))
+
+        council_hdr = tk.Frame(card_council, bg=VoltTheme.CANVAS)
+        council_hdr.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(
+            council_hdr,
+            text="P E R S O N A   C O U N C I L",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.MUTE,
+            font=self.f_eyebrow,
+        ).pack(side=tk.LEFT)
+        self.var_council_route_hint = tk.StringVar(value="엔진: run_workflow (네이티브 티어)")
+        self.lbl_council_route = tk.Label(
+            council_hdr,
+            textvariable=self.var_council_route_hint,
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.PRIMARY_SOFT,
+            font=self.f_mono_sm,
+        )
+        self.lbl_council_route.pack(side=tk.RIGHT)
+
+        self.var_specialty = tk.StringVar()
+        self.var_council_model = tk.StringVar(value=DEFAULT_COUNCIL_MODEL)
+        self.var_council_effort = tk.StringVar(value=DEFAULT_COUNCIL_EFFORT)
+
+        spec_row = tk.Frame(card_council, bg=VoltTheme.CANVAS)
+        spec_row.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(spec_row, text="담당 분야", bg=VoltTheme.CANVAS, fg=VoltTheme.BODY, font=self.f_sm, width=8, anchor="w").pack(
+            side=tk.LEFT, padx=(0, 8)
+        )
+        self._make_input_frame(spec_row, self.var_specialty).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        model_row = tk.Frame(card_council, bg=VoltTheme.CANVAS)
+        model_row.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(model_row, text="모델 지정", bg=VoltTheme.CANVAS, fg=VoltTheme.BODY, font=self.f_sm, width=8, anchor="w").pack(
+            side=tk.LEFT, padx=(0, 8)
+        )
+        self._make_input_frame(model_row, self.var_council_model, mono=True).pack(
+            side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8)
+        )
+        VoltButton(
+            model_row,
+            text="모델 목록 선택",
+            command=self._open_council_model_picker,
+            variant="outline",
+            font=self.f_sm_bold,
+            padx=12,
+            pady=5,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        VoltButton(
+            model_row,
+            text="inherit",
+            command=lambda: (self.var_council_model.set("inherit"), self.var_council_effort.set("auto")),
+            variant="ghost",
+            font=self.f_mono_sm,
+            padx=8,
+            pady=5,
+        ).pack(side=tk.LEFT)
+
+        effort_row = tk.Frame(card_council, bg=VoltTheme.CANVAS)
+        effort_row.pack(fill=tk.X)
+        tk.Label(effort_row, text="사고 수준", bg=VoltTheme.CANVAS, fg=VoltTheme.BODY, font=self.f_sm, width=8, anchor="w").pack(
+            side=tk.LEFT, padx=(0, 8)
+        )
+        self.council_effort_selector = VoltSegmentedControl(
+            effort_row,
+            options=[(e, e) for e in VALID_COUNCIL_EFFORTS],
+            variable=self.var_council_effort,
+            font=self.f_mono_sm,
+            bg=VoltTheme.CANVAS,
+            padx=8,
+            pady=4,
+            gap=5,
+        )
+        self.council_effort_selector.pack(side=tk.LEFT)
+
+        self.var_council_model.trace_add("write", lambda *_: self._on_council_model_changed())
+        self.var_council_effort.trace_add("write", lambda *_: self._on_council_effort_changed())
+        self._refresh_council_route_hint()
+
         # Card 2: Dynamic Sync Addons
         card_sync = tk.Frame(
             page,
@@ -1597,9 +1772,439 @@ class PersonaStudioApp:
         )
         self.l0_counter.pack(side=tk.RIGHT)
 
-        self.txt_l0 = self._make_code_editor(card_l0, height=5, font=self.f_body)
+        self.txt_l0 = self._make_code_editor(card_l0, height=4, font=self.f_body)
         self.txt_l0.bind("<KeyRelease>", self._update_counters)
         return page
+
+    def _warm_model_catalog_async(self) -> None:
+        self._catalog_warm_after_id = None
+        if self._quitting:
+            return
+        disk = load_cached_model_catalog(self._model_catalog_cache_path)
+        if disk is not None:
+            self._model_catalog_mem = disk
+
+        def _bg() -> None:
+            try:
+                cat = discover_available_models(force=False, cache_path=self._model_catalog_cache_path)
+                if cat.get("available"):
+                    self._model_catalog_mem = cat
+            except Exception:
+                pass
+
+        threading.Thread(target=_bg, daemon=True).start()
+
+    def _on_council_model_changed(self) -> None:
+        if self._syncing_council_fields:
+            return
+        self._refresh_council_route_hint()
+
+    def _on_council_effort_changed(self) -> None:
+        if self._syncing_council_fields:
+            return
+        raw_e = self.var_council_effort.get().strip().lower() or DEFAULT_COUNCIL_EFFORT
+        raw_m = self.var_council_model.get().strip().lower()
+        # Strip embedded effort suffix from model ID whenever an explicit effort button is chosen
+        if raw_e != DEFAULT_COUNCIL_EFFORT and raw_m:
+            base, embedded = split_model_effort_suffix(raw_m)
+            if embedded and base != raw_m:
+                self._syncing_council_fields = True
+                try:
+                    self.var_council_model.set(base)
+                finally:
+                    self._syncing_council_fields = False
+        self._refresh_council_route_hint()
+
+    def _refresh_council_route_hint(self) -> None:
+        raw_m = self.var_council_model.get().strip().lower() or DEFAULT_COUNCIL_MODEL
+        raw_e = self.var_council_effort.get().strip().lower() or DEFAULT_COUNCIL_EFFORT
+        if is_council_tier(raw_m) and raw_e == DEFAULT_COUNCIL_EFFORT:
+            self.var_council_route_hint.set(f"엔진: run_workflow (티어={raw_m})")
+            if hasattr(self, "lbl_council_route"):
+                self.lbl_council_route.configure(fg=VoltTheme.MUTE)
+            return
+        base, embedded = split_model_effort_suffix(raw_m)
+        if embedded and raw_e == DEFAULT_COUNCIL_EFFORT:
+            desc = f"{base} · 내장={embedded}"
+        elif embedded and raw_e != DEFAULT_COUNCIL_EFFORT:
+            desc = f"{base} · effort={raw_e}"
+        elif raw_e != DEFAULT_COUNCIL_EFFORT:
+            desc = f"{raw_m} · effort={raw_e}"
+        else:
+            desc = raw_m
+        self.var_council_route_hint.set(f"엔진: agy CLI 정밀 ({desc})")
+        if hasattr(self, "lbl_council_route"):
+            self.lbl_council_route.configure(fg=VoltTheme.PRIMARY_SOFT)
+
+    def _open_council_model_picker(self) -> tk.Toplevel:
+        win, body = self._create_volt_dialog("원탁 회의 모델 · 사고 수준 선택", 660, 560, accent=VoltTheme.PRIMARY)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.grab_set()
+
+        hdr = tk.Frame(body, bg=VoltTheme.CANVAS)
+        hdr.pack(fill=tk.X)
+        left_h = tk.Frame(hdr, bg=VoltTheme.CANVAS)
+        left_h.pack(side=tk.LEFT)
+        tk.Label(
+            left_h,
+            text="C O U N C I L   M O D E L   C A T A L O G",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.PRIMARY,
+            font=self.f_eyebrow,
+        ).pack(anchor="w")
+        tk.Label(
+            left_h,
+            text="페르소나 원탁 모델 · 사고 수준 선택",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.INK_STRONG,
+            font=self.f_section,
+        ).pack(anchor="w", pady=(3, 0))
+
+        status_var = tk.StringVar(value="목록 준비 중...")
+        filter_var = tk.StringVar(value="all")
+        state: Dict[str, Any] = {"data": None, "loading": False}
+
+        list_wrap = tk.Frame(
+            body,
+            bg=VoltTheme.CANVAS,
+            highlightbackground=VoltTheme.HAIRLINE,
+            highlightthickness=1,
+        )
+
+        canvas = tk.Canvas(list_wrap, bg=VoltTheme.CANVAS, highlightthickness=0, bd=0)
+        scroll = tk.Scrollbar(list_wrap, orient=tk.VERTICAL, command=canvas.yview)
+        inner = tk.Frame(canvas, bg=VoltTheme.CANVAS, padx=10, pady=8)
+        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
+        win_item = canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfigure(win_item, width=e.width))
+        canvas.configure(yscrollcommand=scroll.set)
+
+        def _on_wheel(ev: tk.Event) -> None:
+            if not canvas.winfo_exists():
+                return
+            delta = -1 if int(getattr(ev, "delta", 0)) > 0 else 1
+            canvas.yview_scroll(delta * 2, "units")
+
+        win.bind("<MouseWheel>", _on_wheel)
+
+        def _pick(model_id: str, effort: Optional[str] = None) -> None:
+            base, embedded = split_model_effort_suffix(model_id)
+            chosen_model = base if embedded else model_id
+            chosen_effort = effort if effort is not None else (embedded or None)
+            self._syncing_council_fields = True
+            try:
+                self.var_council_model.set(chosen_model)
+                if chosen_effort is not None:
+                    self.var_council_effort.set(chosen_effort)
+            finally:
+                self._syncing_council_fields = False
+            self._refresh_council_route_hint()
+            win.destroy()
+
+        def _render_rows() -> None:
+            if not win.winfo_exists() or not inner.winfo_exists():
+                return
+            for ch in inner.winfo_children():
+                ch.destroy()
+            cat = state.get("data") or {}
+            flt = filter_var.get()
+            cur_raw_m = self.var_council_model.get().strip().lower()
+            cur_base_m, cur_emb_e = split_model_effort_suffix(cur_raw_m)
+            cur_eff = self.var_council_effort.get().strip().lower() or DEFAULT_COUNCIL_EFFORT
+            effective_eff = cur_eff if cur_eff != DEFAULT_COUNCIL_EFFORT else cur_emb_e
+
+            def _add_section(title: str) -> None:
+                tk.Label(
+                    inner,
+                    text=title,
+                    bg=VoltTheme.CANVAS,
+                    fg=VoltTheme.MUTE,
+                    font=self.f_eyebrow,
+                    anchor="w",
+                ).pack(fill=tk.X, pady=(8, 4))
+
+            if flt in ("all", "tier"):
+                _add_section("NATIVE WORKFLOW TIERS (run_workflow 기본 · 즉시 실행)")
+                tier_desc = {
+                    "inherit": "현재 채팅 세션 모델 그대로 상속",
+                    "pro": "고성능 추론 티어",
+                    "flash": "빠른 병렬 토론용 경량 티어",
+                    "flash_lite": "초경량 고속 티어",
+                }
+                for t in VALID_COUNCIL_TIERS:
+                    active = cur_raw_m == t and cur_eff == DEFAULT_COUNCIL_EFFORT
+                    bg = "#112922" if active else VoltTheme.CANVAS_SOFT
+                    bd = VoltTheme.PRIMARY if active else VoltTheme.HAIRLINE
+                    row = tk.Frame(
+                        inner,
+                        bg=bg,
+                        highlightbackground=bd,
+                        highlightthickness=1,
+                        padx=12,
+                        pady=7,
+                        cursor="hand2",
+                    )
+                    row.pack(fill=tk.X, pady=(0, 5))
+                    top = tk.Frame(row, bg=bg)
+                    top.pack(fill=tk.X)
+                    tk.Label(
+                        top,
+                        text=f"Tier · {t}",
+                        bg=bg,
+                        fg=VoltTheme.PRIMARY if active else VoltTheme.INK_STRONG,
+                        font=self.f_body_bold,
+                        anchor="w",
+                    ).pack(side=tk.LEFT)
+                    tk.Label(
+                        top,
+                        text=t,
+                        bg=bg,
+                        fg=VoltTheme.PRIMARY_SOFT if active else VoltTheme.MUTE,
+                        font=self.f_mono_sm,
+                        anchor="e",
+                    ).pack(side=tk.RIGHT)
+                    tk.Label(
+                        row,
+                        text=tier_desc.get(t, ""),
+                        bg=bg,
+                        fg=VoltTheme.BODY,
+                        font=self.f_sm,
+                        anchor="w",
+                    ).pack(fill=tk.X, pady=(2, 0))
+
+                    def _bind_tier(widget: tk.Misc, target_t: str = t) -> None:
+                        widget.bind("<Button-1>", lambda _e: _pick(target_t, "auto"))
+                        for c in widget.winfo_children():
+                            _bind_tier(c, target_t)
+
+                    _bind_tier(row)
+
+            base_models = cat.get("base_models") or []
+            filtered_bases = [
+                bm for bm in base_models
+                if flt == "all" or flt == str(bm.get("family") or "").lower()
+            ]
+            if flt != "tier":
+                if filtered_bases:
+                    _add_section("EXACT MODELS (모델 + 사고 수준 분리 조합 · 충돌 없음)")
+                    for bm in filtered_bases:
+                        bid = bm["id"]
+                        efforts = list(bm.get("efforts") or [])
+                        active_model = (cur_base_m == bid or cur_raw_m == bid)
+                        bg = "#112922" if active_model else VoltTheme.CANVAS_SOFT
+                        bd = VoltTheme.PRIMARY if active_model else VoltTheme.HAIRLINE
+                        card = tk.Frame(
+                            inner,
+                            bg=bg,
+                            highlightbackground=bd,
+                            highlightthickness=1,
+                            padx=12,
+                            pady=8,
+                            cursor="hand2",
+                        )
+                        card.pack(fill=tk.X, pady=(0, 6))
+
+                        top = tk.Frame(card, bg=bg)
+                        top.pack(fill=tk.X)
+                        tk.Label(
+                            top,
+                            text=f"{bm['label']}  [{bm['family']}]",
+                            bg=bg,
+                            fg=VoltTheme.PRIMARY if active_model else VoltTheme.INK_STRONG,
+                            font=self.f_body_bold,
+                            anchor="w",
+                        ).pack(side=tk.LEFT)
+                        tk.Label(
+                            top,
+                            text=bid,
+                            bg=bg,
+                            fg=VoltTheme.PRIMARY_SOFT if active_model else VoltTheme.MUTE,
+                            font=self.f_mono_sm,
+                            anchor="e",
+                        ).pack(side=tk.RIGHT)
+
+                        default_eff_for_card = (
+                            effective_eff if (efforts and effective_eff in efforts) else ("auto" if not efforts else None)
+                        )
+
+                        def _bind_card_head(widget: tk.Misc, target_b: str = bid, target_e: Optional[str] = default_eff_for_card) -> None:
+                            widget.bind("<Button-1>", lambda _e: _pick(target_b, target_e))
+                            for c in widget.winfo_children():
+                                _bind_card_head(c, target_b, target_e)
+
+                        _bind_card_head(top)
+                        card.bind("<Button-1>", lambda _e, tb=bid, te=default_eff_for_card: _pick(tb, te))
+
+                        if efforts:
+                            pill_row = tk.Frame(card, bg=bg)
+                            pill_row.pack(fill=tk.X, pady=(6, 0))
+                            tk.Label(
+                                pill_row,
+                                text="사고 수준 원클릭:",
+                                bg=bg,
+                                fg=VoltTheme.MUTE,
+                                font=self.f_sm,
+                            ).pack(side=tk.LEFT, padx=(0, 8))
+                            for eff in efforts:
+                                eff_active = active_model and effective_eff == eff
+                                p_bg = VoltTheme.PRIMARY if eff_active else VoltTheme.CANVAS
+                                p_fg = VoltTheme.ON_PRIMARY if eff_active else VoltTheme.INK
+                                p_bd = VoltTheme.PRIMARY if eff_active else VoltTheme.HAIRLINE_HOVER
+                                pill = tk.Frame(
+                                    pill_row,
+                                    bg=p_bg,
+                                    highlightbackground=p_bd,
+                                    highlightthickness=1,
+                                    padx=9,
+                                    pady=2,
+                                    cursor="hand2",
+                                )
+                                pill.pack(side=tk.LEFT, padx=(0, 6))
+                                plbl = tk.Label(
+                                    pill,
+                                    text=eff,
+                                    bg=p_bg,
+                                    fg=p_fg,
+                                    font=self.f_mono_sm,
+                                    cursor="hand2",
+                                )
+                                plbl.pack()
+                                for pw in (pill, plbl):
+                                    pw.bind("<Button-1>", lambda _e, tb=bid, te=eff: _pick(tb, te))
+                        else:
+                            sub = tk.Label(
+                                card,
+                                text="고정형 모델 (클릭 시 모델 단독 지정 · 사고 수준 auto)",
+                                bg=bg,
+                                fg=VoltTheme.MUTE,
+                                font=self.f_sm,
+                                anchor="w",
+                            )
+                            sub.pack(fill=tk.X, pady=(3, 0))
+                            sub.bind("<Button-1>", lambda _e, tb=bid: _pick(tb, "auto"))
+                elif state.get("loading"):
+                    _add_section("EXACT MODELS (agy CLI 조회 중)")
+                    loading_card = tk.Frame(
+                        inner,
+                        bg=VoltTheme.CANVAS_SOFT,
+                        highlightbackground=VoltTheme.HAIRLINE,
+                        highlightthickness=1,
+                        padx=14,
+                        pady=12,
+                    )
+                    loading_card.pack(fill=tk.X, pady=(0, 6))
+                    tk.Label(
+                        loading_card,
+                        text="백그라운드에서 사용 가능한 정밀 모델 목록을 불러오는 중입니다...",
+                        bg=VoltTheme.CANVAS_SOFT,
+                        fg=VoltTheme.PRIMARY_SOFT,
+                        font=self.f_sm,
+                        anchor="w",
+                    ).pack(fill=tk.X)
+
+        def _fetch_async(*, force: bool = False) -> None:
+            if state.get("loading"):
+                return
+            state["loading"] = True
+            has_existing = bool((state.get("data") or {}).get("base_models"))
+            if has_existing:
+                status_var.set("캐시된 모델 표시 중 · 백그라운드에서 최신 목록 확인 중...")
+            else:
+                status_var.set("agy CLI에서 정밀 모델 목록 조회 중... (창은 즉시 조작 가능)")
+                _render_rows()
+
+            def _worker() -> None:
+                cat = discover_available_models(force=force, cache_path=self._model_catalog_cache_path)
+                if cat.get("available"):
+                    self._model_catalog_mem = cat
+
+                def _apply() -> None:
+                    state["loading"] = False
+                    if not win.winfo_exists():
+                        return
+                    state["data"] = cat
+                    if cat.get("available"):
+                        src_lbl = "캐시" if cat.get("source") == "disk_cache" else "실시간"
+                        status_var.set(
+                            f"agy CLI 연결됨 ({src_lbl}) · 베이스 모델 {len(cat.get('base_models') or [])}종 (변형 {len(cat.get('exact_models') or [])}개)"
+                        )
+                    else:
+                        reason = cat.get("error") or "agy CLI 미감지"
+                        status_var.set(f"오프라인 폴백 ({reason}) — 티어 선택 또는 모델 ID 직접 입력 가능")
+                    _render_rows()
+
+                self._schedule_ui(_apply)
+
+            threading.Thread(target=_worker, daemon=True).start()
+
+        VoltButton(
+            hdr,
+            text="새로고침",
+            command=lambda: _fetch_async(force=True),
+            variant="outline",
+            font=self.f_sm_bold,
+            padx=12,
+            pady=5,
+        ).pack(side=tk.RIGHT, anchor="n", pady=(4, 0))
+
+        DashedDivider(body).pack(fill=tk.X, pady=(10, 10))
+
+        flt_row = tk.Frame(body, bg=VoltTheme.CANVAS)
+        flt_row.pack(fill=tk.X, pady=(0, 8))
+        VoltSegmentedControl(
+            flt_row,
+            options=[
+                ("all", "전체"),
+                ("tier", "티어"),
+                ("gemini", "Gemini"),
+                ("claude", "Claude"),
+                ("orchestrator", "Orchestrator"),
+            ],
+            variable=filter_var,
+            font=self.f_sm_bold,
+            bg=VoltTheme.CANVAS,
+            padx=9,
+            pady=4,
+            gap=5,
+        ).pack(side=tk.LEFT)
+        filter_var.trace_add("write", lambda *_: _render_rows())
+
+        list_wrap.pack(fill=tk.BOTH, expand=True)
+        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        tk.Label(
+            body,
+            textvariable=status_var,
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.MUTE,
+            font=self.f_mono_sm,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(8, 8))
+
+        btn_row = tk.Frame(body, bg=VoltTheme.CANVAS)
+        btn_row.pack(fill=tk.X)
+        VoltButton(btn_row, text="닫기", command=win.destroy, variant="outline", font=self.f_sm_bold, padx=16, pady=6).pack(
+            side=tk.RIGHT
+        )
+
+        # Render cached catalog immediately (0ms UI blocking), then revalidate in background
+        initial_cat = self._model_catalog_mem or load_cached_model_catalog(self._model_catalog_cache_path)
+        if initial_cat and initial_cat.get("base_models"):
+            state["data"] = initial_cat
+            status_var.set(
+                f"캐시 로드됨 · 베이스 모델 {len(initial_cat.get('base_models') or [])}종 (변형 {len(initial_cat.get('exact_models') or [])}개)"
+            )
+            _render_rows()
+        else:
+            _render_rows()
+
+        win.update_idletasks()
+        win.focus_force()
+        # Revalidate asynchronously only when memory cache isn't already fresh
+        if self._model_catalog_mem is None:
+            win.after(10, lambda: _fetch_async(force=False))
+        return win
 
     def _build_prompt_tab(self, parent: tk.Misc) -> tk.Frame:
         page = tk.Frame(parent, bg=VoltTheme.CANVAS)
@@ -1690,10 +2295,10 @@ class PersonaStudioApp:
             bg=VoltTheme.CANVAS,
             highlightbackground=VoltTheme.HAIRLINE,
             highlightthickness=1,
-            padx=20,
-            pady=14,
+            padx=18,
+            pady=10,
         )
-        card_mode.pack(fill=tk.X, pady=(0, 14))
+        card_mode.pack(fill=tk.X, pady=(0, 10))
 
         mode_hdr = tk.Frame(card_mode, bg=VoltTheme.CANVAS)
         mode_hdr.pack(fill=tk.X, pady=(0, 8))
@@ -1761,10 +2366,10 @@ class PersonaStudioApp:
             bg=VoltTheme.CANVAS,
             highlightbackground=VoltTheme.HAIRLINE,
             highlightthickness=1,
-            padx=20,
-            pady=16,
+            padx=18,
+            pady=11,
         )
-        card_l2d.pack(fill=tk.X, pady=(0, 14))
+        card_l2d.pack(fill=tk.X, pady=(0, 10))
 
         tk.Label(
             card_l2d,
@@ -1831,10 +2436,10 @@ class PersonaStudioApp:
             bg=VoltTheme.CANVAS,
             highlightbackground=VoltTheme.HAIRLINE,
             highlightthickness=1,
-            padx=20,
-            pady=16,
+            padx=18,
+            pady=11,
         )
-        card_pup.pack(fill=tk.X)
+        card_pup.pack(fill=tk.X, pady=(0, 10))
 
         tk.Label(
             card_pup,
@@ -1901,6 +2506,105 @@ class PersonaStudioApp:
             font=self.f_sm_bold,
             padx=12,
             pady=6,
+        ).pack(side=tk.RIGHT)
+
+        # Card 4: Mobile Remote Gateway (Fixed Loopback Port for Cloudflare Tunnel + PWA)
+        card_rem = tk.Frame(
+            page,
+            bg=VoltTheme.CANVAS,
+            highlightbackground=VoltTheme.HAIRLINE,
+            highlightthickness=1,
+            padx=18,
+            pady=11,
+        )
+        card_rem.pack(fill=tk.X)
+
+        tk.Label(
+            card_rem,
+            text="M O B I L E   R E M O T E   G A T E W A Y   ( L A N  /  V P N  /  T U N N E L )",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.MUTE,
+            font=self.f_eyebrow,
+        ).pack(anchor="w", pady=(0, 6))
+
+        rem_top = tk.Frame(card_rem, bg=VoltTheme.CANVAS)
+        rem_top.pack(fill=tk.X, pady=(0, 8))
+
+        tk.Checkbutton(
+            rem_top,
+            text="게이트웨이 활성",
+            variable=self.var_remote_enabled,
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.INK,
+            selectcolor=VoltTheme.CANVAS_SOFT,
+            activebackground=VoltTheme.CANVAS,
+            activeforeground=VoltTheme.INK_STRONG,
+            font=self.f_sm_bold,
+        ).pack(side=tk.LEFT, padx=(0, 10))
+
+        tk.Label(rem_top, text="호스트", bg=VoltTheme.CANVAS, fg=VoltTheme.MUTE, font=self.f_sm).pack(
+            side=tk.LEFT, padx=(0, 4)
+        )
+        host_box = self._make_input_frame(rem_top, self.var_remote_host, mono=True)
+        host_box.configure(width=126)
+        host_box.pack(side=tk.LEFT, padx=(0, 10))
+
+        tk.Label(rem_top, text="포트", bg=VoltTheme.CANVAS, fg=VoltTheme.MUTE, font=self.f_sm).pack(
+            side=tk.LEFT, padx=(0, 4)
+        )
+        port_box = self._make_input_frame(rem_top, self.var_remote_port, mono=True)
+        port_box.configure(width=72)
+        port_box.pack(side=tk.LEFT, padx=(0, 10))
+
+        tk.Checkbutton(
+            rem_top,
+            text="원격 새 채팅 허용",
+            variable=self.var_remote_allow_chat,
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.INK,
+            selectcolor=VoltTheme.CANVAS_SOFT,
+            activebackground=VoltTheme.CANVAS,
+            activeforeground=VoltTheme.INK_STRONG,
+            font=self.f_sm,
+        ).pack(side=tk.LEFT)
+
+        rem_bot = tk.Frame(card_rem, bg=VoltTheme.CANVAS)
+        rem_bot.pack(fill=tk.X)
+        tk.Label(
+            rem_bot,
+            textvariable=self.var_remote_status,
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.PRIMARY_SOFT,
+            font=self.f_mono_sm,
+            anchor="w",
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+
+        VoltButton(
+            rem_bot,
+            text="설정 저장",
+            command=self._save_remote_gateway_settings,
+            variant="primary",
+            font=self.f_sm_bold,
+            padx=12,
+            pady=5,
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        VoltButton(
+            rem_bot,
+            text="토큰 재발급",
+            command=self._rotate_remote_token,
+            variant="danger",
+            font=self.f_sm_bold,
+            padx=10,
+            pady=5,
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        VoltButton(
+            rem_bot,
+            text="토큰 복사",
+            command=self._copy_remote_token,
+            variant="outline",
+            font=self.f_sm_bold,
+            padx=10,
+            pady=5,
         ).pack(side=tk.RIGHT)
 
         return page
@@ -1972,6 +2676,74 @@ class PersonaStudioApp:
             self.var_live_mood.set(f"LIVE MOOD: {lm['mood']}{pose_txt}{src_txt}")
         else:
             self.var_live_mood.set("LIVE MOOD: default (대기 · loci_mood로 실시간 연동)")
+
+        self._refresh_remote_gateway_card()
+
+    def _refresh_remote_gateway_card(self) -> None:
+        summary = self.remote_gw.public_summary(include_token=False)
+        self.var_remote_enabled.set(bool(summary["enabled"]))
+        self.var_remote_allow_chat.set(bool(summary["allow_new_chat"]))
+        self.var_remote_host.set(str(summary["host"]))
+        self.var_remote_port.set(str(summary["port"]))
+        self.var_remote_model.set(str(summary["default_model"]))
+        if summary["enabled"]:
+            tok_txt = summary["token_masked"] or "미생성"
+            self.var_remote_status.set(
+                f"ON  ·  {summary['host']}:{summary['port']}  ·  TOKEN {tok_txt}"
+            )
+        else:
+            self.var_remote_status.set(
+                f"OFF  ·  활성화 후 LAN/VPN 또는 터널로 {summary['local_url']} 연결"
+            )
+
+    def _save_remote_gateway_settings(self) -> None:
+        raw_host = self.var_remote_host.get().strip()
+        raw_port = self.var_remote_port.get().strip()
+        try:
+            port = int(raw_port)
+            self.remote_gw.configure(
+                enabled=bool(self.var_remote_enabled.get()),
+                host=raw_host,
+                port=port,
+                allow_new_chat=bool(self.var_remote_allow_chat.get()),
+            )
+        except Exception as exc:
+            self._volt_alert("원격 게이트웨이 설정 오류", str(exc), eyebrow="E R R O R", tone="danger")
+            return
+        self._refresh_remote_gateway_card()
+        summary = self.remote_gw.public_summary(include_token=False)
+        state_lbl = f"ON ({summary['host']}:{summary['port']})" if summary["enabled"] else "OFF"
+        self._set_status(f"REMOTE — 원격 게이트웨이 {state_lbl} 저장 완료 (사이드카 자동 반영)")
+
+    def _copy_remote_token(self) -> None:
+        cfg = self.remote_gw.load()
+        tok = cfg.get("token") or ""
+        if not tok:
+            self._volt_alert(
+                "토큰 없음",
+                "먼저 원격 게이트웨이를 활성화하고 [설정 저장]을 누르거나 [토큰 재발급]을 실행하십시오.",
+                eyebrow="R E M O T E",
+                tone="warn",
+            )
+            return
+        self.root.clipboard_clear()
+        self.root.clipboard_append(tok)
+        self._set_status("REMOTE — 원격 접속 토큰을 클립보드에 복사했습니다.")
+
+    def _rotate_remote_token(self) -> None:
+        if not self._volt_confirm(
+            "원격 토큰 재발급",
+            "새 256비트 원격 토큰을 발급하시겠습니까?\n기존 모바일 세션 쿠키는 즉시 모두 만료됩니다.",
+            eyebrow="S E C U R I T Y",
+            confirm_text="재발급",
+            danger=True,
+        ):
+            return
+        cfg = self.remote_gw.configure(rotate_token=True)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(cfg["token"])
+        self._refresh_remote_gateway_card()
+        self._set_status("REMOTE — 새 토큰 발급 및 클립보드 복사 완료 (기존 세션 만료)")
 
     def _clear_live_mood(self) -> None:
         if not self.current_id:
@@ -2258,6 +3030,14 @@ class PersonaStudioApp:
         self.var_name.set(record["display_name"])
         self.var_aliases.set(", ".join(record.get("aliases") or []))
         self.var_desc.set(record.get("description") or "")
+        self._syncing_council_fields = True
+        try:
+            self.var_specialty.set(record.get("specialty") or "")
+            self.var_council_model.set(normalize_council_model(record.get("council_model"), strict=False))
+            self.var_council_effort.set(normalize_council_effort(record.get("council_effort"), strict=False))
+        finally:
+            self._syncing_council_fields = False
+        self._refresh_council_route_hint()
 
         addon_meta = record.get("addon_meta") or {}
         for addon, spec in self.addon_field_specs:
@@ -2283,6 +3063,7 @@ class PersonaStudioApp:
         self._rebuild_sidebar_rows()
         self._refresh_portrait(record, auto_play=True)
         self._refresh_visuals_tab()
+        self._loaded_editor_snapshot = self._capture_editor_snapshot()
 
     # =====================================================================
     # 5. Commands & Modals
@@ -2318,12 +3099,22 @@ class PersonaStudioApp:
             for aid, editor in self.addon_editors.items()
         }
 
+        try:
+            clean_council_model = normalize_council_model(self.var_council_model.get(), strict=True)
+            clean_council_effort = normalize_council_effort(self.var_council_effort.get(), strict=True)
+        except ValueError as exc:
+            self._volt_alert("원탁 모델 설정 오류", str(exc), eyebrow="V A L I D A T I O N", tone="warn")
+            return False
+
         self.store.save_persona(
             persona_id=self.current_id,
             display_name=name,
             aliases=aliases,
             description=self.var_desc.get().strip(),
             l0_summary=self.txt_l0.get("1.0", tk.END).strip(),
+            specialty=self.var_specialty.get().strip(),
+            council_model=clean_council_model,
+            council_effort=clean_council_effort,
             targets=targets,
             addon_meta=addon_meta_updates if addon_meta_updates else None,
             prompt=self.txt_prompt.get("1.0", tk.END).strip(),
@@ -2331,6 +3122,8 @@ class PersonaStudioApp:
         )
         self.lbl_title.configure(text=name)
         self._rebuild_sidebar_rows()
+        self._loaded_editor_snapshot = self._capture_editor_snapshot()
+        self._sync_external_baseline()
         self._set_status(f"SAVED — personas/{self.current_id}/ 저장 완료")
         if play_portrait:
             self._play_portrait(restart=True)
@@ -2366,7 +3159,14 @@ class PersonaStudioApp:
     def set_current_as_default(self) -> None:
         if not self.current_id:
             return
-        self.store.set_default_persona(self.current_id)
+        if self._hotswap_addons():
+            try:
+                self.engine.switch_persona(self.current_id)
+            except Exception as exc:
+                self._volt_alert("전환 오류", str(exc), eyebrow="E R R O R", tone="danger")
+                return
+        else:
+            self.store.set_default_persona(self.current_id)
         self._sync_external_baseline()
         self._rebuild_sidebar_rows()
         self._update_tray_tooltip()
@@ -2387,8 +3187,15 @@ class PersonaStudioApp:
                 lines.append(f"• {t}: {len(item['exposed_keys'])}개 실시간 직독 연동 중 ({names})")
             elif "synced" in item:
                 names = ", ".join(str(x.get("plugin") or x.get("id") or "") for x in item["synced"]) or "없음"
-                mcp_suffix = " · MCP 자동 번들링 포함" if item.get("mcp_bundled") else ""
-                lines.append(f"• {t}: {len(item['synced'])}개 슬롯 동기화 ({names}{mcp_suffix})")
+                extras: List[str] = []
+                if item.get("mcp_bundled"):
+                    extras.append("MCP")
+                if item.get("hooks_bundled"):
+                    extras.append("전환 훅")
+                if item.get("skills_bundled"):
+                    extras.append("원탁 스킬")
+                extra_suffix = f" · {'+'.join(extras)} 번들링 포함" if extras else ""
+                lines.append(f"• {t}: {len(item['synced'])}개 슬롯 동기화 ({names}{extra_suffix})")
             elif not item.get("ok"):
                 lines.append(f"• {t}: 실패 ({item.get('error')})")
             else:
@@ -2398,10 +3205,14 @@ class PersonaStudioApp:
     def hotswap_current_persona(self) -> None:
         if not self.current_id:
             return
-        if not self.save_current(play_portrait=False):
-            return
+        # Save ONLY when the user actually edited fields in Studio; never overwrite newer external files!
+        if self._has_unsaved_edits():
+            if not self.save_current(play_portrait=False):
+                return
         try:
             sw = self.engine.switch_persona(self.current_id)
+            if not self._has_unsaved_edits():
+                self.load_persona(self.current_id)
             self._sync_external_baseline()
             self._rebuild_sidebar_rows()
             self._update_tray_tooltip()
@@ -3252,9 +4063,22 @@ class PersonaStudioApp:
         vis_mtime = 0
         if self.current_id:
             pdir = self.store.persona_dir(self.current_id)
-            for cand in (pdir / "meta.json", pdir / "puppet" / "puppet.json", self.moods.mood_path):
+            watch_files: List[Path] = [
+                pdir / "meta.json",
+                pdir / "prompt.md",
+                pdir / "puppet" / "puppet.json",
+                self.moods.mood_path,
+            ]
+            addons_dir = pdir / "addons"
+            if addons_dir.is_dir():
                 try:
-                    vis_mtime ^= cand.stat().st_mtime_ns
+                    watch_files.extend(sorted(addons_dir.glob("*.md")))
+                except OSError:
+                    pass
+            for idx, cand in enumerate(watch_files, start=1):
+                try:
+                    st = cand.stat()
+                    vis_mtime ^= (st.st_mtime_ns + idx * 1315423911 + st.st_size)
                 except OSError:
                     pass
         return (cfg_mtime, dir_mtime, vis_mtime)
@@ -3266,15 +4090,40 @@ class PersonaStudioApp:
         except Exception:
             self._last_observed_default = ""
 
+    def _capture_editor_snapshot(self) -> Tuple[Any, ...]:
+        """Captures current UI field values to distinguish user edits from external disk updates."""
+        return (
+            self.current_id or "",
+            self.var_name.get().strip(),
+            self.var_aliases.get().strip(),
+            self.var_desc.get().strip(),
+            self.var_specialty.get().strip(),
+            self.var_council_model.get().strip(),
+            self.var_council_effort.get().strip(),
+            self.txt_l0.get("1.0", tk.END).strip(),
+            self.txt_prompt.get("1.0", tk.END).strip(),
+            tuple((aid, bool(tvar.get())) for aid, tvar in sorted(self.addon_target_vars.items())),
+            tuple((k, v.get().strip()) for k, v in sorted(self.addon_field_vars.items())),
+            tuple((aid, ed.get("1.0", tk.END).strip()) for aid, ed in sorted(self.addon_editors.items())),
+        )
+
     def _has_unsaved_edits(self) -> bool:
         if not self.current_id:
             return False
+        if self._loaded_editor_snapshot is not None:
+            return self._capture_editor_snapshot() != self._loaded_editor_snapshot
         rec = self.store.get_persona(self.current_id)
         if not rec:
             return False
         if self.var_name.get().strip() != str(rec.get("display_name") or "").strip():
             return True
         if self.var_desc.get().strip() != str(rec.get("description") or "").strip():
+            return True
+        if self.var_specialty.get().strip() != str(rec.get("specialty") or "").strip():
+            return True
+        if self.var_council_model.get().strip() != str(rec.get("council_model") or DEFAULT_COUNCIL_MODEL).strip():
+            return True
+        if self.var_council_effort.get().strip() != str(rec.get("council_effort") or DEFAULT_COUNCIL_EFFORT).strip():
             return True
         if self.txt_l0.get("1.0", tk.END).strip() != str(rec.get("l0_summary") or "").strip():
             return True
@@ -3287,11 +4136,12 @@ class PersonaStudioApp:
         return False
 
     def poll_external_changes(self) -> bool:
-        """Checks `config.json` / `personas/` mtime (2 stat calls) and syncs external switches."""
+        """Checks SSOT `config.json` / persona file mtimes and syncs external switches or edits."""
         if self._quitting:
             return False
+        prev_sig = self._last_external_sig
         sig = self._compute_external_sig()
-        if sig == self._last_external_sig:
+        if sig == prev_sig:
             return False
         self._last_external_sig = sig
 
@@ -3309,11 +4159,20 @@ class PersonaStudioApp:
         if self._in_tray:
             if default_changed:
                 self._pending_reload_id = new_default
+            elif self.current_id and sig[2] != prev_sig[2]:
+                self._pending_reload_id = self.current_id
             return True
 
-        if default_changed and self.store.get_persona(new_default) and not self._has_unsaved_edits():
+        dirty = self._has_unsaved_edits()
+        if default_changed and self.store.get_persona(new_default) and not dirty:
             self.load_persona(new_default)
+            self._last_external_sig = self._compute_external_sig()
             self._set_status(f"SYNCED (EXTERNAL) — 외부에서 '{new_default}' 활성화 감지")
+        elif not default_changed and self.current_id and sig[2] != prev_sig[2] and not dirty:
+            if self.store.get_persona(self.current_id):
+                self.load_persona(self.current_id)
+                self._last_external_sig = self._compute_external_sig()
+                self._set_status(f"SYNCED (EXTERNAL) — '{self.current_id}' 외부 변경 자동 반영")
         else:
             self._rebuild_sidebar_rows()
             self._refresh_visuals_tab()
@@ -3332,6 +4191,12 @@ class PersonaStudioApp:
             except Exception:
                 pass
             self._external_poll_id = None
+        if self._catalog_warm_after_id is not None:
+            try:
+                self.root.after_cancel(self._catalog_warm_after_id)
+            except Exception:
+                pass
+            self._catalog_warm_after_id = None
         delay_ms = 4000 if self._in_tray else 1500
         try:
             self._external_poll_id = self.root.after(delay_ms, self._on_external_poll_tick)
@@ -3364,6 +4229,12 @@ class PersonaStudioApp:
             except Exception:
                 pass
             self._external_poll_id = None
+        if self._catalog_warm_after_id is not None:
+            try:
+                self.root.after_cancel(self._catalog_warm_after_id)
+            except Exception:
+                pass
+            self._catalog_warm_after_id = None
         if self.portrait_card is not None:
             try:
                 self.portrait_card.release_memory()

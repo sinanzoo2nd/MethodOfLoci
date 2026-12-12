@@ -1,9 +1,15 @@
-# Local memory database & volatile live mood state (NEVER commit personal state)
+# Local memory database & volatile live mood / remote gateway secrets (NEVER commit personal state)
 data/*.db
 data/*.db-wal
 data/*.db-shm
 data/*.db-journal
 data/persona_mood.json
+data/persona_mood.json.lock
+data/council_state.json
+data/council_replays/
+data/.agy_models_cache.json
+data/.loci_persona_hook.json
+data/remote_gateway.json
 
 # Personal persona SSOT & generated compatibility registry (keep personas.example/ tracked)
 personas/

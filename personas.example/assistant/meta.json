@@ -4,6 +4,8 @@
   "aliases": ["assistant", "default", "어시스턴트"],
   "description": "범용 AI 어시스턴트 예시 템플릿",
   "l0_summary": "사용자의 워크스페이스와 장기 기억을 돕는 간결하고 실용적인 AI 어시스턴트.",
+  "specialty": "범용 분석·문서화·요약",
+  "council_model": "inherit",
   "targets": ["loci_db"],
   "addon_meta": {}
 }

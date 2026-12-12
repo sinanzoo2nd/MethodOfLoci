@@ -1136,13 +1136,18 @@ def render_dark_qa_sheet(
 
     poses = manifest.get("poses") or [{"id": "default", "label": "Default", "part": "body"}]
     exprs = manifest.get("expressions") or []
+    tw_behind = bool((manifest.get("physics") or {}).get("twintail_behind_body", False))
 
     # Row 1: Upper-body pose cards on dark background (exposes apron holes / white fringes immediately)
     hb = parts.get("head_base") or {"x": 844, "y": 191, "w": 430, "h": 452}
     bd = parts.get("body") or {"x": 769, "y": 583, "w": 605, "h": 1427}
+    tl = parts.get("tail")
+    max_right = max(int(hb["x"]) + int(hb["w"]), int(bd["x"]) + int(bd["w"]))
+    if isinstance(tl, dict) and "x" in tl and "w" in tl:
+        max_right = max(max_right, int(tl["x"]) + int(tl["w"]))
     ux0 = max(0, min(int(hb["x"]), int(bd["x"])) - 60)
     uy0 = max(0, int(hb["y"]) - 40)
-    ux1 = min(canvas_w, max(int(hb["x"]) + int(hb["w"]), int(bd["x"]) + int(bd["w"])) + 60)
+    ux1 = min(canvas_w, max_right + 60)
     uy1 = min(canvas_h, int(bd["y"]) + int(bd["h"] * 0.62))
 
     pose_tiles: List[Tuple[str, Image.Image]] = []
@@ -1150,9 +1155,16 @@ def render_dark_qa_sheet(
         pid = str(pose.get("id") or "default")
         ppart = str(pose.get("part") or "body")
         tile = Image.new("RGBA", (canvas_w, canvas_h), (*bg_rgb, 255))
-        _paste_part(tile, ppart)
-        _paste_part(tile, "twintail_l")
-        _paste_part(tile, "twintail_r")
+        if tw_behind:
+            _paste_part(tile, "twintail_l")
+            _paste_part(tile, "twintail_r")
+            _paste_part(tile, "tail")
+            _paste_part(tile, ppart)
+        else:
+            _paste_part(tile, "tail")
+            _paste_part(tile, ppart)
+            _paste_part(tile, "twintail_l")
+            _paste_part(tile, "twintail_r")
         _paste_part(tile, "head_base")
         _paste_part(tile, "eye_sclera_l")
         _paste_part(tile, "eye_sclera_r")
@@ -1162,6 +1174,9 @@ def render_dark_qa_sheet(
         _paste_part(tile, "eye_lash_r")
         _paste_part(tile, "mouth_neutral")
         _paste_part(tile, "bangs")
+        poverlay = str(pose.get("overlay") or "").strip()
+        if poverlay:
+            _paste_part(tile, poverlay)
         cropped = tile.crop((ux0, uy0, ux1, uy1))
         cropped.thumbnail((360, 460), Image.Resampling.LANCZOS)
         pose_tiles.append((f"pose:{pid}", cropped))
@@ -1177,9 +1192,14 @@ def render_dark_qa_sheet(
         eid = str(exp.get("id") or "default")
         face_part = str(exp.get("face") or "")
         tile = Image.new("RGBA", (canvas_w, canvas_h), (*bg_rgb, 255))
-        _paste_part(tile, "body")
-        _paste_part(tile, "twintail_l")
-        _paste_part(tile, "twintail_r")
+        if tw_behind:
+            _paste_part(tile, "twintail_l")
+            _paste_part(tile, "twintail_r")
+            _paste_part(tile, "body")
+        else:
+            _paste_part(tile, "body")
+            _paste_part(tile, "twintail_l")
+            _paste_part(tile, "twintail_r")
         _paste_part(tile, "head_base")
         if face_part:
             _paste_part(tile, face_part)

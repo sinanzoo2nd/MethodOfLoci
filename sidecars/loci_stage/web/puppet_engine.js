@@ -53,16 +53,59 @@
     }
   }
 
+  // Bounded 4-persona shared LRU pool so spotlight swaps avoid redundant decode & VRAM churn
+  const PUPPET_ASSET_POOL = new Map();
+  const MAX_PUPPET_POOL_SIZE = 4;
+
+  function _closeImagesMap(imagesMap) {
+    if (!imagesMap) return;
+    for (const img of imagesMap.values()) {
+      if (img && typeof img.close === "function") {
+        try {
+          img.close();
+        } catch {}
+      }
+    }
+    imagesMap.clear();
+  }
+
+  function _evictPuppetPoolIfNeeded(keepKey = "") {
+    if (PUPPET_ASSET_POOL.size <= MAX_PUPPET_POOL_SIZE) return;
+    const candidates = Array.from(PUPPET_ASSET_POOL.entries())
+      .filter(([k, entry]) => k !== keepKey && (entry.refCount || 0) <= 0)
+      .sort((a, b) => (a[1].lastUsed || 0) - (b[1].lastUsed || 0));
+    while (PUPPET_ASSET_POOL.size > MAX_PUPPET_POOL_SIZE && candidates.length) {
+      const [evictKey, evictEntry] = candidates.shift();
+      PUPPET_ASSET_POOL.delete(evictKey);
+      _closeImagesMap(evictEntry.images);
+    }
+  }
+
   class LociPuppetEngine {
-    constructor(canvas) {
+    static clearAssetPool() {
+      for (const entry of PUPPET_ASSET_POOL.values()) {
+        _closeImagesMap(entry.images);
+      }
+      PUPPET_ASSET_POOL.clear();
+    }
+
+    constructor(canvas, options = {}) {
       this.canvas = canvas;
       this.ctx = canvas.getContext("2d", { alpha: true });
       this.eyeBuf = document.createElement("canvas");
       this.eyeCtx = this.eyeBuf.getContext("2d", { alpha: true });
+      this.interactive = options.interactive !== false;
+      this.maxFps = Number(options.maxFps) > 0 ? Number(options.maxFps) : 0;
 
       this.manifest = null;
       this.images = new Map();
       this.personaKey = "";
+      this._poolKey = "";
+      this._loadSeq = 0;
+      this._destroyed = false;
+      this._cachedRect = null;
+      this._rectDirty = true;
+      this._resizeObserver = null;
       this.expressions = [];
       this.exprIdx = 0;
       this.poses = [];
@@ -98,11 +141,15 @@
       this.smoothY = 0;
       this.prevHeadDeg = 0;
 
-      // Spring-damper physics for left & right twintails
+      // Spring-damper physics for left & right twintails + optional wagging tail
       this.twAngleL = 0;
       this.twVelL = 0;
       this.twAngleR = 0;
       this.twVelR = 0;
+      this.tailAngle = 0;
+      this.tailVel = 0;
+      this.tailPhase = 0;
+      this.tailDrag = 0;
 
       // Blink, lid, tap, and zone-based interaction state
       this.blinkTimer = 2.2;
@@ -167,8 +214,24 @@
       return { scale, originX, originY };
     }
 
+    _getCanvasRect() {
+      if (!this._cachedRect || this._rectDirty) {
+        this._cachedRect = this.canvas.getBoundingClientRect();
+        this._rectDirty = false;
+      }
+      return this._cachedRect;
+    }
+
+    _invalidateRect() {
+      this._rectDirty = true;
+    }
+
+    setFpsCap(fps) {
+      this.maxFps = Number(fps) > 0 ? Number(fps) : 0;
+    }
+
     _screenToPuppet(clientX, clientY) {
-      const rect = this.canvas.getBoundingClientRect();
+      const rect = this._getCanvasRect();
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const cw = Math.max(1, Math.round(rect.width * dpr));
       const ch = Math.max(1, Math.round(rect.height * dpr));
@@ -218,6 +281,7 @@
       if (custom && typeof custom === "object") {
         if (this._hasPart("twintail_l") && this._inBox(px, py, custom.twintail_l)) return "twintail_l";
         if (this._hasPart("twintail_r") && this._inBox(px, py, custom.twintail_r)) return "twintail_r";
+        if (this._hasPart("tail") && this._inBox(px, py, custom.tail)) return "tail";
         if (this._inBox(px, py, custom.head)) return "head";
         if (this._inBox(px, py, custom.cheek)) return "cheek";
         if (this._inBox(px, py, custom.body)) return "body";
@@ -266,6 +330,13 @@
           return "body";
         }
       }
+      const tail = parts.tail;
+      if (tail && this._hasPart("tail")) {
+        const pad = 28;
+        if (px >= tail.x - pad && px <= tail.x + tail.w + pad && py >= tail.y - pad && py <= tail.y + tail.h + pad) {
+          return "tail";
+        }
+      }
       return "air";
     }
 
@@ -310,9 +381,30 @@
     }
 
     _bindEvents() {
+      this._onRectInvalidate = () => {
+        this._rectDirty = true;
+      };
+      if (typeof ResizeObserver === "function") {
+        this._resizeObserver = new ResizeObserver(this._onRectInvalidate);
+        this._resizeObserver.observe(this.canvas);
+      }
+      window.addEventListener("resize", this._onRectInvalidate, { passive: true });
+      window.addEventListener("scroll", this._onRectInvalidate, { passive: true, capture: true });
+
+      this._onVisibility = () => {
+        if (document.hidden) {
+          this._stopLoop();
+        } else if (this.manifest && !this._destroyed) {
+          this._startLoop();
+        }
+      };
+      document.addEventListener("visibilitychange", this._onVisibility);
+
+      if (!this.interactive) return;
+
       this._onWinPointerMove = (e) => {
         if (!this.manifest) return;
-        const rect = this.canvas.getBoundingClientRect();
+        const rect = this._getCanvasRect();
         if (!rect.width || !rect.height) return;
         const cx = rect.left + rect.width * 0.5;
         const cy = rect.top + rect.height * 0.38;
@@ -343,24 +435,47 @@
         const normDy = Math.max(-1, Math.min(1, dy / 90));
 
         if (zone === "head") {
-          // Gentle headpat rubbing -> blissful closed-eye smile + sparkles
+          // Gentle headpat rubbing -> blissful closed-eye smile + sparkles + happy tail wag
           this.patEnergy = Math.min(1, this.patEnergy + Math.abs(stepDx) * 0.016);
           this.interactHeadDeg = Math.max(-8, Math.min(8, normDx * 6.5));
           this.interactShiftY = Math.max(-4, Math.min(9, normDy * 4 + this.patEnergy * 5.5));
           this.twVelL += stepDx * 0.65;
           this.twVelR += stepDx * 0.55;
+          this.tailVel += stepDx * 0.9;
           if (this.dragStart.travel > 12) {
-            this._setReaction("headpat", "HEADPAT", {
-              face: "face_happy_closed",
+            const isSophia = this._hasPart("body_fan_hide");
+            this._setReaction("headpat", isSophia ? "SHY BLUSH" : "HEADPAT", {
+              face: this._hasPart("face_bliss")
+                ? "face_bliss"
+                : this._hasPart("face_blush_shy")
+                  ? "face_blush_shy"
+                  : "face_happy_closed",
               mouth: "mouth_smile",
               lid: 1.0,
-              happyEye: true,
+              happyEye: !isSophia,
               tilt: normDx * 3.0,
               blush: Math.min(0.75, 0.38 + this.patEnergy * 0.37),
-              pose: "default",
+              pose: this._hasPart("body_eager") ? "eager" : isSophia ? "fan_hide" : "default",
               fx: ["sparkle"],
-              can_blink: false,
-              ttl: 1.6,
+              can_blink: isSophia,
+              ttl: 1.8,
+            });
+          }
+        } else if (zone === "tail") {
+          // Gentle tail touch/drag -> lively wag + shy flustered/bliss reaction
+          this.tailDrag = Math.max(-22, Math.min(22, normDy * 18 - normDx * 14));
+          this.interactHeadDeg = Math.max(-6, Math.min(6, normDx * 4.5));
+          if (this.dragStart.moved) {
+            this._setReaction("tail_pet", "TAIL WAG", {
+              face: this._hasPart("face_flustered") ? "face_flustered" : "face_happy_closed",
+              mouth: "mouth_open",
+              lid: 0.15,
+              tilt: normDx * 3.5,
+              blush: 0.65,
+              pose: this._hasPart("body_eager") ? "eager" : "default",
+              fx: ["sparkle"],
+              can_blink: true,
+              ttl: 2.0,
             });
           }
         } else if (zone === "twintail_l") {
@@ -385,13 +500,14 @@
           this.twDragR = Math.max(-24, Math.min(24, -normDx * 22 - normDy * 5));
           this.interactHeadDeg = Math.max(-7, Math.min(7, normDx * 5.5));
           if (this.dragStart.moved) {
-            this._setReaction("pull_r", "TWINTAIL PULL", {
-              face: "face_annoyed",
+            const isSophia = this._hasPart("body_fan_hide");
+            this._setReaction("pull_r", isSophia ? "FEATHER POUT" : "TWINTAIL PULL", {
+              face: isSophia && this._hasPart("face_pout") ? "face_pout" : "face_annoyed",
               mouth: "mouth_annoyed",
               lid: 0.32,
               tilt: normDx * 3.5,
               blush: 0.3,
-              pose: "arms_crossed",
+              pose: this._hasPart("body_point_command") ? "point_command" : "arms_crossed",
               fx: ["anger"],
               can_blink: true,
               ttl: 1.8,
@@ -405,14 +521,15 @@
           this.twVelL -= stepDx * 0.5;
           this.twVelR -= stepDx * 0.5;
           if (this.dragStart.moved) {
-            this._setReaction("cheek_rub", "FLUSTERED", {
-              face: "face_flustered",
+            const isSophia = this._hasPart("body_fan_hide");
+            this._setReaction("cheek_rub", isSophia ? "SHY BLUSH" : "FLUSTERED", {
+              face: isSophia && this._hasPart("face_blush_shy") ? "face_blush_shy" : "face_flustered",
               mouth: "mouth_open",
               lid: 0.25,
               tilt: normDx * 4.0,
               blush: 0.78,
-              pose: "default",
-              fx: ["sweat"],
+              pose: isSophia ? "fan_hide" : "default",
+              fx: isSophia ? [] : ["sweat"],
               can_blink: true,
               ttl: 2.0,
             });
@@ -430,7 +547,7 @@
               lid: 0.44,
               tilt: -normDx * 3.0,
               blush: 0.25,
-              pose: "arms_crossed",
+              pose: this._hasPart("body_fan_hide") ? "fan_hide" : "arms_crossed",
               fx: ["gloom"],
               can_blink: true,
               ttl: 2.1,
@@ -489,8 +606,12 @@
           this.twVelR -= this.twDragR * 11.0;
           this.twAngleR = Math.max(-20, Math.min(20, this.twAngleR + this.twDragR * 0.65));
         }
+        if (Math.abs(this.tailDrag) > 2) {
+          this.tailVel -= this.tailDrag * 12.0;
+        }
         this.twDragL = 0;
         this.twDragR = 0;
+        this.tailDrag = 0;
 
         if (!moved) {
           this.triggerZoneTap(zone);
@@ -503,27 +624,48 @@
 
       this._onWheel = (e) => {
         if (!this.manifest) return;
+        // Do not hijack vertical panel scroll; require Ctrl/Meta + wheel to zoom puppet camera
+        if (!e.ctrlKey && !e.metaKey) return;
         e.preventDefault();
         const factor = e.deltaY < 0 ? 1.09 : 0.92;
         this.zoom = Math.max(0.62, Math.min(3.2, this.zoom * factor));
         this._saveCamera();
       };
 
-      this._onVisibility = () => {
-        if (document.hidden) {
-          this._stopLoop();
-        } else if (this.manifest) {
-          this._startLoop();
-        }
-      };
-
-      window.addEventListener("pointermove", this._onWinPointerMove);
+      window.addEventListener("pointermove", this._onWinPointerMove, { passive: true });
       this.canvas.addEventListener("pointerdown", this._onPointerDown);
       this.canvas.addEventListener("pointerup", this._onPointerUp);
       this.canvas.addEventListener("pointercancel", this._onPointerUp);
       this.canvas.addEventListener("contextmenu", this._onContextMenu);
       this.canvas.addEventListener("wheel", this._onWheel, { passive: false });
-      document.addEventListener("visibilitychange", this._onVisibility);
+    }
+
+    destroy() {
+      this._destroyed = true;
+      this.unload();
+      if (this._resizeObserver) {
+        try {
+          this._resizeObserver.disconnect();
+        } catch {}
+        this._resizeObserver = null;
+      }
+      if (this._onRectInvalidate) {
+        window.removeEventListener("resize", this._onRectInvalidate);
+        window.removeEventListener("scroll", this._onRectInvalidate, true);
+      }
+      if (this._onVisibility) {
+        document.removeEventListener("visibilitychange", this._onVisibility);
+      }
+      if (this.interactive) {
+        if (this._onWinPointerMove) window.removeEventListener("pointermove", this._onWinPointerMove);
+        if (this._onPointerDown) this.canvas.removeEventListener("pointerdown", this._onPointerDown);
+        if (this._onPointerUp) {
+          this.canvas.removeEventListener("pointerup", this._onPointerUp);
+          this.canvas.removeEventListener("pointercancel", this._onPointerUp);
+        }
+        if (this._onContextMenu) this.canvas.removeEventListener("contextmenu", this._onContextMenu);
+        if (this._onWheel) this.canvas.removeEventListener("wheel", this._onWheel);
+      }
     }
 
     _cameraKey() {
@@ -588,17 +730,37 @@
         this.tapImpulse = 0.85;
         this.twVelL += 75;
         this.twVelR -= 75;
-        this._setReaction("head_tap", "HEADPAT", {
-          face: "face_happy_closed",
+        this.tailVel += 160;
+        const isSophia = this._hasPart("body_fan_hide");
+        this._setReaction("head_tap", isSophia ? "SPARKLING" : "HEADPAT", {
+          face: this._hasPart("face_bliss")
+            ? "face_bliss"
+            : isSophia && this._hasPart("face_sparkling")
+              ? "face_sparkling"
+              : "face_happy_closed",
           mouth: "mouth_smile",
-          lid: 1.0,
-          happyEye: true,
+          lid: isSophia ? 0.0 : 1.0,
+          happyEye: !isSophia,
           tilt: 2.2,
           blush: 0.55,
-          pose: "default",
+          pose: this._hasPart("body_eager") ? "eager" : isSophia ? "fan_open" : "default",
           fx: ["sparkle"],
-          can_blink: false,
+          can_blink: isSophia,
           ttl: 2.1,
+        });
+      } else if (zone === "tail") {
+        this.tapImpulse = 0.8;
+        this.tailVel += 220;
+        this._setReaction("tail_tap", "TAIL WAG", {
+          face: this._hasPart("face_sparkling") ? "face_sparkling" : "face_happy_closed",
+          mouth: "mouth_smile",
+          lid: 0.0,
+          tilt: 3.0,
+          blush: 0.45,
+          pose: this._hasPart("body_cheer") ? "cheer" : "default",
+          fx: ["sparkle"],
+          can_blink: true,
+          ttl: 2.2,
         });
       } else if (zone === "twintail_l") {
         this.tapImpulse = 0.7;
@@ -619,14 +781,15 @@
         this.tapImpulse = 0.7;
         this.twVelR -= 165;
         this.twVelL += 45;
-        this._setReaction("tw_r_tap", "ANNOYED", {
-          face: "face_annoyed",
+        const isSophia = this._hasPart("body_fan_hide");
+        this._setReaction("tw_r_tap", isSophia ? "POUT" : "ANNOYED", {
+          face: isSophia && this._hasPart("face_pout") ? "face_pout" : "face_annoyed",
           mouth: "mouth_annoyed",
           lid: 0.28,
           tilt: 3.2,
           blush: 0.25,
-          pose: "arms_crossed",
-          fx: ["anger"],
+          pose: this._hasPart("body_point_command") ? "point_command" : "arms_crossed",
+          fx: isSophia ? [] : ["anger"],
           can_blink: true,
           ttl: 2.0,
         });
@@ -634,15 +797,16 @@
         this.tapImpulse = 1.0;
         this.twVelL += 105;
         this.twVelR -= 105;
-        this._setReaction("cheek_poke", "SMUG", {
-          face: "face_smug",
-          mouth: "mouth_smug",
+        const hasOhoho = this._hasPart("face_ohoho");
+        this._setReaction("cheek_poke", hasOhoho ? "OHOHO" : "SMUG", {
+          face: hasOhoho ? "face_ohoho" : "face_smug",
+          mouth: hasOhoho ? "mouth_open" : "mouth_smug",
           lid: 0.34,
           tilt: 3.4,
           blush: 0.55,
-          pose: "arms_crossed",
+          pose: hasOhoho && this._hasPart("body_fan_open") ? "fan_open" : "arms_crossed",
           fx: ["sparkle"],
-          can_blink: true,
+          can_blink: !hasOhoho,
           ttl: 2.2,
         });
       } else if (zone === "body") {
@@ -665,15 +829,16 @@
         this.tapImpulse = 0.75;
         this.twVelL += 85;
         this.twVelR -= 85;
-        this._setReaction("tease", "TEASING", {
-          face: "face_teasing",
-          mouth: "mouth_smug",
+        const hasCurtsy = this._hasPart("body_curtsy");
+        this._setReaction("tease", hasCurtsy ? "CURTSY" : "TEASING", {
+          face: hasCurtsy && this._hasPart("face_gentle") ? "face_gentle" : "face_teasing",
+          mouth: hasCurtsy ? "mouth_smile" : "mouth_smug",
           lid: 0.2,
-          tilt: 3.2,
+          tilt: hasCurtsy ? 1.8 : 3.2,
           blush: 0.2,
-          pose: "hands_on_hips",
+          pose: hasCurtsy ? "curtsy" : "hands_on_hips",
           fx: ["sparkle"],
-          can_blink: false,
+          can_blink: hasCurtsy,
           ttl: 2.0,
         });
       }
@@ -704,29 +869,81 @@
       return (pose && (pose.label || pose.id)) || "Default";
     }
 
-    async loadPuppet(personaId, manifestUrl) {
-      this.unload();
-      this.personaKey = personaId;
+    _releasePoolRef() {
+      if (this._poolKey && PUPPET_ASSET_POOL.has(this._poolKey)) {
+        const entry = PUPPET_ASSET_POOL.get(this._poolKey);
+        entry.refCount = Math.max(0, (entry.refCount || 1) - 1);
+        entry.lastUsed = performance.now();
+      }
+      this._poolKey = "";
+    }
 
-      const resp = await sidecarFetch(manifestUrl, { cache: "no-cache" });
-      if (!resp.ok) throw new Error(`puppet.json fetch failed (${resp.status})`);
-      const manifest = await resp.json();
-      const parts = manifest && manifest.parts;
-      if (!parts || !parts.head_base || !parts.body) {
-        throw new Error("Invalid puppet.json manifest");
+    async loadPuppet(personaId, manifestUrl) {
+      const loadSeq = ++this._loadSeq;
+      const poolKey = `${personaId}::${manifestUrl}`;
+
+      let manifest = null;
+      let imagesMap = null;
+      const cached = PUPPET_ASSET_POOL.get(poolKey);
+      if (cached && cached.manifest && cached.images) {
+        manifest = cached.manifest;
+        imagesMap = cached.images;
+        cached.lastUsed = performance.now();
+      } else {
+        const resp = await sidecarFetch(manifestUrl, { cache: "no-cache" });
+        if (!resp.ok) throw new Error(`puppet.json fetch failed (${resp.status})`);
+        if (this._destroyed || loadSeq !== this._loadSeq) return null;
+        manifest = await resp.json();
+        const parts = manifest && manifest.parts;
+        if (!parts || !parts.head_base || !parts.body) {
+          throw new Error("Invalid puppet.json manifest");
+        }
+
+        const qIdx = manifestUrl.indexOf("?");
+        const cleanUrl = qIdx >= 0 ? manifestUrl.slice(0, qIdx) : manifestUrl;
+        const qSuffix = qIdx >= 0 ? manifestUrl.slice(qIdx) : "";
+        const base = cleanUrl.slice(0, cleanUrl.lastIndexOf("/") + 1);
+        const entries = Object.entries(parts);
+        const loaded = await Promise.all(
+          entries.map(async ([name, meta]) => {
+            const img = await loadImage(base + encodeURI(meta.file) + qSuffix);
+            return [name, img];
+          })
+        );
+        imagesMap = new Map(loaded);
+        if (this._destroyed || loadSeq !== this._loadSeq) {
+          if (!PUPPET_ASSET_POOL.has(poolKey)) {
+            PUPPET_ASSET_POOL.set(poolKey, { manifest, images: imagesMap, lastUsed: performance.now(), refCount: 0 });
+            _evictPuppetPoolIfNeeded(poolKey);
+          } else {
+            _closeImagesMap(imagesMap);
+          }
+          return null;
+        }
+        if (PUPPET_ASSET_POOL.has(poolKey)) {
+          _closeImagesMap(imagesMap);
+          const raceWinner = PUPPET_ASSET_POOL.get(poolKey);
+          manifest = raceWinner.manifest;
+          imagesMap = raceWinner.images;
+          raceWinner.lastUsed = performance.now();
+        } else {
+          PUPPET_ASSET_POOL.set(poolKey, { manifest, images: imagesMap, lastUsed: performance.now(), refCount: 0 });
+        }
       }
 
-      const base = manifestUrl.slice(0, manifestUrl.lastIndexOf("/") + 1);
-      const entries = Object.entries(parts);
-      const loaded = await Promise.all(
-        entries.map(async ([name, meta]) => {
-          const img = await loadImage(base + encodeURI(meta.file));
-          return [name, img];
-        })
-      );
+      this.unload();
+      this.personaKey = personaId;
+      this._poolKey = poolKey;
+      const poolEntry = PUPPET_ASSET_POOL.get(poolKey);
+      if (poolEntry) {
+        poolEntry.refCount = (poolEntry.refCount || 0) + 1;
+        poolEntry.lastUsed = performance.now();
+      }
+      _evictPuppetPoolIfNeeded(poolKey);
 
       this.manifest = manifest;
-      this.images = new Map(loaded);
+      this.images = imagesMap;
+      this._rectDirty = true;
       this.expressions = Array.isArray(manifest.expressions) ? manifest.expressions : [];
       this.poses =
         Array.isArray(manifest.poses) && manifest.poses.length
@@ -764,32 +981,37 @@
 
     unload() {
       this._stopLoop();
+      this._releasePoolRef();
       this.manifest = null;
-      for (const img of this.images.values()) {
-        if (img && typeof img.close === "function") {
-          try {
-            img.close();
-          } catch {}
-        }
-      }
-      this.images.clear();
+      this.images = new Map();
       this.expressions = [];
       this.poses = [];
       this.exprIdx = 0;
       this.manualPoseIdx = 0;
+      this.pointerMode = "";
+      this.twDragL = 0;
+      this.twDragR = 0;
+      this.tailDrag = 0;
+      this.reactionOverride = null;
       if (this.ctx) {
         this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
       }
     }
 
     _startLoop() {
-      if (this.rafId || document.hidden || !this.manifest) return;
+      if (this.rafId || document.hidden || !this.manifest || this._destroyed) return;
       this.lastTime = performance.now();
+      let lastDrawAt = 0;
       const tick = (now) => {
-        if (!this.manifest || document.hidden) {
+        if (!this.manifest || document.hidden || this._destroyed) {
           this.rafId = 0;
           return;
         }
+        if (this.maxFps > 0 && lastDrawAt > 0 && now - lastDrawAt < 1000 / this.maxFps) {
+          this.rafId = requestAnimationFrame(tick);
+          return;
+        }
+        lastDrawAt = now;
         const dt = Math.min(0.05, Math.max(0.001, (now - this.lastTime) / 1000));
         this.lastTime = now;
         this.elapsed += dt;
@@ -880,6 +1102,12 @@
       const found = this.poses.find((p) => p.id === poseId);
       if (found && this._hasPart(found.part)) return found.part;
       return "body";
+    }
+
+    _resolvePoseOverlay(poseId) {
+      const found = this.poses.find((p) => p.id === poseId);
+      if (found && found.overlay && this._hasPart(found.overlay)) return found.overlay;
+      return "";
     }
 
     _desiredPoseId(exp) {
@@ -986,15 +1214,18 @@
       }
 
       // Head tilt & angular velocity driving twintail spring pendulums
+      const phys = (this.manifest && this.manifest.physics) || {};
+      const headTiltDeg = typeof phys.head_tilt_deg === "number" ? phys.head_tilt_deg : 4.8;
+      const headIdleDeg = typeof phys.head_idle_deg === "number" ? phys.head_idle_deg : 1.4;
       const headDeg =
-        (this.smoothX * -4.8 + Math.sin(this.elapsed * 0.85) * 1.4 + (exp.tilt || 0) + this.interactHeadDeg) * motion;
+        (this.smoothX * -headTiltDeg + Math.sin(this.elapsed * 0.85) * headIdleDeg + (exp.tilt || 0) + this.interactHeadDeg) * motion;
       const headAngVel = (headDeg - this.prevHeadDeg) / dt;
       this.prevHeadDeg = headDeg;
 
-      const phys = (this.manifest && this.manifest.physics) || {};
       const k = phys.twintail_stiffness || 58.0;
       const c = phys.twintail_damping || 5.8;
-      const maxDeg = Math.max(22.0, phys.twintail_max_deg || 14.0);
+      const baseMaxDeg = typeof phys.twintail_max_deg === "number" ? phys.twintail_max_deg : 14.0;
+      const maxDeg = this.pointerMode === "interact" ? Math.max(22.0, baseMaxDeg) : baseMaxDeg;
 
       const swayWindL = Math.sin(this.elapsed * 1.65) * 1.6 * motion;
       const swayWindR = Math.sin(this.elapsed * 1.65 + 0.55) * 1.6 * motion;
@@ -1008,6 +1239,42 @@
       const accR = -k * (this.twAngleR - gravityRestR) - c * this.twVelR - headAngVel * 0.35;
       this.twVelR += accR * dt;
       this.twAngleR = Math.max(-maxDeg, Math.min(maxDeg, this.twAngleR + this.twVelR * dt));
+
+      // Optional wagging tail spring physics driven by live mood & headpat energy
+      if (this._hasPart("tail")) {
+        const expId = String((exp && exp.id) || "default").toLowerCase();
+        const isHappy =
+          this.patEnergy > 0.25 ||
+          ["happy_closed", "sparkling", "bliss", "excited", "headpat", "head_tap", "tail_tap", "tail_pet", "teasing", "smug", "done"].includes(expId);
+        const isCurious = ["curious", "gentle", "eureka", "flustered"].includes(expId);
+        const isDroopy = ["puppy_sad", "pout_teary", "dead_eyes", "scorn", "annoyed", "serious", "busy", "error"].includes(expId);
+
+        let wagFreq = phys.tail_idle_freq || 4.4;
+        let wagAmp = phys.tail_idle_amp || 6.0;
+        let baseDeg = phys.tail_base_deg || 0.0;
+        if (isHappy) {
+          wagFreq = phys.tail_happy_freq || 11.8;
+          wagAmp = phys.tail_happy_amp || 14.5;
+          baseDeg = -5.5;
+        } else if (isCurious) {
+          wagFreq = 6.6;
+          wagAmp = 8.8;
+          baseDeg = -2.0;
+        } else if (isDroopy) {
+          wagFreq = 2.0;
+          wagAmp = 2.2;
+          baseDeg = 9.5;
+        }
+
+        this.tailPhase += dt * wagFreq * motion;
+        const tailTarget = (baseDeg + Math.sin(this.tailPhase) * wagAmp + this.tailDrag) * motion;
+        const tk = phys.tail_stiffness || 88.0;
+        const tc = phys.tail_damping || 8.4;
+        const tmax = phys.tail_max_deg || 26.0;
+        const tAcc = -tk * (this.tailAngle - tailTarget) - tc * this.tailVel;
+        this.tailVel += tAcc * dt;
+        this.tailAngle = Math.max(-tmax, Math.min(tmax, this.tailAngle + this.tailVel * dt));
+      }
     }
 
     _drawPart(ctx, name, dx = 0, dy = 0) {
@@ -1303,7 +1570,7 @@
       const m = this.manifest;
       if (!ctx || !m) return;
 
-      const rect = this.canvas.getBoundingClientRect();
+      const rect = this._getCanvasRect();
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const cw = Math.max(1, Math.round(rect.width * dpr));
       const ch = Math.max(1, Math.round(rect.height * dpr));
@@ -1341,12 +1608,89 @@
 
       const curBodyPart = this._resolvePosePart(this.currentPoseId);
       const prevBodyPart = this._resolvePosePart(this.prevPoseId);
+      const curPoseOverlay = this._resolvePoseOverlay(this.currentPoseId);
+      const prevPoseOverlay = this._resolvePoseOverlay(this.prevPoseId);
+
+      // Precompute hierarchical head transform anchored directly to the transformed body neck pivot
+      // so head NEVER detaches or slides like a floating mask over the neck/collar/fan!
+      const phys = m.physics || {};
+      const hp = m.head_pivot || [1058, 612];
+      const exp = this._activeExpression();
+      const headTiltDeg = typeof phys.head_tilt_deg === "number" ? phys.head_tilt_deg : 4.8;
+      const headIdleDeg = typeof phys.head_idle_deg === "number" ? phys.head_idle_deg : 1.4;
+      const headShiftScaleX = typeof phys.head_shift_x === "number" ? phys.head_shift_x : 2.8;
+      const headShiftScaleY = typeof phys.head_shift_y === "number" ? phys.head_shift_y : 2.2;
+      const headTurnCoeff = typeof phys.head_turn_scale === "number" ? phys.head_turn_scale : 0.014;
+      const backParallaxScale = typeof phys.back_parallax_scale === "number" ? phys.back_parallax_scale : 1.0;
+
+      // Exact neck-pivot displacement produced by body tilt + breathing scale + bounce
+      const relNeckX = (hp[0] - bp[0]) * breathScaleX;
+      const relNeckY = (hp[1] - bp[1]) * breathScaleY;
+      const cosB = Math.cos(bodyTiltRad);
+      const sinB = Math.sin(bodyTiltRad);
+      const neckWorldDx = relNeckX * cosB - relNeckY * sinB - (hp[0] - bp[0]);
+      const neckWorldDy = relNeckX * sinB + relNeckY * cosB - (hp[1] - bp[1]) + totalBodyLift;
+
+      // When a foreground pose prop sits right against the lower face (e.g. fan_hide), keep head motion cohesive with it
+      const isFacePropOverlay = Boolean(curPoseOverlay && this.currentPoseId === "fan_hide");
+      const propDamp = isFacePropOverlay ? 0.55 : 1.0;
+      const localHeadDeg =
+        (this.smoothX * -headTiltDeg + Math.sin(this.elapsed * 0.85) * headIdleDeg + (exp.tilt || 0) + this.interactHeadDeg) *
+        motion *
+        propDamp;
+      const headRad = bodyTiltRad + (localHeadDeg * Math.PI) / 180;
+      const headShiftX = neckWorldDx + (this.smoothX * headShiftScaleX + this.interactShiftX * 0.45) * motion * propDamp;
+      const headShiftY =
+        neckWorldDy + (-breath * 0.8 + (-this.smoothY * headShiftScaleY + tapNod * 5.0 + this.interactShiftY * 0.45) * propDamp) * motion;
+      const headTurnScaleX = 1.0 - Math.abs(this.smoothX) * headTurnCoeff * motion;
+      const backParallaxX = -this.smoothX * 7.0 * backParallaxScale * motion;
+      const backParallaxY = this.smoothY * 3.0 * backParallaxScale * motion;
+      const twBehindBody = Boolean(phys.twintail_behind_body);
+
+      const drawTwintails = () => {
+        for (const [tName, angDeg] of [
+          ["twintail_l", this.twAngleL],
+          ["twintail_r", this.twAngleR],
+        ]) {
+          const tm = m.parts[tName];
+          if (!tm) continue;
+          const piv = tm.pivot || [tm.x + tm.w * 0.5, tm.y];
+          ctx.save();
+          ctx.translate(piv[0] + backParallaxX, piv[1] + backParallaxY);
+          ctx.rotate((angDeg * Math.PI) / 180);
+          ctx.translate(-piv[0], -piv[1]);
+          this._drawPart(ctx, tName, 0, 0);
+          ctx.restore();
+        }
+      };
+
+      // ── 0. Optional Back Long Hair / Twintails Behind Body (for waist-length hair behind shoulders/jacket) ──
+      if (twBehindBody) {
+        ctx.save();
+        ctx.translate(hp[0] + headShiftX, hp[1] + headShiftY);
+        ctx.rotate(headRad);
+        ctx.scale(headTurnScaleX, 1.0);
+        ctx.translate(-hp[0], -hp[1]);
+        drawTwintails();
+        ctx.restore();
+      }
 
       ctx.save();
       ctx.translate(bp[0], bp[1] + totalBodyLift);
       ctx.rotate(bodyTiltRad);
       ctx.scale(breathScaleX, breathScaleY);
       ctx.translate(-bp[0], -bp[1]);
+      // Optional wagging dog/animal tail rendered right behind body, inheriting torso breathing & bounce
+      if (this._hasPart("tail")) {
+        const tm = m.parts.tail;
+        const tpiv = tm.pivot || [tm.x + 18, tm.y + tm.h * 0.5];
+        ctx.save();
+        ctx.translate(tpiv[0], tpiv[1]);
+        ctx.rotate((this.tailAngle * Math.PI) / 180);
+        ctx.translate(-tpiv[0], -tpiv[1]);
+        this._drawPart(ctx, "tail", 0, 0);
+        ctx.restore();
+      }
       if (this.poseBlend < 0.99 && prevBodyPart !== curBodyPart) {
         ctx.save();
         ctx.globalAlpha = 1.0 - this.poseBlend;
@@ -1362,38 +1706,15 @@
       ctx.restore();
 
       // ── 2. Head Group (anchored on neck pivot, follows breath + gaze tilt + touch reactions) ──
-      const hp = m.head_pivot || [1058, 612];
-      const exp = this._activeExpression();
-      const headDeg =
-        (this.smoothX * -4.8 + Math.sin(this.elapsed * 0.85) * 1.4 + (exp.tilt || 0) + this.interactHeadDeg) * motion;
-      const headRad = (headDeg * Math.PI) / 180;
-      const headShiftX = (this.smoothX * 6.5 + this.interactShiftX) * motion;
-      const headShiftY = breathLiftY + (-this.smoothY * 4.5 + tapNod * 8.5 + this.interactShiftY) * motion;
-      // Subtle 2.5D perspective squash on horizontal head turn
-      const headTurnScaleX = 1.0 - Math.abs(this.smoothX) * 0.018 * motion;
-
       ctx.save();
       ctx.translate(hp[0] + headShiftX, hp[1] + headShiftY);
       ctx.rotate(headRad);
       ctx.scale(headTurnScaleX, 1.0);
       ctx.translate(-hp[0], -hp[1]);
 
-      // 2A. Back Twintails (spring-physics children of head, tucked behind mint ribbons!)
-      const backParallaxX = -this.smoothX * 7.0 * motion;
-      const backParallaxY = this.smoothY * 3.0 * motion;
-      for (const [tName, angDeg] of [
-        ["twintail_l", this.twAngleL],
-        ["twintail_r", this.twAngleR],
-      ]) {
-        const tm = m.parts[tName];
-        if (!tm) continue;
-        const piv = tm.pivot || [tm.x + tm.w * 0.5, tm.y];
-        ctx.save();
-        ctx.translate(piv[0] + backParallaxX, piv[1] + backParallaxY);
-        ctx.rotate((angDeg * Math.PI) / 180);
-        ctx.translate(-piv[0], -piv[1]);
-        this._drawPart(ctx, tName, 0, 0);
-        ctx.restore();
+      // 2A. Back Twintails (spring-physics children of head, tucked behind ribbons!)
+      if (!twBehindBody) {
+        drawTwintails();
       }
 
       // 2B. Head Base (face, side-locks, ears, frilled maid headdress + mint ribbons)
@@ -1408,8 +1729,12 @@
       // 2C. Live gaze-tracked eyes, blush, mouth & parallax bangs (when in Default or crossfading)
       if (liveEyeAlpha > 0.01) {
         const eyesCfg = m.eyes || { max_dx: 11.5, max_dy: 7.5 };
-        const faceParallaxX = this.smoothX * 4.2 * motion;
-        const faceParallaxY = -this.smoothY * 3.0 * motion;
+        const facePx = typeof phys.face_parallax_x === "number" ? phys.face_parallax_x : 4.2;
+        const facePy = typeof phys.face_parallax_y === "number" ? phys.face_parallax_y : 3.0;
+        const bangsPx = typeof phys.bangs_parallax_x === "number" ? phys.bangs_parallax_x : 3.4;
+        const bangsPy = typeof phys.bangs_parallax_y === "number" ? phys.bangs_parallax_y : 1.6;
+        const faceParallaxX = this.smoothX * facePx * motion;
+        const faceParallaxY = -this.smoothY * facePy * motion;
         const gazeX = this.smoothX * (eyesCfg.max_dx || 11.5);
         const gazeY = -this.smoothY * (eyesCfg.max_dy || 7.5);
 
@@ -1430,8 +1755,8 @@
         this._drawPart(ctx, mouthKey, faceParallaxX * 0.18, faceParallaxY * 0.15);
         ctx.restore();
 
-        const bangsParallaxX = this.smoothX * 3.4 * motion;
-        const bangsParallaxY = -this.smoothY * 1.6 * motion;
+        const bangsParallaxX = this.smoothX * bangsPx * motion;
+        const bangsParallaxY = -this.smoothY * bangsPy * motion;
         this._drawPart(ctx, "bangs", bangsParallaxX, bangsParallaxY);
         ctx.restore();
       }
@@ -1458,6 +1783,33 @@
       this._drawExpressionFX(ctx, exp.fx);
 
       ctx.restore();
+
+      // ── 3. Optional Foreground Pose Overlay (e.g. raised hand touching chin in front of hair) ──
+      if (curPoseOverlay || (this.poseBlend < 0.99 && prevPoseOverlay)) {
+        ctx.save();
+        ctx.translate(bp[0], bp[1] + totalBodyLift);
+        ctx.rotate(bodyTiltRad);
+        ctx.scale(breathScaleX, breathScaleY);
+        ctx.translate(-bp[0], -bp[1]);
+        if (this.poseBlend < 0.99 && prevPoseOverlay !== curPoseOverlay) {
+          if (prevPoseOverlay) {
+            ctx.save();
+            ctx.globalAlpha = 1.0 - this.poseBlend;
+            this._drawPart(ctx, prevPoseOverlay, 0, 0);
+            ctx.restore();
+          }
+          if (curPoseOverlay) {
+            ctx.save();
+            ctx.globalAlpha = this.poseBlend;
+            this._drawPart(ctx, curPoseOverlay, 0, 0);
+            ctx.restore();
+          }
+        } else if (curPoseOverlay) {
+          this._drawPart(ctx, curPoseOverlay, 0, 0);
+        }
+        ctx.restore();
+      }
+
       ctx.restore();
     }
   }

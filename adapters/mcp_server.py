@@ -161,13 +161,19 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "properties": {
                 "mood": {
                     "type": "string",
-                    "enum": list(CANONICAL_MOODS),
-                    "description": "Live expression id (default resets to neutral)",
+                    "description": (
+                        "Live expression id (default resets to neutral). Canonical: "
+                        + ", ".join(CANONICAL_MOODS)
+                        + "; also accepts any custom expression id declared in the active persona's puppet.json."
+                    ),
                 },
                 "pose": {
                     "type": "string",
-                    "enum": ["auto", "default", "arms_crossed", "hands_on_hips", "thinking"],
-                    "description": "Optional body pose override (omit/auto to follow expression)",
+                    "description": (
+                        "Optional body pose override (omit/auto to follow expression). Canonical: "
+                        "auto, default, arms_crossed, hands_on_hips, thinking; also accepts any custom pose id "
+                        "declared in the active persona's puppet.json."
+                    ),
                 },
                 "ttl": {
                     "type": "integer",
@@ -209,7 +215,10 @@ class LociMCPServer:
         self.db_path = str(db_path)
         self.default_persona = default_persona
         self.palace = MemoryPalace(db_path=self.db_path, personas_dir=personas_dir)
-        self.moods = PersonaMoodStore(Path(self.db_path).parent / "persona_mood.json")
+        self.moods = PersonaMoodStore(
+            Path(self.db_path).parent / "persona_mood.json",
+            personas_dir=personas_dir or getattr(self.palace.registry, "personas_dir", None),
+        )
 
     def close(self) -> None:
         self.palace.close()

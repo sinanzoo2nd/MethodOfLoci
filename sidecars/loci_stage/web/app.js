@@ -8,6 +8,9 @@
 (() => {
   const ACTIVE_POLL_MS = 1600;
   const HIDDEN_POLL_MS = 15000;
+  const SPOTLIGHT_HOLD_MS = 4500;
+  const WIDE_PANEL_MIN_PX = 600;
+  const MAX_COUNCIL_PARTICIPANTS = 4;
 
   const $ = (id) => document.getElementById(id);
 
@@ -35,7 +38,10 @@
     if (tok && !headers.has("X-Sidecar-Token")) {
       headers.set("X-Sidecar-Token", tok);
     }
-    return window.fetch(path, { ...init, headers });
+    if (!headers.has("X-Requested-With")) {
+      headers.set("X-Requested-With", "loci-stage");
+    }
+    return window.fetch(path, { credentials: "same-origin", ...init, headers });
   }
 
   const state = {
@@ -49,14 +55,41 @@
     puppetEngine: null,
     live2dFailedUrl: "",
     puppetFailedUrl: "",
+    live2dLostPinKey: "",
+    renderToken: 0,
+    isRemote: Boolean(window.__LOCI_REMOTE_MODE__),
+    authRequired: false,
+    creatingChat: false,
+    projectItemsById: new Map(),
+
+    // Phase 3 & 4: Council Remote, Arrival Spotlight Queue & Status Badges
+    savingCouncilPrefs: false,
+    councilPinId: "",
+    councilPinSessionSeq: 0,
+    lastCouncilSessionId: "",
+    lastSpotlightId: "",
+    lastAutoSpotlightAt: 0,
+    spotlightQueue: [],
+    seenMemberSeq: new Map(),
+    councilRoundWatermark: 0,
+    spotlightCooldownTimer: 0,
+    quadMode: false,
+    isWidePanel: false,
+    quadEngines: new Map(),
+    quadSig: "",
   };
 
   const els = {
+    panelRoot: $("panel-root"),
     modelLabel: $("model-label"),
+    remotePill: $("remote-pill"),
+    btnNewChat: $("btn-new-chat"),
+    btnLogout: $("btn-logout"),
     activityPill: $("activity-pill"),
     activityLabel: $("activity-label"),
     btnRefresh: $("btn-refresh"),
 
+    stageCard: $("stage-card"),
     stageViewport: $("stage-viewport"),
     live2dCanvas: $("live2d-canvas"),
     puppetCanvas: $("puppet-canvas"),
@@ -71,6 +104,32 @@
     btnExpr: $("btn-expr"),
     btnPose: $("btn-pose"),
     btnCamReset: $("btn-cam-reset"),
+
+    councilLiveBar: $("council-live-bar"),
+    councilLiveDot: $("council-live-dot"),
+    councilLivePhase: $("council-live-phase"),
+    btnCouncilUnpin: $("btn-council-unpin"),
+    btnCouncilQuad: $("btn-council-quad"),
+    btnCouncilSheet: $("btn-council-sheet"),
+    councilQuadGrid: $("council-quad-grid"),
+    councilSpeechBar: $("council-speech-bar"),
+    councilSpeechSpeaker: $("council-speech-speaker"),
+    councilSpeechText: $("council-speech-text"),
+    councilDock: $("council-dock"),
+
+    councilCard: $("council-card"),
+    councilStatusPill: $("council-status-pill"),
+    councilSwitchCaption: $("council-switch-caption"),
+    councilToggle: $("council-toggle"),
+    councilMemberPills: $("council-member-pills"),
+    councilRoundsGroup: $("council-rounds-group"),
+    councilHint: $("council-hint"),
+
+    councilSheet: $("council-sheet"),
+    councilSheetEyebrow: $("council-sheet-eyebrow"),
+    councilSheetTitle: $("council-sheet-title"),
+    councilSheetBody: $("council-sheet-body"),
+    btnCouncilSheetClose: $("btn-council-sheet-close"),
 
     switcherCount: $("switcher-count"),
     switcherGrid: $("switcher-grid"),
@@ -92,6 +151,33 @@
 
     footConv: $("foot-conv"),
     toast: $("toast"),
+
+    authGate: $("auth-gate"),
+    authForm: $("auth-form"),
+    authTokenInput: $("auth-token-input"),
+    authError: $("auth-error"),
+    authSubmitBtn: $("auth-submit-btn"),
+
+    newChatDialog: $("new-chat-dialog"),
+    newChatForm: $("new-chat-form"),
+    ncPersona: $("nc-persona"),
+    ncModel: $("nc-model"),
+    ncProject: $("nc-project"),
+    ncProjectHint: $("nc-project-hint"),
+    btnNcAlias: $("btn-nc-alias"),
+    ncAliasRow: $("nc-alias-row"),
+    ncAliasInput: $("nc-alias-input"),
+    btnNcAliasSave: $("btn-nc-alias-save"),
+    ncTitle: $("nc-title"),
+    ncPrompt: $("nc-prompt"),
+    ncError: $("nc-error"),
+    ncResult: $("nc-result"),
+    ncCreatedId: $("nc-created-id"),
+    ncCreatedMsg: $("nc-created-msg"),
+    ncRecentList: $("nc-recent-list"),
+    btnNcClose: $("btn-nc-close"),
+    btnNcCancel: $("btn-nc-cancel"),
+    btnNcSubmit: $("btn-nc-submit"),
   };
 
   function showToast(msg) {
@@ -116,27 +202,81 @@
     const ts = Date.parse(isoStr);
     if (Number.isNaN(ts)) return "";
     const diffSec = Math.max(0, Math.floor((ts - Date.now()) / 1000));
-    const h = Math.floor(diffSec / 3600);
+    const d = Math.floor(diffSec / 86400);
+    const h = Math.floor((diffSec % 86400) / 3600);
     const m = Math.floor((diffSec % 3600) / 60);
+    if (d > 0) return `${d}d ${h}h`;
     if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
     return `${m}m`;
   }
 
+  function formatMemberStateBadge(member, moodObj) {
+    const st = String((member && member.state) || "").toLowerCase();
+    if (st === "timeout") return { text: "시간 초과", cls: "is-error", failed: true };
+    if (st === "format_error") return { text: "형식 오류", cls: "is-error", failed: true };
+    if (st === "error" || st === "absent") return { text: "불참", cls: "is-error", failed: true };
+    if (st === "retrying") return { text: "재시도 중", cls: "is-retrying", failed: false };
+    if (st === "thinking" && member && member.speaking) return { text: "생각 중", cls: "is-thinking", failed: false };
+    const moodText =
+      moodObj && moodObj.active && moodObj.mood && moodObj.mood !== "default"
+        ? String(moodObj.mood).toUpperCase()
+        : "READY";
+    return { text: member && member.speaking ? `● ${moodText}` : moodText, cls: "", failed: false };
+  }
+
+  function releaseLive2DEngine() {
+    if (state.live2dEngine) {
+      try {
+        state.live2dEngine.destroy();
+      } catch {}
+      state.live2dEngine = null;
+      // Replace canvas after explicit `loseContext()` so the next pin starts with a fresh WebGL2 context
+      if (els.live2dCanvas && els.live2dCanvas.parentNode) {
+        const fresh = document.createElement("canvas");
+        fresh.id = "live2d-canvas";
+        fresh.className = "live2d-canvas hidden";
+        fresh.setAttribute("aria-label", "Live2D 인터랙티브 캐릭터 스테이지");
+        els.live2dCanvas.replaceWith(fresh);
+        els.live2dCanvas = fresh;
+      }
+    } else if (els.live2dCanvas) {
+      els.live2dCanvas.classList.add("hidden");
+      els.live2dCanvas.classList.remove("is-loading", "is-crossfade-overlay");
+    }
+  }
+
   function ensureEngine() {
-    if (!state.live2dEngine && window.LociLive2DEngine) {
+    if (!state.live2dEngine && window.LociLive2DEngine && els.live2dCanvas) {
       state.live2dEngine = new window.LociLive2DEngine(els.live2dCanvas);
     }
     return state.live2dEngine;
   }
 
   function ensurePuppetEngine() {
-    if (!state.puppetEngine && window.LociPuppetEngine) {
+    if (!state.puppetEngine && window.LociPuppetEngine && els.puppetCanvas) {
       state.puppetEngine = new window.LociPuppetEngine(els.puppetCanvas);
       state.puppetEngine.onReaction = (label) => {
         els.stageExprLabel.textContent = label ? `REACT · ${label}` : "";
       };
     }
     return state.puppetEngine;
+  }
+
+  function destroyQuadEngines() {
+    for (const eng of state.quadEngines.values()) {
+      try {
+        eng.destroy();
+      } catch {}
+    }
+    state.quadEngines.clear();
+    state.quadSig = "";
+    if (els.councilQuadGrid) {
+      els.councilQuadGrid.textContent = "";
+      els.councilQuadGrid.classList.add("hidden");
+    }
+    if (els.stageViewport) {
+      els.stageViewport.classList.remove("is-quad");
+    }
   }
 
   function resolveStageImageUrl(visuals, activity) {
@@ -161,11 +301,39 @@
     return { url: "", label: "NO AVATAR" };
   }
 
-  async function syncVisualStage(activePersona, telemetry, runtime, liveMood) {
+  function showStaticAvatarStage(persona, vis, activity, tagOverride = "") {
+    els.mediaStage.classList.remove("hidden");
+    const media = resolveStageImageUrl(vis, activity);
+    els.stageModeTag.textContent = tagOverride || media.label;
+    if (media.url) {
+      if (els.stageImg.dataset.srcUrl !== media.url) {
+        els.stageImg.dataset.srcUrl = media.url;
+        els.stageImg.src = media.url;
+        els.stageImg.alt = `${persona.display_name || persona.id} 아바타`;
+      }
+      els.stageImg.classList.remove("hidden");
+      els.stagePlaceholder.classList.add("hidden");
+    } else {
+      els.stageImg.classList.add("hidden");
+      els.stagePlaceholder.classList.remove("hidden");
+      const ch = (persona.display_name || persona.id || "?").trim().charAt(0).toUpperCase();
+      els.placeholderInitial.textContent = ch || "?";
+    }
+    return media;
+  }
+
+  async function syncVisualStage(activePersona, telemetry, runtime, liveMood, opts = {}) {
+    const isCouncilLounge = Boolean(opts.isCouncilLounge);
+    const isManuallyPinned = Boolean(opts.isManuallyPinned);
+    const pinSessionKey = String(opts.pinSessionKey || "");
     const activity = (telemetry && telemetry.activity) || "idle";
     els.stageViewport.dataset.state = activity;
 
     if (!activePersona) {
+      state.renderToken++;
+      releaseLive2DEngine();
+      if (state.puppetEngine) state.puppetEngine.unload();
+      state.activeVisualSig = "";
       els.stagePersonaName.textContent = "페르소나 없음";
       els.stageModeTag.textContent = "EMPTY";
       els.live2dCanvas.classList.add("hidden");
@@ -180,57 +348,26 @@
       return;
     }
 
-    els.stagePersonaName.textContent = activePersona.display_name || activePersona.id;
+    const namePrefix = isCouncilLounge && isManuallyPinned ? "PIN · " : "";
+    els.stagePersonaName.textContent = `${namePrefix}${activePersona.display_name || activePersona.id}`;
     const vis = activePersona.visuals || {};
 
-    // 1. Live2D WebGL2 stage (.model3.json/.moc3)
-    if (vis.mode === "live2d" && vis.live2d && vis.live2d.model_url && state.live2dFailedUrl !== vis.live2d.model_url) {
-      const sig = `live2d:${activePersona.id}:${vis.live2d.model_url}`;
-      const eng = ensureEngine();
-      if (eng) {
-        eng.setActivity(activity);
-        eng.setLiveMood(liveMood);
-        if (state.activeVisualSig !== sig) {
-          if (state.puppetEngine) state.puppetEngine.unload();
-          state.activeVisualSig = sig;
-          els.mediaStage.classList.add("hidden");
-          els.puppetCanvas.classList.add("hidden");
-          els.live2dCanvas.classList.remove("hidden");
-          els.stageModeTag.textContent = "LIVE2D LOADING";
-          els.stageExprLabel.textContent = "";
-          try {
-            const info = await eng.loadModel(activePersona.id, vis.live2d.model_url, {
-              preferLocalVendor: Boolean(runtime && runtime.vendor_cubism_core),
-            });
-            els.stageModeTag.textContent = "LIVE2D WEBGL";
-            if (els.btnPose) els.btnPose.classList.add("hidden");
-            els.btnCamReset.classList.remove("hidden");
-            if (info.expressions && info.expressions.length > 0) {
-              els.btnExpr.classList.remove("hidden");
-            } else {
-              els.btnExpr.classList.add("hidden");
-            }
-            return;
-          } catch (err) {
-            state.live2dFailedUrl = vis.live2d.model_url;
-            state.activeVisualSig = "";
-            showToast(`Live2D 로드 실패 — 폴백 전환 (${err.message})`);
-          }
-        } else {
-          return;
-        }
-      }
-    }
-
-    // 2. Built-in 2.5D Spring-Physics Puppet stage (personas/<id>/puppet/puppet.json)
-    if (vis.mode === "puppet" && vis.puppet && vis.puppet.manifest_url && state.puppetFailedUrl !== vis.puppet.manifest_url) {
-      const sig = `puppet:${activePersona.id}:${vis.puppet.manifest_url}`;
+    // 1. 2.5D Spring-Physics Puppet (preferred in both solo and Council Spotlight; 4-persona LRU pooled)
+    if (
+      vis.puppet &&
+      vis.puppet.manifest_url &&
+      (vis.mode === "puppet" || isCouncilLounge) &&
+      state.puppetFailedUrl !== vis.puppet.manifest_url
+    ) {
+      const mver = vis.puppet.mtime_ns || 0;
+      const sig = `puppet:${activePersona.id}:${vis.puppet.manifest_url}:${mver}`;
       const peng = ensurePuppetEngine();
       if (peng) {
         peng.setActivity(activity);
         peng.setLiveMood(liveMood);
         if (state.activeVisualSig !== sig) {
-          if (state.live2dEngine) state.live2dEngine.unloadModel();
+          const myToken = ++state.renderToken;
+          releaseLive2DEngine();
           state.activeVisualSig = sig;
           els.mediaStage.classList.add("hidden");
           els.live2dCanvas.classList.add("hidden");
@@ -238,27 +375,22 @@
           els.stageModeTag.textContent = "2.5D LOADING";
           els.stageExprLabel.textContent = "";
           try {
-            const info = await peng.loadPuppet(activePersona.id, vis.puppet.manifest_url);
+            const bustUrl = mver ? `${vis.puppet.manifest_url}?v=${mver}` : vis.puppet.manifest_url;
+            const info = await peng.loadPuppet(activePersona.id, bustUrl);
+            if (myToken !== state.renderToken || !info) return;
             peng.setLiveMood(liveMood);
-            els.stageModeTag.textContent = "2.5D PUPPET";
+            els.stageModeTag.textContent = isCouncilLounge ? "2.5D SPOTLIGHT" : "2.5D PUPPET";
             els.btnCamReset.classList.remove("hidden");
-            if (info.expressions && info.expressions.length > 1) {
-              els.btnExpr.classList.remove("hidden");
-            } else {
-              els.btnExpr.classList.add("hidden");
-            }
+            els.btnExpr.classList.toggle("hidden", !(info.expressions && info.expressions.length > 1));
             if (els.btnPose) {
-              if (info.poses && info.poses.length > 1) {
-                els.btnPose.classList.remove("hidden");
-              } else {
-                els.btnPose.classList.add("hidden");
-              }
+              els.btnPose.classList.toggle("hidden", !(info.poses && info.poses.length > 1));
             }
             if (liveMood && liveMood.active && liveMood.mood && liveMood.mood !== "default") {
               els.stageExprLabel.textContent = `MOOD · ${String(liveMood.mood).toUpperCase()}`;
             }
             return;
           } catch (err) {
+            if (myToken !== state.renderToken) return;
             state.puppetFailedUrl = vis.puppet.manifest_url;
             state.activeVisualSig = "";
             showToast(`2.5D 퍼펫 로드 실패 (${err.message})`);
@@ -276,45 +408,865 @@
       }
     }
 
-    // 3. Fallback to emotion stage image or SSOT avatar
-    if (state.live2dEngine) {
-      state.live2dEngine.unloadModel();
+    // 2. Live2D WebGL2 stage (Exclusive Policy B: solo always allowed; Council auto-rotation uses avatar; lazy-load ONLY on manual pin)
+    const hasLive2D = Boolean(vis.live2d && vis.live2d.model_url && state.live2dFailedUrl !== vis.live2d.model_url);
+    const live2dAllowed = hasLive2D && (!isCouncilLounge || isManuallyPinned);
+    const pinLockedByLoss = Boolean(
+      hasLive2D &&
+        state.live2dLostPinKey &&
+        state.live2dLostPinKey === (pinSessionKey || `solo:${activePersona.id}`)
+    );
+
+    if (live2dAllowed && !pinLockedByLoss) {
+      const sig = `live2d:${activePersona.id}:${vis.live2d.model_url}:${pinSessionKey}`;
+      if (state.activeVisualSig === sig && state.live2dEngine && !state.live2dEngine.contextLost) {
+        state.live2dEngine.setActivity(activity);
+        state.live2dEngine.setLiveMood(liveMood);
+        return;
+      }
+
+      const myToken = ++state.renderToken;
+      if (state.puppetEngine) state.puppetEngine.unload();
+      els.puppetCanvas.classList.add("hidden");
+      releaseLive2DEngine();
+
+      // Keep static avatar visible during Live2D load until first frame crossfade
+      showStaticAvatarStage(activePersona, vis, activity, "LIVE2D LOADING");
+      els.stageExprLabel.textContent = "";
+      els.btnExpr.classList.add("hidden");
+      if (els.btnPose) els.btnPose.classList.add("hidden");
+      els.btnCamReset.classList.add("hidden");
+
+      const eng = ensureEngine();
+      if (eng) {
+        state.activeVisualSig = sig;
+        els.live2dCanvas.classList.remove("hidden");
+        els.live2dCanvas.classList.add("is-crossfade-overlay", "is-loading");
+        eng.setActivity(activity);
+        eng.setLiveMood(liveMood);
+        eng.onFirstFrame = () => {
+          if (myToken !== state.renderToken) return;
+          els.live2dCanvas.classList.remove("is-loading");
+          setTimeout(() => {
+            if (myToken !== state.renderToken) return;
+            els.mediaStage.classList.add("hidden");
+            els.live2dCanvas.classList.remove("is-crossfade-overlay");
+          }, 200);
+        };
+        eng.onContextLost = () => {
+          const lossKey = pinSessionKey || `solo:${activePersona.id}`;
+          state.live2dLostPinKey = lossKey;
+          state.activeVisualSig = "";
+          releaseLive2DEngine();
+          els.btnExpr.classList.add("hidden");
+          if (els.btnPose) els.btnPose.classList.add("hidden");
+          els.btnCamReset.classList.add("hidden");
+          showStaticAvatarStage(activePersona, vis, activity, "AVATAR · GL FALLBACK");
+          showToast("WebGL 컨텍스트 손실 — 이번 핀 세션은 아바타로 유지합니다");
+        };
+        try {
+          const info = await eng.loadModel(activePersona.id, vis.live2d.model_url, {
+            preferLocalVendor: Boolean(runtime && runtime.vendor_cubism_core),
+          });
+          if (myToken !== state.renderToken || !info) {
+            if (myToken !== state.renderToken) releaseLive2DEngine();
+            return;
+          }
+          els.stageModeTag.textContent = isCouncilLounge ? "LIVE2D PINNED" : "LIVE2D WEBGL";
+          if (els.btnPose) els.btnPose.classList.add("hidden");
+          els.btnCamReset.classList.remove("hidden");
+          els.btnExpr.classList.toggle("hidden", !(info.expressions && info.expressions.length > 0));
+          return;
+        } catch (err) {
+          if (myToken !== state.renderToken) return;
+          state.live2dFailedUrl = vis.live2d.model_url;
+          state.activeVisualSig = "";
+          releaseLive2DEngine();
+          showToast(`Live2D 로드 실패 — 아바타 폴백 (${err.message})`);
+        }
+      }
     }
-    if (state.puppetEngine) {
-      state.puppetEngine.unload();
-    }
+
+    // 3. Static Avatar / Stage Image Fallback
+    state.renderToken++;
+    releaseLive2DEngine();
+    if (state.puppetEngine) state.puppetEngine.unload();
     els.live2dCanvas.classList.add("hidden");
     els.puppetCanvas.classList.add("hidden");
-    els.mediaStage.classList.remove("hidden");
     els.btnExpr.classList.add("hidden");
     if (els.btnPose) els.btnPose.classList.add("hidden");
     els.btnCamReset.classList.add("hidden");
-    els.stageExprLabel.textContent = "";
+    els.stageExprLabel.textContent =
+      liveMood && liveMood.active && liveMood.mood && liveMood.mood !== "default"
+        ? `MOOD · ${String(liveMood.mood).toUpperCase()}`
+        : "";
 
-    const media = resolveStageImageUrl(vis, activity);
-    const mediaSig = `media:${activePersona.id}:${media.url}`;
-    els.stageModeTag.textContent = media.label;
+    let tagOverride = "";
+    if (hasLive2D && isCouncilLounge && !isManuallyPinned) {
+      tagOverride = "AUTO · AVATAR (핀 시 L2D)";
+    } else if (pinLockedByLoss) {
+      tagOverride = "AVATAR · GL FALLBACK";
+    }
+    const media = showStaticAvatarStage(activePersona, vis, activity, tagOverride);
+    state.activeVisualSig = `media:${activePersona.id}:${media.url}:${tagOverride}`;
+  }
 
-    if (media.url) {
-      if (state.activeVisualSig !== mediaSig) {
-        state.activeVisualSig = mediaSig;
-        els.stageImg.src = media.url;
-        els.stageImg.alt = `${activePersona.display_name || activePersona.id} 아바타`;
+  function getCouncilInfo(snap) {
+    const council = (snap && snap.council) || {};
+    const prefs = council.prefs || { enabled: false, personas: [], rounds: 3 };
+    const live = council.live || { active: false, status: "idle", participants: [] };
+    return { prefs, live };
+  }
+
+  function resolvePersonaById(snap, pid) {
+    if (!snap || !pid) return null;
+    if (snap.active_persona && snap.active_persona.id === pid) return snap.active_persona;
+    const rows = Array.isArray(snap.personas) ? snap.personas : [];
+    return rows.find((p) => p && p.id === pid) || null;
+  }
+
+  function resolveMemberMood(snap, pid, liveParticipant = null) {
+    const lpState = String((liveParticipant && liveParticipant.state) || "").toLowerCase();
+    if (lpState === "timeout" || lpState === "format_error" || lpState === "error" || lpState === "absent") {
+      return { active: false, persona_id: pid, mood: "default", pose: "", updated_at: 0 };
+    }
+    const allMoods = (snap && snap.moods) || {};
+    const fromStore = allMoods[pid];
+    if (fromStore && fromStore.active && fromStore.mood && fromStore.mood !== "default") {
+      return fromStore;
+    }
+    if (liveParticipant && liveParticipant.mood && liveParticipant.mood !== "default") {
+      return {
+        active: true,
+        persona_id: pid,
+        mood: liveParticipant.mood,
+        pose: "",
+        fx: null,
+        source: "council",
+        updated_at: Number(liveParticipant.updated_at || 0),
+        expires_at: null,
+      };
+    }
+    return fromStore || { active: false, persona_id: pid, mood: "default", pose: "", updated_at: 0 };
+  }
+
+  function buildCouncilRoster(snap) {
+    const { prefs, live } = getCouncilInfo(snap);
+    const allRows = Array.isArray(snap && snap.personas) ? snap.personas : [];
+    const byId = new Map(allRows.map((p) => [p.id, p]));
+    const liveParts = Array.isArray(live.participants) ? live.participants : [];
+    const liveById = new Map(liveParts.map((p) => [p.id, p]));
+
+    if (live.active && liveParts.length > 0) {
+      return liveParts.slice(0, MAX_COUNCIL_PARTICIPANTS).map((lp) => {
+        const base = byId.get(lp.id) || {};
+        return {
+          id: lp.id,
+          display_name: lp.display_name || base.display_name || lp.id,
+          specialty: lp.specialty || base.specialty || "",
+          model: lp.model || base.council_model || "inherit",
+          effort: lp.effort || base.council_effort || "auto",
+          mood: lp.mood || "default",
+          state: lp.state || (lp.speaking ? "thinking" : "done"),
+          error_reason: lp.error_reason || "",
+          round_id: Number(lp.round_id || live.current_round || 1),
+          seq: Number(lp.seq || 0),
+          duration_ms: Number(lp.duration_ms || 0),
+          speaking: Boolean(lp.speaking),
+          latest_stance: lp.latest_stance || "",
+          latest_speech: lp.latest_speech || "",
+          updated_at: Number(lp.updated_at || 0),
+          avatar_url: base.avatar_url || "",
+          visuals: base.visuals || (snap.active_persona && snap.active_persona.id === lp.id ? snap.active_persona.visuals : {}),
+        };
+      });
+    }
+
+    const activeId = String((snap && snap.active_persona && snap.active_persona.id) || "");
+    let defaultIds = allRows.map((p) => p.id);
+    if (defaultIds.length > MAX_COUNCIL_PARTICIPANTS && activeId && defaultIds.includes(activeId)) {
+      defaultIds = [activeId, ...defaultIds.filter((id) => id !== activeId)];
+    }
+    const selectedIds = (
+      Array.isArray(prefs.personas) && prefs.personas.length
+        ? prefs.personas.filter((pid) => byId.has(pid))
+        : defaultIds
+    ).slice(0, MAX_COUNCIL_PARTICIPANTS);
+
+    return selectedIds.map((pid) => {
+      const base = byId.get(pid) || { id: pid };
+      const lp = liveById.get(pid) || null;
+      return {
+        id: pid,
+        display_name: base.display_name || pid,
+        specialty: base.specialty || (lp && lp.specialty) || "",
+        model: base.council_model || (lp && lp.model) || "inherit",
+        effort: base.council_effort || (lp && lp.effort) || "auto",
+        mood: (lp && lp.mood) || "default",
+        state: (lp && lp.state) || "done",
+        error_reason: (lp && lp.error_reason) || "",
+        round_id: Number((lp && lp.round_id) || 0),
+        seq: Number((lp && lp.seq) || 0),
+        duration_ms: Number((lp && lp.duration_ms) || 0),
+        speaking: false,
+        latest_stance: (lp && lp.latest_stance) || "",
+        latest_speech: (lp && lp.latest_speech) || "",
+        updated_at: Number((lp && lp.updated_at) || 0),
+        avatar_url: base.avatar_url || "",
+        visuals: base.visuals || (snap.active_persona && snap.active_persona.id === pid ? snap.active_persona.visuals : {}),
+      };
+    });
+  }
+
+  function arbitrateSpotlight(snap, roster, live) {
+    if (!roster.length) return { member: null, isPinned: false };
+
+    // Reset pin, arrival queue, and sequence watermarks when a brand-new council session begins
+    const sessId = String(live.session_id || "");
+    if (live.active && sessId && sessId !== state.lastCouncilSessionId) {
+      state.lastCouncilSessionId = sessId;
+      state.councilPinId = "";
+      state.councilPinSessionSeq++;
+      state.live2dLostPinKey = "";
+      state.lastSpotlightId = "";
+      state.lastAutoSpotlightAt = 0;
+      state.spotlightQueue = [];
+      state.seenMemberSeq.clear();
+      state.councilRoundWatermark = Number(live.current_round || 1);
+      clearTimeout(state.spotlightCooldownTimer);
+    }
+
+    // Drop stale queued entries when the council advances to a newer round
+    const curRound = Number(live.current_round || 0);
+    if (live.active && curRound > state.councilRoundWatermark) {
+      state.councilRoundWatermark = curRound;
+      state.spotlightQueue = state.spotlightQueue.filter((item) => item.roundId >= curRound);
+    }
+
+    // 1. Manual Pin always takes top priority while the pinned member is in the roster
+    if (state.councilPinId) {
+      const pinned = roster.find((m) => m.id === state.councilPinId);
+      if (pinned) {
+        return { member: pinned, isPinned: true };
       }
-      els.stageImg.classList.remove("hidden");
-      els.stagePlaceholder.classList.add("hidden");
-    } else {
-      state.activeVisualSig = mediaSig;
-      els.stageImg.classList.add("hidden");
-      els.stagePlaceholder.classList.remove("hidden");
-      const ch = (activePersona.display_name || activePersona.id || "?").trim().charAt(0).toUpperCase();
-      els.placeholderInitial.textContent = ch || "?";
+      state.councilPinId = "";
+    }
+
+    // 2. Arrival-order spotlight queue guarded by monotonic `seq` + `round_id` watermark
+    if (live.active) {
+      const freshArrivals = [];
+      for (const m of roster) {
+        const mSeq = Number(m.seq || 0);
+        const mRound = Number(m.round_id || curRound || 1);
+        const prevSeq = state.seenMemberSeq.get(m.id) || 0;
+        // Ignore stale events from previous rounds or already-consumed sequences
+        if (mRound > 0 && curRound > 0 && mRound < curRound) {
+          continue;
+        }
+        if (mSeq > prevSeq) {
+          state.seenMemberSeq.set(m.id, mSeq);
+          const isCompletedSpeech = m.state === "done" && Boolean(m.latest_stance || m.latest_speech);
+          if (isCompletedSpeech) {
+            freshArrivals.push({ id: m.id, seq: mSeq, roundId: mRound });
+          }
+        }
+      }
+      freshArrivals.sort((a, b) => a.seq - b.seq);
+      for (const arr of freshArrivals) {
+        const alreadyQueued = state.spotlightQueue.some((q) => q.id === arr.id && q.seq >= arr.seq);
+        if (!alreadyQueued && arr.id !== state.lastSpotlightId) {
+          state.spotlightQueue.push(arr);
+        }
+      }
+
+      const now = Date.now();
+      const elapsed = now - state.lastAutoSpotlightAt;
+      if (state.spotlightQueue.length > 0) {
+        if (!state.lastSpotlightId || elapsed >= SPOTLIGHT_HOLD_MS) {
+          while (state.spotlightQueue.length > 0) {
+            const nextItem = state.spotlightQueue.shift();
+            if (nextItem.roundId > 0 && curRound > 0 && nextItem.roundId < curRound) continue;
+            const nextMember = roster.find((m) => m.id === nextItem.id);
+            if (nextMember) {
+              state.lastSpotlightId = nextMember.id;
+              state.lastAutoSpotlightAt = now;
+              clearTimeout(state.spotlightCooldownTimer);
+              if (state.spotlightQueue.length > 0) {
+                state.spotlightCooldownTimer = setTimeout(() => {
+                  if (!state.councilPinId && state.snap) syncStageAndCouncil(state.snap);
+                }, SPOTLIGHT_HOLD_MS + 40);
+              }
+              return { member: nextMember, isPinned: false };
+            }
+          }
+        } else {
+          clearTimeout(state.spotlightCooldownTimer);
+          state.spotlightCooldownTimer = setTimeout(() => {
+            if (!state.councilPinId && state.snap) syncStageAndCouncil(state.snap);
+          }, Math.max(200, SPOTLIGHT_HOLD_MS - elapsed + 40));
+          const held = roster.find((m) => m.id === state.lastSpotlightId);
+          if (held) return { member: held, isPinned: false };
+        }
+      }
+    }
+
+    // 3. Fallback: current spotlight -> chair_id -> active_persona -> first participant
+    const chairId = String(live.chair_id || "");
+    const activeId = String((snap && snap.active_persona && snap.active_persona.id) || "");
+    const chosen =
+      roster.find((m) => m.id === state.lastSpotlightId) ||
+      roster.find((m) => m.id === chairId) ||
+      roster.find((m) => m.id === activeId) ||
+      roster[0];
+    state.lastSpotlightId = chosen.id;
+    return { member: chosen, isPinned: false };
+  }
+
+  function renderCouncilRemote(snap) {
+    if (!els.councilCard) return;
+    const { prefs, live } = getCouncilInfo(snap);
+    const personas = Array.isArray(snap && snap.personas) ? snap.personas : [];
+    const enabled = Boolean(prefs.enabled);
+    const rounds = Number(prefs.rounds || 3);
+    const allIds = personas.map((p) => p.id);
+    const activeId = String((snap && snap.active_persona && snap.active_persona.id) || "");
+    let defaultIds = allIds;
+    if (defaultIds.length > MAX_COUNCIL_PARTICIPANTS && activeId && defaultIds.includes(activeId)) {
+      defaultIds = [activeId, ...defaultIds.filter((id) => id !== activeId)];
+    }
+    const explicitIds = Array.isArray(prefs.personas)
+      ? prefs.personas.filter((id) => allIds.includes(id)).slice(0, MAX_COUNCIL_PARTICIPANTS)
+      : [];
+    const effectiveSet = new Set(explicitIds.length ? explicitIds : defaultIds.slice(0, MAX_COUNCIL_PARTICIPANTS));
+
+    els.councilCard.classList.toggle("is-enabled", enabled || live.active);
+    if (els.councilToggle) {
+      els.councilToggle.checked = enabled;
+      els.councilToggle.disabled = state.savingCouncilPrefs;
+    }
+    if (els.councilSwitchCaption) {
+      els.councilSwitchCaption.textContent = enabled ? "원탁 ON" : "원탁 OFF";
+    }
+    if (els.councilStatusPill) {
+      if (live.active) {
+        els.councilStatusPill.textContent = `LIVE · R${live.current_round || 1}/${live.total_rounds || rounds}`;
+        els.councilStatusPill.className = "council-status-pill is-live";
+      } else if (enabled) {
+        els.councilStatusPill.textContent = `ON · ${effectiveSet.size}/${MAX_COUNCIL_PARTICIPANTS}명 · ${rounds}R`;
+        els.councilStatusPill.className = "council-status-pill is-on";
+      } else {
+        els.councilStatusPill.textContent = "OFF";
+        els.councilStatusPill.className = "council-status-pill";
+      }
+    }
+
+    if (els.councilMemberPills) {
+      els.councilMemberPills.textContent = "";
+      for (const p of personas) {
+        const selected = effectiveSet.has(p.id);
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "council-member-pill";
+        btn.setAttribute("aria-pressed", selected ? "true" : "false");
+        btn.disabled = state.savingCouncilPrefs;
+        btn.title = p.specialty ? `${p.display_name} · ${p.specialty}` : p.display_name || p.id;
+
+        const chk = document.createElement("span");
+        chk.className = "council-member-check";
+        chk.setAttribute("aria-hidden", "true");
+        chk.textContent = selected ? "✓" : "+";
+
+        const label = document.createElement("span");
+        label.textContent = p.display_name || p.id;
+
+        btn.append(chk, label);
+        btn.addEventListener("click", () => {
+          const next = new Set(effectiveSet);
+          if (next.has(p.id)) {
+            if (next.size <= 1) {
+              showToast("최소 1명 이상 선택되어야 합니다 (최대 4명)");
+              return;
+            }
+            next.delete(p.id);
+          } else {
+            if (next.size >= MAX_COUNCIL_PARTICIPANTS) {
+              showToast(`원탁 최대 참여 인원은 ${MAX_COUNCIL_PARTICIPANTS}명입니다`);
+              return;
+            }
+            next.add(p.id);
+          }
+          const ordered = allIds.filter((id) => next.has(id)).slice(0, MAX_COUNCIL_PARTICIPANTS);
+          const payloadIds = allIds.length <= MAX_COUNCIL_PARTICIPANTS && ordered.length === allIds.length ? [] : ordered;
+          saveCouncilPrefs({ personas: payloadIds });
+        });
+        els.councilMemberPills.append(btn);
+      }
+    }
+
+    if (els.councilRoundsGroup) {
+      for (const btn of els.councilRoundsGroup.querySelectorAll(".round-btn")) {
+        const val = Number(btn.dataset.rounds || 3);
+        btn.setAttribute("aria-pressed", val === rounds ? "true" : "false");
+        btn.disabled = state.savingCouncilPrefs;
+      }
+    }
+
+    if (els.councilHint) {
+      if (live.active) {
+        els.councilHint.textContent = live.phase || "원탁 진행 중";
+      } else if (enabled) {
+        const warn = effectiveSet.size < 2 ? " · 2명 이상 권장" : "";
+        els.councilHint.textContent = `채팅 입력 시 자동 발동${warn}`;
+      } else {
+        els.councilHint.textContent = live.has_detail ? "꺼짐 · 최근 발언록 보기 가능" : "꺼짐 · 1:1 대화";
+      }
     }
   }
 
-  function renderSwitcher(personas) {
+  async function saveCouncilPrefs(patch) {
+    if (state.savingCouncilPrefs) return;
+    state.savingCouncilPrefs = true;
+    if (state.snap) renderCouncilRemote(state.snap);
+    try {
+      const res = await sidecarFetch("/api/council/prefs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      if (typeof patch.enabled === "boolean") {
+        if (!patch.enabled) {
+          state.councilPinId = "";
+          state.quadMode = false;
+          destroyQuadEngines();
+        }
+        showToast(patch.enabled ? "원탁 리모컨 ON — 다음 입력부터 원탁 발동" : "원탁 리모컨 OFF — 1:1 대화 복귀");
+      } else if (typeof patch.rounds === "number") {
+        showToast(`원탁 라운드 설정: ${patch.rounds}R`);
+      } else if (Array.isArray(patch.personas)) {
+        const count = patch.personas.length || ((state.snap && state.snap.personas && state.snap.personas.length) || 0);
+        showToast(`원탁 참여 인원: ${count}명`);
+      }
+      state.etag = "";
+      await poll({ force: true });
+    } catch (err) {
+      showToast(`원탁 설정 저장 실패: ${err.message}`);
+    } finally {
+      state.savingCouncilPrefs = false;
+      if (state.snap) renderCouncilRemote(state.snap);
+    }
+  }
+
+  function renderCouncilDock(roster, spotlightId, snap) {
+    if (!els.councilDock) return;
+    const dockMembers = roster.filter((m) => m.id !== spotlightId).slice(0, 3);
+    if (!dockMembers.length) {
+      els.councilDock.classList.add("hidden");
+      els.councilDock.textContent = "";
+      return;
+    }
+
+    els.councilDock.classList.remove("hidden");
+    els.councilDock.dataset.count = String(dockMembers.length);
+    els.councilDock.textContent = "";
+
+    for (const m of dockMembers) {
+      const moodObj = resolveMemberMood(snap, m.id, m);
+      const badge = formatMemberStateBadge(m, moodObj);
+      const slot = document.createElement("button");
+      slot.type = "button";
+      slot.className = `dock-slot${badge.cls ? ` ${badge.cls}` : m.speaking ? " is-speaking" : ""}`;
+      slot.setAttribute("aria-label", `${m.display_name} 스포트라이트 핀 고정`);
+      if (m.error_reason) slot.title = m.error_reason;
+
+      const top = document.createElement("div");
+      top.className = "dock-slot-top";
+
+      const avWrap = document.createElement("span");
+      avWrap.className = "dock-avatar-wrap";
+      if (m.avatar_url) {
+        const img = document.createElement("img");
+        img.className = "dock-avatar-img";
+        img.src = m.avatar_url;
+        img.alt = "";
+        avWrap.append(img);
+      } else {
+        avWrap.textContent = (m.display_name || m.id || "?").trim().charAt(0).toUpperCase();
+      }
+
+      const info = document.createElement("div");
+      info.className = "dock-slot-info";
+
+      const nameEl = document.createElement("span");
+      nameEl.className = "dock-slot-name";
+      nameEl.textContent = m.display_name || m.id;
+
+      const moodEl = document.createElement("span");
+      moodEl.className = `dock-slot-mood${badge.cls ? ` ${badge.cls}` : ""}`;
+      moodEl.textContent = badge.text;
+
+      info.append(nameEl, moodEl);
+      top.append(avWrap, info);
+
+      const stance = document.createElement("span");
+      stance.className = "dock-slot-stance";
+      stance.textContent = m.error_reason || m.latest_stance || m.specialty || "대기 중";
+
+      slot.append(top, stance);
+      slot.addEventListener("click", () => {
+        state.councilPinId = m.id;
+        state.councilPinSessionSeq++;
+        state.live2dLostPinKey = "";
+        state.quadMode = false;
+        destroyQuadEngines();
+        if (state.snap) syncStageAndCouncil(state.snap);
+      });
+      els.councilDock.append(slot);
+    }
+  }
+
+  async function syncQuadView(roster, snap) {
+    if (!els.councilQuadGrid) return;
+    const members = roster.slice(0, 4);
+    const sig = members.map((m) => `${m.id}:${(m.visuals && m.visuals.puppet && m.visuals.puppet.mtime_ns) || 0}`).join("|");
+
+    releaseLive2DEngine();
+    if (state.puppetEngine) state.puppetEngine.unload();
+    state.activeVisualSig = "";
+    els.live2dCanvas.classList.add("hidden");
+    els.puppetCanvas.classList.add("hidden");
+    els.mediaStage.classList.add("hidden");
+    els.btnExpr.classList.add("hidden");
+    if (els.btnPose) els.btnPose.classList.add("hidden");
+    els.btnCamReset.classList.add("hidden");
+    els.councilQuadGrid.classList.remove("hidden");
+    els.stageViewport.classList.add("is-quad");
+
+    if (state.quadSig !== sig) {
+      destroyQuadEngines();
+      els.councilQuadGrid.classList.remove("hidden");
+      els.stageViewport.classList.add("is-quad");
+      state.quadSig = sig;
+      for (const m of members) {
+        const cell = document.createElement("div");
+        cell.className = `quad-cell${m.speaking ? " is-speaking" : ""}`;
+        cell.dataset.memberId = m.id;
+        cell.title = `${m.display_name} 클릭 시 스포트라이트 확대`;
+
+        const vis = m.visuals || {};
+        if (vis.puppet && vis.puppet.manifest_url && window.LociPuppetEngine) {
+          const cv = document.createElement("canvas");
+          cv.className = "quad-cell-canvas";
+          cell.append(cv);
+          const eng = new window.LociPuppetEngine(cv, { interactive: false, maxFps: 15 });
+          state.quadEngines.set(m.id, eng);
+          const mver = vis.puppet.mtime_ns || 0;
+          const bustUrl = mver ? `${vis.puppet.manifest_url}?v=${mver}` : vis.puppet.manifest_url;
+          eng.loadPuppet(m.id, bustUrl).then(() => {
+            eng.setLiveMood(resolveMemberMood(snap, m.id, m));
+          }).catch(() => {});
+        } else if (m.avatar_url) {
+          const img = document.createElement("img");
+          img.className = "quad-cell-avatar";
+          img.src = m.avatar_url;
+          img.alt = m.display_name || m.id;
+          cell.append(img);
+        }
+
+        const foot = document.createElement("div");
+        foot.className = "quad-cell-footer";
+        const nm = document.createElement("span");
+        nm.textContent = m.display_name || m.id;
+        const md = document.createElement("span");
+        const moodObj = resolveMemberMood(snap, m.id, m);
+        const badge = formatMemberStateBadge(m, moodObj);
+        md.className = `quad-cell-mood${badge.cls ? ` ${badge.cls}` : ""}`;
+        md.textContent = badge.text;
+        foot.append(nm, md);
+        cell.append(foot);
+
+        cell.addEventListener("click", () => {
+          state.quadMode = false;
+          state.councilPinId = m.id;
+          state.councilPinSessionSeq++;
+          state.live2dLostPinKey = "";
+          destroyQuadEngines();
+          if (state.snap) syncStageAndCouncil(state.snap);
+        });
+        els.councilQuadGrid.append(cell);
+      }
+    } else {
+      for (const m of members) {
+        const eng = state.quadEngines.get(m.id);
+        const moodObj = resolveMemberMood(snap, m.id, m);
+        if (eng) {
+          eng.setActivity((snap.telemetry && snap.telemetry.activity) || "idle");
+          eng.setLiveMood(moodObj);
+        }
+        const cell = els.councilQuadGrid.querySelector(`.quad-cell[data-member-id="${CSS.escape(m.id)}"]`);
+        if (cell) {
+          cell.classList.toggle("is-speaking", Boolean(m.speaking));
+          const md = cell.querySelector(".quad-cell-mood");
+          if (md) {
+            const badge = formatMemberStateBadge(m, moodObj);
+            md.className = `quad-cell-mood${badge.cls ? ` ${badge.cls}` : ""}`;
+            md.textContent = badge.text;
+          }
+        }
+      }
+    }
+  }
+
+  async function syncStageAndCouncil(snap) {
+    if (!snap) return;
+    const { prefs, live } = getCouncilInfo(snap);
+    const isCouncilLounge = Boolean(live.active || prefs.enabled);
+    const showLiveBar = Boolean(isCouncilLounge || live.has_detail);
+
+    if (els.councilLiveBar) {
+      els.councilLiveBar.classList.toggle("hidden", !showLiveBar);
+    }
+    if (els.councilLiveDot) {
+      els.councilLiveDot.className = `council-live-dot${live.active ? " is-live" : prefs.enabled ? " is-standby" : ""}`;
+    }
+    if (els.councilLivePhase) {
+      if (live.active) {
+        const rTag = live.total_rounds ? `R${live.current_round || 1}/${live.total_rounds}` : "LIVE";
+        els.councilLivePhase.textContent = `${rTag} · ${live.phase || live.topic || "원탁 진행 중"}`;
+      } else if (prefs.enabled) {
+        const rosterPreview = buildCouncilRoster(snap);
+        els.councilLivePhase.textContent = `COUNCIL STANDBY · ${rosterPreview.length}명 · ${prefs.rounds || 3}R`;
+      } else if (live.has_detail) {
+        els.councilLivePhase.textContent = `최근 원탁 · ${live.topic || live.status || "완료"}`;
+      }
+    }
+    if (els.btnCouncilSheet) {
+      els.btnCouncilSheet.classList.toggle("hidden", !live.has_detail);
+    }
+
+    if (!isCouncilLounge) {
+      state.quadMode = false;
+      destroyQuadEngines();
+      if (els.btnCouncilUnpin) els.btnCouncilUnpin.classList.add("hidden");
+      if (els.btnCouncilQuad) els.btnCouncilQuad.classList.add("hidden");
+      if (els.councilSpeechBar) els.councilSpeechBar.classList.add("hidden");
+      if (els.councilDock) els.councilDock.classList.add("hidden");
+      await syncVisualStage(snap.active_persona, snap.telemetry, snap.runtime, snap.mood, {
+        isCouncilLounge: false,
+        isManuallyPinned: false,
+      });
+      return;
+    }
+
+    const roster = buildCouncilRoster(snap);
+    if (els.btnCouncilQuad) {
+      const canQuad = roster.length >= 2;
+      els.btnCouncilQuad.classList.toggle("hidden", !canQuad);
+      els.btnCouncilQuad.setAttribute("aria-pressed", state.quadMode && state.isWidePanel ? "true" : "false");
+    }
+
+    if (state.quadMode && state.isWidePanel && roster.length >= 2) {
+      if (els.btnCouncilUnpin) els.btnCouncilUnpin.classList.add("hidden");
+      if (els.councilDock) els.councilDock.classList.add("hidden");
+      if (els.councilSpeechBar) {
+        const summaryText = live.consensus_summary || live.topic || "와이드 2x2 멀티 라운지 (셀 클릭 시 스포트라이트 확대)";
+        els.councilSpeechBar.classList.remove("hidden");
+        els.councilSpeechSpeaker.textContent = live.active ? "LIVE 2x2" : "LOUNGE 2x2";
+        els.councilSpeechText.textContent = summaryText;
+      }
+      await syncQuadView(roster, snap);
+      return;
+    }
+
+    destroyQuadEngines();
+    const { member: spotlight, isPinned } = arbitrateSpotlight(snap, roster, live);
+    if (els.btnCouncilUnpin) {
+      els.btnCouncilUnpin.classList.toggle("hidden", !isPinned);
+    }
+
+    if (spotlight) {
+      const spMood = resolveMemberMood(snap, spotlight.id, spotlight);
+      const pinSessionKey = isPinned ? `pin:${spotlight.id}:${state.councilPinSessionSeq}` : "";
+      await syncVisualStage(spotlight, snap.telemetry, snap.runtime, spMood, {
+        isCouncilLounge: true,
+        isManuallyPinned: isPinned,
+        pinSessionKey,
+      });
+
+      if (els.councilSpeechBar) {
+        const line =
+          spotlight.latest_stance ||
+          (spotlight.latest_speech ? spotlight.latest_speech.replace(/\s+/g, " ").trim() : "") ||
+          live.consensus_summary ||
+          spotlight.specialty ||
+          "채팅창에 안건을 입력하면 선택된 페르소나 원탁이 자동 시작됩니다.";
+        els.councilSpeechBar.classList.remove("hidden");
+        els.councilSpeechSpeaker.textContent = spotlight.display_name || spotlight.id;
+        els.councilSpeechText.textContent = line;
+      }
+      renderCouncilDock(roster, spotlight.id, snap);
+    }
+  }
+
+  function renderCouncilSheetContent(detail) {
+    if (!els.councilSheetBody) return;
+    els.councilSheetBody.textContent = "";
+    const d = detail || {};
+    const parts = Array.isArray(d.participants) ? d.participants : [];
+    const statusLabel = d.active ? `LIVE · R${d.current_round || 1}/${d.total_rounds || 3}` : (d.status || "IDLE").toUpperCase();
+    if (els.councilSheetEyebrow) {
+      const backendTag = d.backend ? ` · ${String(d.backend).toUpperCase()}` : "";
+      els.councilSheetEyebrow.textContent = `PERSONA COUNCIL · ${statusLabel}${backendTag}`;
+    }
+    if (els.councilSheetTitle) {
+      els.councilSheetTitle.textContent = d.phase || "원탁 발언록";
+    }
+
+    if (d.topic) {
+      const topicBox = document.createElement("div");
+      topicBox.className = "sheet-topic-box";
+      topicBox.textContent = `안건: ${d.topic}`;
+      els.councilSheetBody.append(topicBox);
+    }
+
+    if (d.consensus && typeof d.consensus === "object") {
+      const card = document.createElement("section");
+      card.className = "sheet-consensus-card";
+      const lbl = document.createElement("span");
+      lbl.className = "sheet-section-label";
+      lbl.textContent = "CHAIR CONSENSUS · 최종 합의안";
+      card.append(lbl);
+      if (d.consensus.summary) {
+        const p = document.createElement("p");
+        p.className = "sheet-member-speech";
+        p.textContent = d.consensus.summary;
+        card.append(p);
+      }
+      for (const [key, title] of [
+        ["consensus_points", "핵심 합의"],
+        ["recommended_next_steps", "실행 항목"],
+        ["open_tensions", "잔여 쟁점"],
+      ]) {
+        const arr = Array.isArray(d.consensus[key]) ? d.consensus[key] : [];
+        if (!arr.length) continue;
+        const sub = document.createElement("span");
+        sub.className = "sheet-section-label";
+        sub.textContent = title;
+        const ul = document.createElement("ul");
+        ul.className = "sheet-list";
+        for (const item of arr) {
+          const li = document.createElement("li");
+          li.textContent = String(item);
+          ul.append(li);
+        }
+        card.append(sub, ul);
+      }
+      els.councilSheetBody.append(card);
+    }
+
+    if (!parts.length) {
+      const empty = document.createElement("p");
+      empty.className = "field-hint";
+      empty.textContent = "아직 기록된 원탁 회의 발언이 없습니다.";
+      els.councilSheetBody.append(empty);
+      return;
+    }
+
+    // Put current spotlight member first for instant reading
+    const ordered = [...parts].sort((a, b) => {
+      if (a.id === state.lastSpotlightId) return -1;
+      if (b.id === state.lastSpotlightId) return 1;
+      return 0;
+    });
+
+    for (const p of ordered) {
+      const card = document.createElement("article");
+      card.className = `sheet-member-card${p.id === state.lastSpotlightId ? " is-spotlight" : ""}`;
+
+      const head = document.createElement("div");
+      head.className = "sheet-member-head";
+
+      const nm = document.createElement("span");
+      nm.className = "sheet-member-name";
+      const chairMark = p.id === d.chair_id ? " ★" : "";
+      nm.textContent = `${p.display_name || p.id}${chairMark}`;
+
+      const meta = document.createElement("span");
+      meta.className = "sheet-member-meta";
+      const eff = p.effort && p.effort !== "auto" ? `/${p.effort}` : "";
+      const durTxt = p.duration_ms ? ` · ${(p.duration_ms / 1000).toFixed(1)}s` : "";
+      meta.textContent = `${p.model || "inherit"}${eff} · ${(p.mood || "default").toUpperCase()}${durTxt}`;
+
+      head.append(nm, meta);
+      const stBadge = formatMemberStateBadge(p, null);
+      if (stBadge.cls === "is-error" || stBadge.cls === "is-retrying") {
+        const pill = document.createElement("span");
+        pill.className = `sheet-state-pill ${stBadge.cls}`;
+        pill.textContent = stBadge.text;
+        head.append(pill);
+      }
+      card.append(head);
+
+      if (p.latest_stance) {
+        const st = document.createElement("div");
+        st.className = "sheet-member-stance";
+        st.textContent = p.latest_stance;
+        card.append(st);
+      }
+
+      const speech = document.createElement("p");
+      speech.className = "sheet-member-speech";
+      speech.textContent = p.latest_speech || "(발언 대기 중)";
+      card.append(speech);
+
+      els.councilSheetBody.append(card);
+    }
+  }
+
+  async function openCouncilSheet() {
+    if (!els.councilSheet) return;
+    const { live } = getCouncilInfo(state.snap);
+    renderCouncilSheetContent(live);
+    if (typeof els.councilSheet.showModal === "function") {
+      if (!els.councilSheet.open) els.councilSheet.showModal();
+    } else {
+      els.councilSheet.setAttribute("open", "");
+    }
+    try {
+      const res = await sidecarFetch("/api/council/detail", { method: "GET" });
+      if (res.ok) {
+        const data = await res.json();
+        if (data && data.ok && data.live) {
+          renderCouncilSheetContent(data.live);
+        }
+      }
+    } catch {}
+  }
+
+  function renderSwitcher(personas, slotInfo = null) {
     const list = Array.isArray(personas) ? personas : [];
-    els.switcherCount.textContent = `${list.length}`;
+    const slot = slotInfo || (state.snap && state.snap.runtime && state.snap.runtime.antigravity_slot) || null;
+    if (slot && slot.configured) {
+      if (slot.synced) {
+        els.switcherCount.textContent = `${list.length} · SYNC`;
+        els.switcherCount.classList.remove("slot-desync");
+        els.switcherCount.classList.add("slot-synced");
+        els.switcherCount.title = `Antigravity 슬롯(${slot.slot_plugin}) AGENTS.md 일치 확인`;
+      } else {
+        const actual = slot.detected_persona || "불일치";
+        els.switcherCount.textContent = `DESYNC · ${list.length}`;
+        els.switcherCount.classList.remove("slot-synced");
+        els.switcherCount.classList.add("slot-desync");
+        els.switcherCount.title = `AGENTS.md 슬롯 불일치(현재 파일: ${actual}) — 활성 페르소나를 눌러 재동기화하십시오`;
+      }
+    } else {
+      els.switcherCount.textContent = `${list.length}`;
+      els.switcherCount.classList.remove("slot-desync", "slot-synced");
+      els.switcherCount.title = "";
+    }
     els.switcherGrid.textContent = "";
 
     for (const p of list) {
@@ -424,10 +1376,12 @@
     els.quotaTier.className = "tier-pill live";
 
     for (const b of q.buckets) {
-      const pct = Number(b.remaining_pct ?? 0);
+      const hasDual = b.five_hour_pct !== undefined && b.five_hour_pct !== null;
+      const primaryPct = Number(hasDual ? b.five_hour_pct : (b.remaining_pct ?? 0));
+      const weeklyPct = b.weekly_pct !== undefined && b.weekly_pct !== null ? Number(b.weekly_pct) : null;
       const isCurrentFamily =
         (b.family === "Gemini" && (activeModel.includes("gemini") || activeModel.includes("orchestrator"))) ||
-        (b.family === "Claude" && activeModel.includes("claude")) ||
+        (b.family === "Claude" && (activeModel.includes("claude") || (String(b.display_label || "").toLowerCase().includes("gpt") && activeModel.includes("gpt")))) ||
         (b.family === "GPT" && activeModel.includes("gpt"));
 
       const row = document.createElement("div");
@@ -438,31 +1392,62 @@
 
       const fam = document.createElement("span");
       fam.className = `quota-family${isCurrentFamily ? " active-family" : ""}`;
-      fam.textContent = isCurrentFamily ? `${b.family} ●` : b.family;
+      const labelName = b.display_label || b.family;
+      fam.textContent = isCurrentFamily ? `${labelName} ●` : labelName;
 
       const meta = document.createElement("span");
       meta.className = "quota-meta";
-      const cd = formatResetCountdown(b.reset_time);
-      meta.textContent = cd ? `${pct.toFixed(1)}% · ${cd}` : `${pct.toFixed(1)}%`;
+      const cd5 = formatResetCountdown(hasDual ? (b.five_hour_reset || b.reset_time) : b.reset_time);
+      const prefix5 = hasDual ? "5h " : "";
+      meta.textContent = cd5 ? `${prefix5}${primaryPct.toFixed(1)}% · ${cd5}` : `${prefix5}${primaryPct.toFixed(1)}%`;
 
       head.append(fam, meta);
 
       const track = document.createElement("div");
       track.className = "meter-track";
       track.setAttribute("role", "progressbar");
-      track.setAttribute("aria-label", `${b.family} 잔여 할당량`);
+      track.setAttribute("aria-label", `${labelName} 잔여 할당량`);
       track.setAttribute("aria-valuemin", "0");
       track.setAttribute("aria-valuemax", "100");
-      track.setAttribute("aria-valuenow", String(Math.round(pct)));
+      track.setAttribute("aria-valuenow", String(Math.round(primaryPct)));
 
       const fill = document.createElement("div");
       fill.className = "meter-fill";
-      if (pct <= 15) fill.classList.add("danger");
-      else if (pct <= 35) fill.classList.add("warn");
-      fill.style.width = `${Math.min(100, Math.max(0, pct))}%`;
+      if (primaryPct <= 15) fill.classList.add("danger");
+      else if (primaryPct <= 35) fill.classList.add("warn");
+      fill.style.width = `${Math.min(100, Math.max(0, primaryPct))}%`;
 
       track.append(fill);
       row.append(head, track);
+
+      if (weeklyPct !== null) {
+        const subRow = document.createElement("div");
+        subRow.className = "quota-sub-row";
+        const wLbl = document.createElement("span");
+        wLbl.textContent = "WEEKLY";
+        const wMeta = document.createElement("span");
+        const cdW = formatResetCountdown(b.weekly_reset);
+        wMeta.textContent = cdW ? `${weeklyPct.toFixed(1)}% · ${cdW}` : `${weeklyPct.toFixed(1)}%`;
+        subRow.append(wLbl, wMeta);
+
+        const wTrack = document.createElement("div");
+        wTrack.className = "meter-track slim";
+        wTrack.setAttribute("role", "progressbar");
+        wTrack.setAttribute("aria-label", `${labelName} 주간 잔여 할당량`);
+        wTrack.setAttribute("aria-valuemin", "0");
+        wTrack.setAttribute("aria-valuemax", "100");
+        wTrack.setAttribute("aria-valuenow", String(Math.round(weeklyPct)));
+
+        const wFill = document.createElement("div");
+        wFill.className = "meter-fill kv";
+        if (weeklyPct <= 15) wFill.classList.add("danger");
+        else if (weeklyPct <= 35) wFill.classList.add("warn");
+        wFill.style.width = `${Math.min(100, Math.max(0, weeklyPct))}%`;
+
+        wTrack.append(wFill);
+        row.append(subRow, wTrack);
+      }
+
       els.quotaBody.append(row);
     }
   }
@@ -476,18 +1461,33 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ persona_id: personaId }),
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
       state.etag = "";
       state.live2dFailedUrl = "";
       state.puppetFailedUrl = "";
-      showToast(
-        isResync
-          ? `활성 페르소나 강제 재동기화: ${data.display_name || personaId}`
-          : `활성 페르소나 전환: ${data.display_name || personaId}`
-      );
+      if (isResync) {
+        state.activeVisualSig = "";
+      }
+      const slot = data.antigravity_slot || null;
+      const disp = data.display_name || personaId;
+      if (slot && slot.configured && !slot.synced) {
+        showToast(`전환 경고: ${disp} — AGENTS.md 슬롯 불일치 감지`);
+      } else if (slot && slot.configured && slot.synced) {
+        showToast(
+          isResync
+            ? `재동기화 완료: ${disp} · AGENTS.md 확인`
+            : `페르소나 전환: ${disp} · AGENTS.md 확인`
+        );
+      } else {
+        showToast(
+          isResync
+            ? `활성 페르소나 강제 재동기화: ${disp}`
+            : `활성 페르소나 전환: ${disp}`
+        );
+      }
       await poll({ force: true });
     } catch (err) {
       showToast(`전환 실패: ${err.message}`);
@@ -497,8 +1497,251 @@
     }
   }
 
+  function showAuthGate(message = "") {
+    state.authRequired = true;
+    clearTimeout(state.pollTimer);
+    releaseLive2DEngine();
+    if (state.puppetEngine) state.puppetEngine.unload();
+    destroyQuadEngines();
+    state.activeVisualSig = "";
+    if (els.authGate) {
+      els.authGate.classList.remove("hidden");
+      if (els.authError) {
+        if (message) {
+          els.authError.textContent = message;
+          els.authError.classList.remove("hidden");
+        } else {
+          els.authError.textContent = "";
+          els.authError.classList.add("hidden");
+        }
+      }
+      if (els.authTokenInput) {
+        els.authTokenInput.focus();
+      }
+    }
+  }
+
+  function hideAuthGate() {
+    state.authRequired = false;
+    if (els.authGate) els.authGate.classList.add("hidden");
+    if (els.authError) {
+      els.authError.textContent = "";
+      els.authError.classList.add("hidden");
+    }
+    if (els.authTokenInput) els.authTokenInput.value = "";
+  }
+
+  function syncRuntimeControls(runtime) {
+    const rt = runtime || {};
+    const remoteMode = rt.gateway_mode === "remote" || state.isRemote;
+    state.isRemote = remoteMode;
+    if (els.remotePill) els.remotePill.classList.toggle("hidden", !remoteMode);
+    if (els.btnLogout) els.btnLogout.classList.toggle("hidden", !remoteMode);
+    const canNewChat = Boolean(rt.conversations_available) && (!remoteMode || rt.remote_allow_new_chat !== false);
+    if (els.btnNewChat) els.btnNewChat.classList.toggle("hidden", !canNewChat);
+  }
+
+  function populateModelSelect(models, preferredId) {
+    if (!els.ncModel) return;
+    const prev = preferredId || els.ncModel.value || "pro";
+    els.ncModel.textContent = "";
+
+    const list = Array.isArray(models) ? models : [];
+    const availableIds = new Set();
+    if (list.length) {
+      const byFamily = new Map();
+      for (const m of list) {
+        if (!m || !m.id || !m.label) continue;
+        const fam = m.family || "Models";
+        if (!byFamily.has(fam)) byFamily.set(fam, []);
+        byFamily.get(fam).push(m);
+        availableIds.add(m.id);
+      }
+      for (const [fam, items] of byFamily.entries()) {
+        const grp = document.createElement("optgroup");
+        grp.label = fam;
+        for (const m of items) {
+          const opt = document.createElement("option");
+          opt.value = m.id;
+          const pctTxt = typeof m.remaining_pct === "number" ? ` · ${Math.round(m.remaining_pct)}%` : "";
+          opt.textContent = `${m.label}${pctTxt}`;
+          grp.append(opt);
+        }
+        els.ncModel.append(grp);
+      }
+    }
+
+    const tierGrp = document.createElement("optgroup");
+    tierGrp.label = "자동 티어 (폴백)";
+    for (const [id, lbl] of [
+      ["pro", "Pro (자동)"],
+      ["flash", "Flash (자동)"],
+      ["flash_lite", "Flash Lite (자동)"],
+    ]) {
+      const opt = document.createElement("option");
+      opt.value = id;
+      opt.textContent = lbl;
+      tierGrp.append(opt);
+      availableIds.add(id);
+    }
+    els.ncModel.append(tierGrp);
+
+    if (availableIds.has(prev)) {
+      els.ncModel.value = prev;
+    } else if (list.length && list[0].id) {
+      els.ncModel.value = list[0].id;
+    } else {
+      els.ncModel.value = "pro";
+    }
+  }
+
+  function updateProjectHint() {
+    if (!els.ncProject || !els.ncProjectHint) return;
+    const pid = els.ncProject.value;
+    if (els.btnNcAlias) {
+      els.btnNcAlias.disabled = !pid;
+    }
+    if (!pid) {
+      els.ncProjectHint.classList.add("hidden");
+      if (els.ncAliasRow) els.ncAliasRow.classList.add("hidden");
+      return;
+    }
+    const item = state.projectItemsById.get(pid);
+    if (!item) {
+      els.ncProjectHint.textContent = `ID: ${pid}`;
+      els.ncProjectHint.classList.remove("hidden");
+      return;
+    }
+    const parts = [];
+    if (item.sample_title) parts.push(`최근 대화: ${item.sample_title}`);
+    if (item.conversation_count) parts.push(`${item.conversation_count}개 세션`);
+    parts.push(`ID ${pid.slice(0, 8)}`);
+    els.ncProjectHint.textContent = parts.join(" · ");
+    els.ncProjectHint.classList.remove("hidden");
+  }
+
+  function populateProjectSelect(projectItems, defaultProjectId, keepSelection = "") {
+    if (!els.ncProject) return;
+    const prevVal = keepSelection || els.ncProject.value || defaultProjectId || "";
+    els.ncProject.textContent = "";
+    state.projectItemsById.clear();
+
+    const outOpt = document.createElement("option");
+    outOpt.value = "";
+    outOpt.textContent = "프로젝트 외부 (기본)";
+    els.ncProject.append(outOpt);
+
+    const list = Array.isArray(projectItems) ? projectItems : [];
+    for (const item of list) {
+      if (!item || !item.id) continue;
+      state.projectItemsById.set(item.id, item);
+      const opt = document.createElement("option");
+      opt.value = item.id;
+      const isDef = defaultProjectId && item.id === defaultProjectId;
+      opt.textContent = isDef ? `★ ${item.label || item.id}` : item.label || item.id;
+      els.ncProject.append(opt);
+    }
+
+    if (prevVal && state.projectItemsById.has(prevVal)) {
+      els.ncProject.value = prevVal;
+    }
+    updateProjectHint();
+  }
+
+  async function openNewChatDialog() {
+    if (!els.newChatDialog) return;
+    if (els.ncError) {
+      els.ncError.textContent = "";
+      els.ncError.classList.add("hidden");
+    }
+    if (els.ncResult) els.ncResult.classList.add("hidden");
+    if (els.ncAliasRow) els.ncAliasRow.classList.add("hidden");
+
+    // Populate persona selector from current snapshot
+    if (els.ncPersona && state.snap && Array.isArray(state.snap.personas)) {
+      els.ncPersona.textContent = "";
+      const activeId = state.snap.active_persona ? state.snap.active_persona.id : "";
+      for (const p of state.snap.personas) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = `${p.display_name || p.id} (${p.id})`;
+        if (p.id === activeId) opt.selected = true;
+        els.ncPersona.append(opt);
+      }
+    }
+
+    const rt = (state.snap && state.snap.runtime) || {};
+    const curSessionModel = (state.snap && state.snap.telemetry && state.snap.telemetry.model) || "";
+    const snapModels = (state.snap && state.snap.quota && state.snap.quota.models) || [];
+    populateModelSelect(snapModels, curSessionModel || rt.default_model || "pro");
+
+    if (typeof els.newChatDialog.showModal === "function") {
+      els.newChatDialog.showModal();
+    } else {
+      els.newChatDialog.setAttribute("open", "");
+    }
+
+    // Fetch live conversations, exact models & human-readable project list
+    if (els.ncRecentList) {
+      els.ncRecentList.textContent = "불러오는 중...";
+    }
+    try {
+      const res = await sidecarFetch("/api/conversations", { method: "GET" });
+      if (res.status === 401) {
+        els.newChatDialog.close();
+        showAuthGate("세션이 만료되었습니다. 토큰을 다시 입력하십시오.");
+        return;
+      }
+      const data = await res.json();
+      if (Array.isArray(data.models) && data.models.length) {
+        populateModelSelect(data.models, curSessionModel || data.default_model || rt.default_model || "");
+      }
+      const pItems =
+        Array.isArray(data.project_items) && data.project_items.length
+          ? data.project_items
+          : (Array.isArray(data.projects) ? data.projects : []).map((pid) => ({
+              id: pid,
+              alias: "",
+              label: `프로젝트 ${pid.slice(0, 8)}`,
+              sample_title: "",
+              conversation_count: 0,
+            }));
+      populateProjectSelect(pItems, data.default_project_id || rt.default_project_id || "");
+
+      if (els.ncRecentList) {
+        els.ncRecentList.textContent = "";
+        const list = Array.isArray(data.conversations) ? data.conversations.slice(0, 6) : [];
+        if (!list.length) {
+          const empty = document.createElement("span");
+          empty.className = "field-hint";
+          empty.textContent = data.available ? "최근 대화가 없습니다." : `연결 불가 (${data.reason || "offline"})`;
+          els.ncRecentList.append(empty);
+        } else {
+          for (const c of list) {
+            const row = document.createElement("div");
+            row.className = "recent-item";
+            const t = document.createElement("span");
+            t.className = "recent-title";
+            t.textContent = c.title || c.id;
+            const st = document.createElement("span");
+            const isRun = String(c.run_state || "").includes("RUNNING");
+            st.className = `recent-state${isRun ? " running" : ""}`;
+            st.textContent = isRun ? "RUN" : "IDLE";
+            row.append(t, st);
+            els.ncRecentList.append(row);
+          }
+        }
+      }
+    } catch {
+      if (els.ncRecentList) {
+        els.ncRecentList.textContent = "대화 목록을 불러오지 못했습니다.";
+      }
+    }
+  }
+
   async function poll({ force = false, forceQuota = false } = {}) {
     clearTimeout(state.pollTimer);
+    if (state.authRequired) return;
     try {
       const cid = currentConversationId();
       const qs = new URLSearchParams();
@@ -510,28 +1753,123 @@
       if (document.hidden) headers["X-Sidecar-Background-Poll"] = "1";
 
       const res = await sidecarFetch(`/api/snapshot?${qs.toString()}`, { method: "GET", headers });
+      if (res.status === 401) {
+        showAuthGate("");
+        return;
+      }
       if (res.status === 304) {
         // Unchanged; keep countdown fresh if quota is live
         if (state.snap && state.snap.quota && state.snap.quota.available) {
           renderQuota(state.snap.quota, state.snap.telemetry);
         }
       } else if (res.ok) {
+        hideAuthGate();
         const nextEtag = res.headers.get("ETag") || "";
         const data = await res.json();
         state.etag = nextEtag;
         state.snap = data;
 
+        syncRuntimeControls(data.runtime);
         renderTelemetry(data.telemetry);
         renderQuota(data.quota, data.telemetry);
-        renderSwitcher(data.personas);
-        await syncVisualStage(data.active_persona, data.telemetry, data.runtime, data.mood);
+        renderCouncilRemote(data);
+        renderSwitcher(data.personas, data.runtime && data.runtime.antigravity_slot);
+        await syncStageAndCouncil(data);
       }
     } catch {
       // Silent retry on next poll tick
     } finally {
-      const interval = document.hidden ? HIDDEN_POLL_MS : ACTIVE_POLL_MS;
-      state.pollTimer = setTimeout(() => poll(), interval);
+      if (!state.authRequired) {
+        const interval = document.hidden ? HIDDEN_POLL_MS : ACTIVE_POLL_MS;
+        state.pollTimer = setTimeout(() => poll(), interval);
+      }
     }
+  }
+
+  // Progressive enhancement fallback for `<input type="checkbox" switch>` (modern-web-guidance)
+  if (els.councilToggle && !("switch" in HTMLInputElement.prototype)) {
+    els.councilToggle.setAttribute("role", "switch");
+    els.councilToggle.classList.add("is-switch-fallback");
+  }
+
+  // Progressive enhancement fallback for `<dialog closedby="any">` using pointer-rect check
+  if (!("closedBy" in HTMLDialogElement.prototype)) {
+    const isOutsideDialog = (e, dlg) => {
+      const r = dlg.getBoundingClientRect();
+      return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+    };
+    for (const dlg of document.querySelectorAll('dialog[closedby="any"]')) {
+      let pressedOutside = false;
+      dlg.addEventListener("pointerdown", (e) => {
+        pressedOutside = isOutsideDialog(e, dlg);
+      });
+      dlg.addEventListener("pointerup", (e) => {
+        if (pressedOutside && isOutsideDialog(e, dlg) && dlg.open) {
+          dlg.close();
+        }
+        pressedOutside = false;
+      });
+    }
+  }
+
+  // Observe panel width for optional >=600px 2x2 lightweight puppet lounge
+  if (els.panelRoot && typeof ResizeObserver === "function") {
+    const panelRo = new ResizeObserver((entries) => {
+      const w = entries[0] ? entries[0].contentRect.width : els.panelRoot.clientWidth;
+      const nextWide = w >= WIDE_PANEL_MIN_PX;
+      if (nextWide !== state.isWidePanel) {
+        state.isWidePanel = nextWide;
+        if (!nextWide && state.quadMode) {
+          state.quadMode = false;
+          destroyQuadEngines();
+          if (state.snap) syncStageAndCouncil(state.snap);
+        }
+      }
+    });
+    panelRo.observe(els.panelRoot);
+    state.isWidePanel = els.panelRoot.clientWidth >= WIDE_PANEL_MIN_PX;
+  }
+
+  // Council remote & lounge event bindings
+  if (els.councilToggle) {
+    els.councilToggle.addEventListener("change", () => {
+      saveCouncilPrefs({ enabled: Boolean(els.councilToggle.checked) });
+    });
+  }
+  if (els.councilRoundsGroup) {
+    for (const btn of els.councilRoundsGroup.querySelectorAll(".round-btn")) {
+      btn.addEventListener("click", () => {
+        const rounds = Number(btn.dataset.rounds || 3);
+        saveCouncilPrefs({ rounds });
+      });
+    }
+  }
+  if (els.btnCouncilUnpin) {
+    els.btnCouncilUnpin.addEventListener("click", () => {
+      state.councilPinId = "";
+      state.live2dLostPinKey = "";
+      if (state.snap) syncStageAndCouncil(state.snap);
+      showToast("스포트라이트 자동 순환 복귀");
+    });
+  }
+  if (els.btnCouncilQuad) {
+    els.btnCouncilQuad.addEventListener("click", () => {
+      if (!state.isWidePanel) return;
+      state.quadMode = !state.quadMode;
+      if (!state.quadMode) destroyQuadEngines();
+      if (state.snap) syncStageAndCouncil(state.snap);
+    });
+  }
+  if (els.btnCouncilSheet) {
+    els.btnCouncilSheet.addEventListener("click", () => openCouncilSheet());
+  }
+  if (els.councilSpeechBar) {
+    els.councilSpeechBar.addEventListener("click", () => openCouncilSheet());
+  }
+  if (els.btnCouncilSheetClose) {
+    els.btnCouncilSheetClose.addEventListener("click", () => {
+      if (els.councilSheet && els.councilSheet.open) els.councilSheet.close();
+    });
   }
 
   // Event bindings
@@ -539,6 +1877,7 @@
     state.etag = "";
     state.puppetFailedUrl = "";
     state.live2dFailedUrl = "";
+    state.live2dLostPinKey = "";
     state.activeVisualSig = "";
     poll({ force: true, forceQuota: true });
   });
@@ -584,8 +1923,190 @@
     }
   });
 
+  if (els.authForm) {
+    els.authForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const token = (els.authTokenInput && els.authTokenInput.value || "").trim();
+      if (!token) return;
+      if (els.authSubmitBtn) els.authSubmitBtn.disabled = true;
+      try {
+        const res = await sidecarFetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ token }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          const msg =
+            res.status === 429
+              ? `요청이 너무 많습니다. ${data.retry_after || 60}초 후 다시 시도하십시오.`
+              : "토큰이 일치하지 않습니다.";
+          showAuthGate(msg);
+          return;
+        }
+        hideAuthGate();
+        state.etag = "";
+        showToast("원격 스테이지 잠금 해제 완료");
+        poll({ force: true, forceQuota: true });
+      } catch {
+        showAuthGate("서버에 연결할 수 없습니다.");
+      } finally {
+        if (els.authSubmitBtn) els.authSubmitBtn.disabled = false;
+      }
+    });
+  }
+
+  if (els.btnLogout) {
+    els.btnLogout.addEventListener("click", async () => {
+      try {
+        await sidecarFetch("/api/auth/logout", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+      } catch {}
+      showAuthGate("원격 세션이 잠겼습니다.");
+    });
+  }
+
+  if (els.btnNewChat) {
+    els.btnNewChat.addEventListener("click", () => {
+      openNewChatDialog();
+    });
+  }
+
+  const closeNewChat = () => {
+    if (els.newChatDialog && els.newChatDialog.open) {
+      els.newChatDialog.close();
+    }
+  };
+  if (els.btnNcClose) els.btnNcClose.addEventListener("click", closeNewChat);
+  if (els.btnNcCancel) els.btnNcCancel.addEventListener("click", closeNewChat);
+
+  if (els.ncProject) {
+    els.ncProject.addEventListener("change", () => {
+      updateProjectHint();
+      if (els.ncAliasRow && !els.ncAliasRow.classList.contains("hidden")) {
+        const cur = state.projectItemsById.get(els.ncProject.value);
+        if (els.ncAliasInput) els.ncAliasInput.value = (cur && cur.alias) || "";
+      }
+    });
+  }
+
+  if (els.btnNcAlias) {
+    els.btnNcAlias.addEventListener("click", () => {
+      if (!els.ncProject || !els.ncProject.value || !els.ncAliasRow) return;
+      const isHidden = els.ncAliasRow.classList.toggle("hidden");
+      if (!isHidden && els.ncAliasInput) {
+        const cur = state.projectItemsById.get(els.ncProject.value);
+        els.ncAliasInput.value = (cur && cur.alias) || "";
+        els.ncAliasInput.focus();
+      }
+    });
+  }
+
+  if (els.btnNcAliasSave) {
+    els.btnNcAliasSave.addEventListener("click", async () => {
+      const pid = els.ncProject ? els.ncProject.value : "";
+      if (!pid) return;
+      const alias = els.ncAliasInput ? els.ncAliasInput.value.trim() : "";
+      els.btnNcAliasSave.disabled = true;
+      try {
+        const res = await sidecarFetch("/api/projects/alias", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ project_id: pid, alias }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        const cur = state.projectItemsById.get(pid) || { id: pid, sample_title: "", conversation_count: 0 };
+        cur.alias = alias;
+        const shortId = pid.slice(0, 8);
+        if (alias) {
+          cur.label = `${alias} · ${shortId}`;
+        } else if (cur.sample_title) {
+          const trimSample = cur.sample_title.length <= 28 ? cur.sample_title : `${cur.sample_title.slice(0, 27)}…`;
+          const extra = cur.conversation_count > 1 ? ` 외 ${cur.conversation_count - 1}건` : "";
+          cur.label = `최근: ${trimSample}${extra} · ${shortId}`;
+        } else {
+          cur.label = `프로젝트 ${shortId}`;
+        }
+        state.projectItemsById.set(pid, cur);
+        const rt = (state.snap && state.snap.runtime) || {};
+        populateProjectSelect(Array.from(state.projectItemsById.values()), rt.default_project_id || "", pid);
+        if (els.ncAliasRow) els.ncAliasRow.classList.add("hidden");
+        showToast(alias ? `프로젝트 이름 저장: ${alias}` : "프로젝트 이름 해제");
+      } catch (err) {
+        showToast(`이름 저장 실패: ${err.message}`);
+      } finally {
+        els.btnNcAliasSave.disabled = false;
+      }
+    });
+  }
+
+  if (els.newChatForm) {
+    els.newChatForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (state.creatingChat) return;
+      state.creatingChat = true;
+      if (els.btnNcSubmit) {
+        els.btnNcSubmit.disabled = true;
+        els.btnNcSubmit.textContent = "생성 중...";
+      }
+      if (els.ncError) {
+        els.ncError.textContent = "";
+        els.ncError.classList.add("hidden");
+      }
+      try {
+        const payload = {
+          persona_id: els.ncPersona ? els.ncPersona.value : "",
+          model: els.ncModel ? els.ncModel.value : "pro",
+          project_id: els.ncProject ? els.ncProject.value : "",
+          title: els.ncTitle ? els.ncTitle.value.trim() : "",
+          prompt: els.ncPrompt ? els.ncPrompt.value.trim() : "",
+        };
+        const res = await sidecarFetch("/api/conversations/create", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        const conv = data.conversation || {};
+        if (els.ncTitle) els.ncTitle.value = "";
+        if (els.ncPrompt) els.ncPrompt.value = "";
+        if (els.ncResult) {
+          els.ncResult.classList.remove("hidden");
+          if (els.ncCreatedId) els.ncCreatedId.textContent = conv.id ? conv.id.slice(0, 12) : "OK";
+          if (els.ncCreatedMsg) {
+            const swText = data.switched_persona ? `페르소나 ${data.switched_persona}로 전환 후 ` : "";
+            els.ncCreatedMsg.textContent = `${swText}새 채팅이 생성되었습니다. 웹 리모트 목록을 새로고침하면 바로 이어서 대화할 수 있습니다.`;
+          }
+        }
+        showToast("새 Antigravity 채팅 생성 완료");
+        state.etag = "";
+        poll({ force: true });
+      } catch (err) {
+        if (els.ncError) {
+          els.ncError.textContent = `생성 실패: ${err.message}`;
+          els.ncError.classList.remove("hidden");
+        }
+      } finally {
+        state.creatingChat = false;
+        if (els.btnNcSubmit) {
+          els.btnNcSubmit.disabled = false;
+          els.btnNcSubmit.textContent = "새 채팅 만들기";
+        }
+      }
+    });
+  }
+
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) {
+    if (!document.hidden && !state.authRequired) {
       poll({ force: false });
     }
   });

@@ -4,7 +4,7 @@ Directory SSOT layout (preferred):
     personas/
       config.json           # default_persona, shared_scope, addons.{<addon_id>: {...}}
       <id>/
-        meta.json           # display_name, aliases, description, l0_summary, targets, addon_meta
+        meta.json           # display_name, aliases, description, l0_summary, specialty, council_model, council_effort, targets, addon_meta
         prompt.md           # shared core persona prompt
         avatar.gif|png      # optional per-persona portrait (animated GIF or static PNG)
         addons/
@@ -22,6 +22,8 @@ import json
 import os
 import re
 import shutil
+import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -31,6 +33,103 @@ DEFAULT_EXAMPLE_DIR = BASE_DIR / "personas.example"
 DEFAULT_PERSONAS_PATH = BASE_DIR / "personas.json"
 AVATAR_FILENAMES: Tuple[str, ...] = ("avatar.gif", "avatar.png")
 SUPPORTED_IMAGE_EXTS: Tuple[str, ...] = (".gif", ".png", ".jpg", ".jpeg", ".webp", ".bmp")
+VALID_COUNCIL_TIERS: Tuple[str, ...] = ("inherit", "pro", "flash", "flash_lite")
+VALID_COUNCIL_MODELS: Tuple[str, ...] = VALID_COUNCIL_TIERS
+DEFAULT_COUNCIL_MODEL = "inherit"
+VALID_COUNCIL_EFFORTS: Tuple[str, ...] = ("auto", "none", "low", "medium", "high", "xhigh", "max")
+DEFAULT_COUNCIL_EFFORT = "auto"
+DEFAULT_COUNCIL_ROUNDS = 3
+MIN_COUNCIL_ROUNDS = 1
+MAX_COUNCIL_ROUNDS = 3
+MAX_COUNCIL_PARTICIPANTS = 4
+EXACT_MODEL_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9.]+)+$")
+MODEL_EFFORT_SUFFIXES: Tuple[str, ...] = ("xhigh", "high", "medium", "low", "max", "none")
+
+
+def is_council_tier(model: Optional[str]) -> bool:
+    return str(model or "").strip().lower() in VALID_COUNCIL_TIERS
+
+
+def normalize_council_model(raw: Optional[str], *, strict: bool = False) -> str:
+    """Normalizes Persona Council model (`inherit`|`pro`|`flash`|`flash_lite` or exact slug like `gemini-4-neon-xhigh`)."""
+    val = str(raw or "").strip().lower()
+    if not val:
+        return DEFAULT_COUNCIL_MODEL
+    tier_norm = val.replace("-", "_").replace(" ", "_")
+    if tier_norm in VALID_COUNCIL_TIERS:
+        return tier_norm
+    if EXACT_MODEL_ID_RE.match(val) and len(val) <= 96:
+        return val
+    if strict:
+        raise ValueError(
+            f"Unsupported council_model '{raw}'. Use a tier ({', '.join(VALID_COUNCIL_TIERS)}) "
+            "or a hyphenated model ID (e.g. gemini-4-neon-xhigh, claude-opus-5-5)."
+        )
+    return DEFAULT_COUNCIL_MODEL
+
+
+def normalize_council_effort(raw: Optional[str], *, strict: bool = False) -> str:
+    """Normalizes Persona Council reasoning effort (`auto`|`none`|`low`|`medium`|`high`|`xhigh`|`max`)."""
+    val = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if not val or val == "default":
+        return DEFAULT_COUNCIL_EFFORT
+    if val in VALID_COUNCIL_EFFORTS:
+        return val
+    if strict:
+        raise ValueError(
+            f"Unsupported council_effort '{raw}'. Valid efforts: {', '.join(VALID_COUNCIL_EFFORTS)}"
+        )
+    return DEFAULT_COUNCIL_EFFORT
+
+
+def split_model_effort_suffix(model_id: str) -> Tuple[str, str]:
+    """Splits a suffixed model ID like `gemini-4-neon-xhigh` into `('gemini-4-neon', 'xhigh')`."""
+    clean = str(model_id or "").strip().lower()
+    for suffix in MODEL_EFFORT_SUFFIXES:
+        token = f"-{suffix}"
+        if clean.endswith(token) and len(clean) > len(token) + 2:
+            return clean[: -len(token)], suffix
+    return clean, ""
+
+
+def normalize_council_prefs(
+    raw: Any,
+    *,
+    valid_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Normalizes Stage council remote preferences persisted in `personas/config.json -> council`."""
+    src = raw if isinstance(raw, dict) else {}
+    enabled = bool(src.get("enabled", False))
+    try:
+        rounds = int(src.get("rounds", DEFAULT_COUNCIL_ROUNDS))
+    except (TypeError, ValueError):
+        rounds = DEFAULT_COUNCIL_ROUNDS
+    rounds = max(MIN_COUNCIL_ROUNDS, min(MAX_COUNCIL_ROUNDS, rounds))
+
+    raw_personas = src.get("personas")
+    cleaned: List[str] = []
+    if isinstance(raw_personas, (list, tuple)):
+        seen = set()
+        valid_set = set(valid_ids) if valid_ids is not None else None
+        for item in raw_personas:
+            pid = slugify_persona_id(str(item or ""))
+            if not pid or pid == "default" or pid in seen:
+                continue
+            if valid_set is not None and pid not in valid_set:
+                continue
+            seen.add(pid)
+            cleaned.append(pid)
+            if len(cleaned) >= MAX_COUNCIL_PARTICIPANTS:
+                break
+
+    out: Dict[str, Any] = {
+        "enabled": enabled,
+        "personas": cleaned,
+        "rounds": rounds,
+    }
+    if isinstance(src.get("updated_at"), (int, float)) and float(src["updated_at"]) > 0:
+        out["updated_at"] = round(float(src["updated_at"]), 3)
+    return out
 
 
 def _is_standalone_opaque_gif(path: Path, expected_size: int) -> bool:
@@ -79,9 +178,25 @@ def slugify_persona_id(raw: str) -> str:
 
 def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        last_err: Optional[OSError] = None
+        for attempt in range(8):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError as exc:
+                last_err = exc
+                time.sleep(0.005 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def _atomic_write_json(path: Path, data: Any) -> None:
@@ -117,6 +232,7 @@ def _normalize_config(raw_cfg: Dict[str, Any]) -> Dict[str, Any]:
                 addons_map[str(aid)] = dict(aval)
 
     cfg["addons"] = addons_map
+    cfg["council"] = normalize_council_prefs(raw_cfg.get("council"))
     return cfg
 
 
@@ -209,6 +325,9 @@ class PersonaRegistry:
                     if isinstance(meta, dict):
                         pid = slugify_persona_id(meta.get("id") or child.name)
                         meta["id"] = pid
+                        meta["specialty"] = str(meta.get("specialty") or "").strip()
+                        meta["council_model"] = normalize_council_model(meta.get("council_model"), strict=False)
+                        meta["council_effort"] = normalize_council_effort(meta.get("council_effort"), strict=False)
                         meta["addon_meta"] = _extract_addon_meta(meta)
                         personas[pid] = meta
                 except Exception:
@@ -398,9 +517,58 @@ class PersonaStore:
     def set_default_persona(self, persona_id: str) -> str:
         pid = slugify_persona_id(persona_id)
         cfg = self.load_config()
+        prev = str(cfg.get("default_persona") or "").strip()
         cfg["default_persona"] = pid
+        if prev and prev != pid:
+            cfg["last_switch"] = {
+                "from": prev,
+                "to": pid,
+                "at": round(time.time(), 3),
+            }
         self.save_config(cfg)
         return pid
+
+    def get_council_prefs(self) -> Dict[str, Any]:
+        """Returns normalized Stage council remote preferences filtered against existing personas."""
+        cfg = self.load_config()
+        valid_ids = self.list_ids()
+        return normalize_council_prefs(cfg.get("council"), valid_ids=valid_ids)
+
+    def set_council_prefs(
+        self,
+        *,
+        enabled: Optional[bool] = None,
+        personas: Optional[List[str]] = None,
+        rounds: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Updates and persists Stage council remote preferences in `personas/config.json`."""
+        self.ensure_initialized()
+        cfg = self.load_config()
+        valid_ids = self.list_ids()
+        cur = normalize_council_prefs(cfg.get("council"), valid_ids=valid_ids)
+        next_raw: Dict[str, Any] = dict(cur)
+        if enabled is not None:
+            next_raw["enabled"] = bool(enabled)
+        if personas is not None:
+            dedup_valid: List[str] = []
+            seen_ids = set()
+            valid_set = set(valid_ids)
+            for item in personas:
+                pid = slugify_persona_id(str(item or ""))
+                if not pid or pid == "default" or pid in seen_ids or pid not in valid_set:
+                    continue
+                seen_ids.add(pid)
+                dedup_valid.append(pid)
+            if len(dedup_valid) > MAX_COUNCIL_PARTICIPANTS:
+                raise ValueError(f"Persona Council allows at most {MAX_COUNCIL_PARTICIPANTS} participants.")
+            next_raw["personas"] = dedup_valid
+        if rounds is not None:
+            next_raw["rounds"] = rounds
+        next_raw["updated_at"] = round(time.time(), 3)
+        normalized = normalize_council_prefs(next_raw, valid_ids=valid_ids)
+        cfg["council"] = normalized
+        self.save_config(cfg)
+        return normalized
 
     def persona_dir(self, persona_id: str) -> Path:
         return self.personas_dir / slugify_persona_id(persona_id)
@@ -439,6 +607,9 @@ class PersonaStore:
             "aliases": list(meta.get("aliases") or [pid]),
             "description": str(meta.get("description") or ""),
             "l0_summary": str(meta.get("l0_summary") or ""),
+            "specialty": str(meta.get("specialty") or "").strip(),
+            "council_model": normalize_council_model(meta.get("council_model"), strict=False),
+            "council_effort": normalize_council_effort(meta.get("council_effort"), strict=False),
             "targets": list(meta.get("targets") or ["loci_db"]),
             "addon_meta": _extract_addon_meta(meta),
             "visuals": visuals_meta,
@@ -590,6 +761,9 @@ class PersonaStore:
         aliases: Optional[List[str]] = None,
         description: str = "",
         l0_summary: str = "",
+        specialty: Optional[str] = None,
+        council_model: Optional[str] = None,
+        council_effort: Optional[str] = None,
         targets: Optional[List[str]] = None,
         addon_meta: Optional[Dict[str, Dict[str, Any]]] = None,
         addons: Optional[Dict[str, str]] = None,
@@ -635,12 +809,30 @@ class PersonaStore:
             clean_targets.insert(0, "loci_db")
 
         merged_visuals: Dict[str, Any] = dict((existing or {}).get("visuals") or {})
+        clean_specialty = (
+            str(specialty).strip()
+            if specialty is not None
+            else str((existing or {}).get("specialty") or "").strip()
+        )
+        clean_council_model = (
+            normalize_council_model(council_model, strict=True)
+            if council_model is not None
+            else normalize_council_model((existing or {}).get("council_model"), strict=False)
+        )
+        clean_council_effort = (
+            normalize_council_effort(council_effort, strict=True)
+            if council_effort is not None
+            else normalize_council_effort((existing or {}).get("council_effort"), strict=False)
+        )
         meta = {
             "id": pid,
             "display_name": clean_name,
             "aliases": dedup_aliases,
             "description": str(description or "").strip(),
             "l0_summary": str(l0_summary or "").strip(),
+            "specialty": clean_specialty,
+            "council_model": clean_council_model,
+            "council_effort": clean_council_effort,
             "targets": clean_targets,
             "addon_meta": merged_addon_meta,
         }
@@ -675,6 +867,12 @@ class PersonaStore:
             remaining = self.list_ids()
             cfg["default_persona"] = remaining[0] if remaining else "assistant"
             cfg_dirty = True
+        council_cfg = cfg.get("council")
+        if isinstance(council_cfg, dict) and isinstance(council_cfg.get("personas"), list):
+            filtered = [p for p in council_cfg["personas"] if slugify_persona_id(str(p)) != pid]
+            if len(filtered) != len(council_cfg["personas"]):
+                council_cfg["personas"] = filtered
+                cfg_dirty = True
         # Clean up any legacy sidecar.live2d_paths reference for deleted persona
         sidecar_cfg = cfg.get("sidecar")
         if isinstance(sidecar_cfg, dict) and isinstance(sidecar_cfg.get("live2d_paths"), dict):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -19,6 +20,16 @@ from loci.registry import BASE_DIR, PersonaStore, slugify_persona_id
 
 MCP_SERVER_NAME = "method-of-loci"
 SIDECAR_FOLDER_NAME = "loci-stage"
+HOOK_NAME = "loci-persona-switch-guard"
+COUNCIL_SKILL_NAME = "persona-council"
+PERSONA_OVERRIDE_MARKER = "[LOCI_PERSONA_OVERRIDE]"
+
+DEFAULT_MULTIPERSONA_OVERRIDE_GUARD = """# 멀티-페르소나 위임 및 원탁 회의 예외 규칙
+
+- 현재 세션의 사용자 입력 또는 시스템 지시에 `[LOCI_PERSONA_OVERRIDE]` 태그와 함께 다른 페르소나 역할이 명시된 경우, 이 파일 상단의 기본 페르소나 정체성과 말투 규칙보다 지시된 위임 페르소나의 역할과 말투, 담당 분야를 최우선으로 따른다.
+- 위임 페르소나로 활동하는 동안 기억 궁전 도구(`loci_wakeup`, `loci_recall`, `loci_remember`, `loci_mood`) 호출 시 반드시 `persona` 인자에 자신의 위임 페르소나 ID를 명시한다.
+- 위임 태그가 없는 일반 대화에서는 항상 이 파일 상단의 기본 페르소나 규칙을 그대로 따른다.
+"""
 
 DEFAULT_ANTIGRAVITY_MEMORY_ADDON = """# Method of Loci — 기억 궁전 연동 규칙
 
@@ -105,6 +116,104 @@ def build_plugin_sidecar_config(
     }
 
 
+def build_plugin_hooks_config(
+    *,
+    base_dir: Path = BASE_DIR,
+    personas_dir: Optional[Path] = None,
+    python_executable: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Builds plugin-root `hooks.json` for SessionStart/PreInvocation persona-switch inertia guard."""
+    root = Path(base_dir).resolve()
+    hook_script = root / "addons" / "antigravity" / "persona_switch_hook.py"
+    pdir = Path(personas_dir).resolve() if personas_dir is not None else (root / "personas")
+    py_exe = _resolve_python_executable(python_executable)
+    # End command with unquoted `--hook` so Windows `cmd /c` never strips outer quotes around paths
+    cmd = f'"{py_exe}" "{hook_script}" --personas-dir "{pdir}" --hook'
+    handler = {
+        "type": "command",
+        "command": cmd,
+        "timeout": 5,
+    }
+    return {
+        HOOK_NAME: {
+            "SessionStart": [dict(handler)],
+            "PreInvocation": [dict(handler)],
+        }
+    }
+
+
+def build_council_skill_md(*, base_dir: Path = BASE_DIR) -> str:
+    """Builds the bundled `skills/persona-council/SKILL.md` pointing to this installation's workflow."""
+    root = Path(base_dir).resolve()
+    workflow_script = root / "workflows" / "persona_council.py"
+    return f"""---
+name: persona-council
+description: >-
+  Runs a multi-persona parallel roundtable (Persona Council) via run_workflow so selected Method of Loci
+  personas debate across up to 3 rounds in their own speech styles and domain specialties. Use whenever the
+  user asks for a roundtable, council, group debate, or multi-persona review (원탁 회의, 페르소나 회의,
+  다같이 토론, 의견 모아줘, 안젤라/헬레나/카틀레아/소피아 함께 검토).
+---
+
+# Persona Council (멀티-페르소나 원탁 회의)
+
+Method of Loci에 등록된 페르소나들이 각자의 담당 분야와 고유 말투로 최대 3라운드 병렬 토론을 진행하고 최종 합의안을 도출한다.
+
+## 실행 절차
+
+- 사용자의 요청에서 회의 안건(`topic`), 참여 페르소나(`personas`), 라운드 수(`rounds`), 모델 지정(`models`), 사고 수준(`efforts`), 실행 엔진(`backend`), 추가 맥락(`context`)을 추출한다.
+- 참여자를 명시하지 않으면 Persona Stage 원탁 리모컨(`personas/config.json -> council.personas`)에 선택된 페르소나를 기본으로 사용하고, 비어 있으면 활성 페르소나 우선으로 최대 4명까지 자동 참여시킨다. 최대 참여 가능 인원은 4명이다.
+- 기본 라운드는 Stage 원탁 리모컨(`council.rounds`) 값을 따르며 미지정 시 `3`이다. 빠른 의견 수집 요청은 `1` 또는 `2`로 줄일 수 있다.
+- 원탁 진행 중 특정 참여자가 타임아웃이나 형식 오류로 실패하면 1회 지수 백오프 재시도 후 해당 라운드만 명시적 불참 처리하고 남은 정족수로 회의를 끝까지 완주한다. 모든 스트림 이벤트는 민감 정보를 마스킹한 JSONL 리플레이 로그(`data/council_replays/`)로 최근 20세션 / 7일간 순환 보관된다.
+- Persona Stage에서 원탁 모드가 ON으로 켜져 있으면 `PreInvocation` 훅이 `[LOCI_COUNCIL_MODE: ON]` 지시를 자동 주입하므로, 일반 안건 입력만으로 선택된 인원의 원탁 회의가 즉시 실행된다.
+- 모델과 사고 수준은 기본적으로 각 페르소나의 `meta.json` `council_model` 및 `council_effort` 설정을 따른다.
+- 모든 참여자가 티어(`inherit`, `pro`, `flash`, `flash_lite`)와 `effort="auto"`만 쓰면 네이티브 `run_workflow` 에이전트로 실행된다.
+- 참여자 중 한 명이라도 정확한 모델 ID(`gemini-4-neon-xhigh`, `claude-opus-5-5-high`, `claude-sonnet-5-5` 등)나 명시적 사고 수준(`none`, `low`, `medium`, `high`, `xhigh`, `max`)을 지정하면 자동으로 `agy` CLI 병렬 백엔드로 라우팅되어 `--resume` 지속 세션과 `--json-schema` 구조화 출력으로 3라운드를 진행한다.
+- 아래 경로와 인자 형식으로 `run_workflow`를 호출한다.
+
+```json
+{{
+  "ScriptPath": {json.dumps(str(workflow_script), ensure_ascii=False)},
+  "Description": "Persona Council: <짧은 안건 요약>",
+  "Args": {{
+    "topic": "<회의 안건>",
+    "loci_root": {json.dumps(str(root), ensure_ascii=False)},
+    "rounds": 3,
+    "context": "<관련 파일 경로, 제약 조건, 배경 맥락>"
+  }}
+}}
+```
+
+## 선택 인자 요약
+
+- `personas`: 참여자 ID 또는 별칭 배열. 예: `["angela", "helena", "cattleya", "sophia"]` 또는 `["안젤라", "헬레나"]`
+- `rounds`: `1` 독립 발제 / `2` 발제+교차 토론 / `3` 발제+교차 토론+최종 정리 및 의장 합의
+- `models`: 페르소나별 티어 또는 정확 모델 ID 맵. 예: `{{"angela": "gemini-4-neon-xhigh", "helena": "gemini-4-hydrogen-high", "cattleya": "claude-sonnet-5-5-high", "sophia": "claude-opus-5-5-high"}}`
+- `efforts`: 페르소나별 사고 수준 맵(`auto`, `none`, `low`, `medium`, `high`, `xhigh`, `max`). 접미사가 붙은 모델 ID와 함께 주면 접미사를 자동 분리해 충돌 없이 적용한다.
+- `backend`: `auto` 기본 자동 판별 / `workflow` 네이티브 티어 강제 / `agy` CLI 정밀 백엔드 강제
+- `specialties`: 이번 회의 한정 담당 분야 오버라이드 맵
+- `chair`: 최종 합의안 작성 의장 페르소나 ID (생략 시 참여자 중 활성 기본 페르소나 우선)
+- `readonly`: 기본 `true` (회의 중 워크스페이스 파일 수정 금지, `agy` 백엔드에서는 `--mode plan` 적용)
+
+## 결과 전달 규칙
+
+- `run_workflow`가 완료되면 출력 리포트를 바탕으로 참여한 모든 페르소나의 핵심·최종 발언을 각 페르소나의 고유 말투와 어조가 살아 있도록 분리된 섹션으로 전달한다.
+- 라운드 2에서 드러난 주요 반론과 입장 변화, 최종 의장 합의안, 우선순위 실행 항목을 누락 없이 정리한다.
+- 장기적으로 보존할 아키텍처·전략 결정이 확정된 경우에만 `loci_remember`에 `scope="shared"`로 간결하게 증류 저장한다.
+"""
+
+
+def _write_text_if_changed(path: Path, content: str) -> bool:
+    """Writes UTF-8 text atomically only when content differs (preserves mtime for watchers)."""
+    try:
+        if path.is_file() and path.read_text(encoding="utf-8") == content:
+            return False
+    except OSError:
+        pass
+    _atomic_write_text(path, content)
+    return True
+
+
 def has_global_loci_mcp(plugins_dir: Path) -> bool:
     """Checks whether the user's global `mcp_config.json` already registers `method-of-loci`."""
     global_mcp = Path(plugins_dir).parent / "mcp_config.json"
@@ -168,7 +277,7 @@ class AntigravityAddon(AddonPlugin):
         ]
 
     def compose_prompt(self, store: PersonaStore, persona_id: str) -> str:
-        """Composes core prompt.md + addons/antigravity.md (falls back to default memory protocol)."""
+        """Composes core prompt.md + addons/antigravity.md (or default memory protocol) + override guard."""
         record = store.get_persona(persona_id)
         if not record:
             raise ValueError(f"Persona '{persona_id}' not found")
@@ -178,13 +287,91 @@ class AntigravityAddon(AddonPlugin):
             parts.append(core)
         agy_addon = (record.get("addons") or {}).get(self.id, "").strip()
         parts.append(agy_addon if agy_addon else self.default_prompt_addon.strip())
+        if PERSONA_OVERRIDE_MARKER not in "\n\n".join(parts):
+            parts.append(DEFAULT_MULTIPERSONA_OVERRIDE_GUARD.strip())
         return "\n\n".join(parts).rstrip() + "\n"
 
-    def hotswap_status_label(self, store: PersonaStore, addon_cfg: Dict[str, Any]) -> str:
+    def inspect_slot_status(self, store: PersonaStore, addon_cfg: Dict[str, Any]) -> Dict[str, Any]:
+        """Verifies whether the on-disk `rules/AGENTS.md` matches the active `default_persona`."""
+        if "plugins_dir" in addon_cfg:
+            raw_dir = str(addon_cfg.get("plugins_dir") or "").strip()
+        else:
+            raw_dir = default_antigravity_plugins_dir()
+
         cfg = store.load_config()
-        default_id = cfg.get("default_persona") or "-"
+        active_id = str(cfg.get("default_persona") or "").strip()
         slot_name = str(addon_cfg.get("slot_plugin") or "Persona-Studio").strip() or "Persona-Studio"
-        return f"AGY: {default_id} → {slot_name}"
+
+        if not raw_dir:
+            return {
+                "configured": False,
+                "slot_plugin": slot_name,
+                "agents_md": "",
+                "exists": False,
+                "active_persona": active_id,
+                "synced": False,
+                "detected_persona": "",
+                "mtime": 0.0,
+                "mtime_ns": 0,
+            }
+
+        agents_path = Path(raw_dir) / slot_name / "rules" / "AGENTS.md"
+        exists = agents_path.is_file()
+        mtime = 0.0
+        mtime_ns = 0
+        current_text = ""
+        if exists:
+            try:
+                st = agents_path.stat()
+                mtime = float(st.st_mtime)
+                mtime_ns = int(st.st_mtime_ns)
+                current_text = agents_path.read_text(encoding="utf-8")
+            except OSError:
+                exists = False
+
+        synced = False
+        detected_persona = ""
+        if exists and active_id and store.get_persona(active_id):
+            try:
+                expected = self.compose_prompt(store, active_id)
+                if current_text == expected:
+                    synced = True
+                    detected_persona = active_id
+            except Exception:
+                synced = False
+
+        if exists and not synced:
+            for rec in store.list_all():
+                pid = rec["id"]
+                try:
+                    if current_text == self.compose_prompt(store, pid):
+                        detected_persona = pid
+                        break
+                except Exception:
+                    continue
+
+        return {
+            "configured": True,
+            "slot_plugin": slot_name,
+            "agents_md": str(agents_path),
+            "exists": exists,
+            "active_persona": active_id,
+            "synced": synced,
+            "detected_persona": detected_persona,
+            "mtime": mtime,
+            "mtime_ns": mtime_ns,
+        }
+
+    def hotswap_status_label(self, store: PersonaStore, addon_cfg: Dict[str, Any]) -> str:
+        st = self.inspect_slot_status(store, addon_cfg)
+        default_id = st["active_persona"] or "-"
+        slot_name = st["slot_plugin"]
+        if not st["configured"]:
+            return f"AGY: {default_id} → {slot_name}"
+        if st["synced"]:
+            return f"AGY: {default_id} → {slot_name}"
+        actual = st["detected_persona"] or ("미생성" if not st["exists"] else "불일치")
+        return f"AGY: {default_id} ≠ {actual} ({slot_name})"
 
     def _write_slot_plugin(
         self,
@@ -196,6 +383,9 @@ class AntigravityAddon(AddonPlugin):
         display_title: Optional[str] = None,
         bundle_mcp: bool = False,
         bundle_sidecar: bool = True,
+        bundle_hooks: bool = True,
+        bundle_skills: bool = True,
+        update_logo: bool = False,
     ) -> Dict[str, Any]:
         rules_dir = plugin_dir / "rules"
         rules_dir.mkdir(parents=True, exist_ok=True)
@@ -206,17 +396,20 @@ class AntigravityAddon(AddonPlugin):
             "name": kebab_name,
             "displayName": plugin_name,
             "version": "1.0.0",
-            "description": display_title
-            or f"Method of Loci — {plugin_name} 단일 핫스왑 슬롯 (현재 활성: {record['display_name']})",
+            "description": display_title or f"Method of Loci — {plugin_name} 단일 핫스왑 슬롯",
         }
         logo_dst = plugin_dir / "assets" / "logo.png"
-        has_logo = store.export_avatar_png(record["id"], logo_dst)
-        if not has_logo:
-            logo_src = BASE_DIR / "assets" / "icon.png"
-            if logo_src.is_file():
-                logo_dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(logo_src, logo_dst)
-                has_logo = True
+        # Keep existing logo.png untouched on routine hotswaps so Antigravity does not rescan plugin assets
+        if update_logo or not logo_dst.is_file():
+            has_logo = store.export_avatar_png(record["id"], logo_dst)
+            if not has_logo:
+                logo_src = BASE_DIR / "assets" / "icon.png"
+                if logo_src.is_file():
+                    logo_dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(logo_src, logo_dst)
+                    has_logo = True
+        else:
+            has_logo = True
         if has_logo:
             plugin_meta["logo"] = "assets/logo.png"
         _write_json_if_changed(plugin_json_path, plugin_meta)
@@ -224,7 +417,21 @@ class AntigravityAddon(AddonPlugin):
         agents_md = self.compose_prompt(store, record["id"])
         agents_path = rules_dir / "AGENTS.md"
         backed_up = backup_if_changed(agents_path, agents_md)
-        _atomic_write_text(agents_path, agents_md)
+        changed_agents = True
+        try:
+            if agents_path.is_file() and agents_path.read_text(encoding="utf-8") == agents_md:
+                changed_agents = False
+        except OSError:
+            changed_agents = True
+
+        if changed_agents:
+            _atomic_write_text(agents_path, agents_md)
+        else:
+            # Touch mtime on explicit resync so file watchers notice without touching plugin.json
+            try:
+                os.utime(agents_path, None)
+            except OSError:
+                pass
 
         # Bundle plugin-local mcp_config.json for zero-config onboarding (unless already in global config)
         mcp_path = plugin_dir / "mcp_config.json"
@@ -245,6 +452,25 @@ class AntigravityAddon(AddonPlugin):
             _write_json_if_changed(sidecar_json_path, build_plugin_sidecar_config())
             sidecar_bundled = True
 
+        # Bundle plugin-root hooks.json for PreInvocation mid-conversation persona-switch inertia guard
+        hooks_bundled = False
+        hook_script = BASE_DIR / "addons" / "antigravity" / "persona_switch_hook.py"
+        if bundle_hooks and hook_script.is_file():
+            hooks_json_path = plugin_dir / "hooks.json"
+            _write_json_if_changed(
+                hooks_json_path,
+                build_plugin_hooks_config(personas_dir=store.personas_dir),
+            )
+            hooks_bundled = True
+
+        # Bundle Persona Council skill when workflows/persona_council.py is present
+        skills_bundled = False
+        council_script = BASE_DIR / "workflows" / "persona_council.py"
+        if bundle_skills and council_script.is_file():
+            skill_path = plugin_dir / "skills" / COUNCIL_SKILL_NAME / "SKILL.md"
+            _write_text_if_changed(skill_path, build_council_skill_md(base_dir=BASE_DIR))
+            skills_bundled = True
+
         # Clean up obsolete standalone rule file since memory rules are merged into AGENTS.md
         legacy_rule = rules_dir / "method-of-loci.md"
         if legacy_rule.exists():
@@ -258,8 +484,11 @@ class AntigravityAddon(AddonPlugin):
             "plugin": plugin_name,
             "agents_md": str(agents_path),
             "backed_up": backed_up,
+            "agents_changed": changed_agents,
             "mcp_bundled": bundle_mcp,
             "sidecar_bundled": sidecar_bundled,
+            "hooks_bundled": hooks_bundled,
+            "skills_bundled": skills_bundled,
         }
 
     def sync(
@@ -310,8 +539,9 @@ class AntigravityAddon(AddonPlugin):
             record=record,
             plugin_dir=slot_dir,
             plugin_name=slot_name,
-            display_title=f"Method of Loci — Persona Studio 단일 핫스왑 슬롯 (현재 활성: {record['display_name']})",
+            display_title="Method of Loci — Persona Studio 단일 핫스왑 슬롯",
             bundle_mcp=bundle_mcp,
+            update_logo=False,
         )
 
         if auto_detected:
@@ -328,6 +558,8 @@ class AntigravityAddon(AddonPlugin):
             "active_persona": record["id"],
             "mcp_bundled": bundle_mcp,
             "sidecar_bundled": bool(entry.get("sidecar_bundled")),
+            "hooks_bundled": bool(entry.get("hooks_bundled")),
+            "skills_bundled": bool(entry.get("skills_bundled")),
             "auto_detected": auto_detected,
             "synced": [entry],
         }
@@ -352,7 +584,11 @@ class AntigravityAddon(AddonPlugin):
             record=record,
             plugin_dir=plugin_dir,
             plugin_name=pname,
+            display_title=f"Method of Loci — {record['display_name']} 단독 플러그인",
             bundle_mcp=include_mcp,
+            bundle_hooks=False,
+            bundle_skills=False,
+            update_logo=True,
         )
 
 

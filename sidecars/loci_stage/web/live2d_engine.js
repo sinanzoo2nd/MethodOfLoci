@@ -229,17 +229,56 @@
       this.blinkTimer = 2.6;
       this.blinkPhase = 0;
       this.tapImpulse = 0;
-      this.dragging = false;
+      this.dragging = "";
       this.dragStart = { x: 0, y: 0, panX: 0, panY: 0, moved: false };
       this.paramIndex = new Map();
       this.sortedOrder = [];
+      this._loadSeq = 0;
+      this._destroyed = false;
+      this.contextLost = false;
+      this._firstFrameFired = false;
+      this.onContextLost = null;
+      this.onFirstFrame = null;
+      this._cachedRect = null;
+      this._rectDirty = true;
+      this._resizeObserver = null;
 
       this._bindEvents();
     }
 
+    _getCanvasRect() {
+      if (!this._cachedRect || this._rectDirty) {
+        this._cachedRect = this.canvas.getBoundingClientRect();
+        this._rectDirty = false;
+      }
+      return this._cachedRect;
+    }
+
     _bindEvents() {
+      this._onRectInvalidate = () => {
+        this._rectDirty = true;
+      };
+      if (typeof ResizeObserver === "function") {
+        this._resizeObserver = new ResizeObserver(this._onRectInvalidate);
+        this._resizeObserver.observe(this.canvas);
+      }
+      window.addEventListener("resize", this._onRectInvalidate, { passive: true });
+      window.addEventListener("scroll", this._onRectInvalidate, { passive: true, capture: true });
+
+      this._onContextLost = (e) => {
+        if (e && typeof e.preventDefault === "function") e.preventDefault();
+        this.contextLost = true;
+        this.dragging = "";
+        this._stopLoop();
+        if (typeof this.onContextLost === "function") {
+          try {
+            this.onContextLost(e);
+          } catch {}
+        }
+      };
+
       this._onPointerMove = (e) => {
-        const rect = this.canvas.getBoundingClientRect();
+        const rect = this._getCanvasRect();
         if (!rect.width || !rect.height) return;
         const nx = ((e.clientX - rect.left) / rect.width) * 2 - 1;
         const ny = -(((e.clientY - rect.top) / rect.height) * 2 - 1);
@@ -287,6 +326,14 @@
         }
       };
 
+      this._onPointerCancel = (e) => {
+        if (!this.dragging) return;
+        this.dragging = "";
+        try {
+          this.canvas.releasePointerCapture(e.pointerId);
+        } catch {}
+      };
+
       this._onPointerLeave = () => {
         if (!this.dragging) {
           this.pointerX = 0;
@@ -296,6 +343,8 @@
 
       this._onWheel = (e) => {
         if (!this.model) return;
+        // Avoid hijacking normal panel scroll; require Ctrl/Meta + wheel to zoom Live2D camera
+        if (!e.ctrlKey && !e.metaKey) return;
         e.preventDefault();
         const factor = e.deltaY < 0 ? 1.08 : 0.92;
         this.zoom = Math.max(0.45, Math.min(2.8, this.zoom * factor));
@@ -305,14 +354,16 @@
       this._onVisibility = () => {
         if (document.hidden) {
           this._stopLoop();
-        } else if (this.model) {
+        } else if (this.model && !this.contextLost && !this._destroyed) {
           this._startLoop();
         }
       };
 
-      this.canvas.addEventListener("pointermove", this._onPointerMove);
+      this.canvas.addEventListener("webglcontextlost", this._onContextLost, false);
+      this.canvas.addEventListener("pointermove", this._onPointerMove, { passive: true });
       this.canvas.addEventListener("pointerdown", this._onPointerDown);
       this.canvas.addEventListener("pointerup", this._onPointerUp);
+      this.canvas.addEventListener("pointercancel", this._onPointerCancel);
       this.canvas.addEventListener("pointerleave", this._onPointerLeave);
       this.canvas.addEventListener("wheel", this._onWheel, { passive: false });
       document.addEventListener("visibilitychange", this._onVisibility);
@@ -429,16 +480,21 @@
     }
 
     async loadModel(personaId, modelUrl, { preferLocalVendor = false } = {}) {
+      const loadSeq = ++this._loadSeq;
       this.unloadModel();
+      this.contextLost = false;
+      this._firstFrameFired = false;
       this.personaKey = personaId;
       this._loadCamera();
 
       const core = await ensureCubismCore(preferLocalVendor);
+      if (this._destroyed || loadSeq !== this._loadSeq) return null;
       this.core = core;
       const gl = this._initGL();
 
       const resp = await sidecarFetch(modelUrl, { cache: "no-cache" });
       if (!resp.ok) throw new Error(`model3.json fetch failed (${resp.status})`);
+      if (this._destroyed || loadSeq !== this._loadSeq) return null;
       const spec = await resp.json();
       const refs = spec && spec.FileReferences;
       if (!refs || !refs.Moc) throw new Error("Invalid model3.json: missing FileReferences.Moc");
@@ -450,6 +506,7 @@
       const mocResp = await sidecarFetch(base + encodeURI(refs.Moc));
       if (!mocResp.ok) throw new Error(`.moc3 fetch failed (${mocResp.status})`);
       const mocBuf = await mocResp.arrayBuffer();
+      if (this._destroyed || loadSeq !== this._loadSeq) return null;
       const moc = core.Moc.fromArrayBuffer(mocBuf);
       if (!moc) throw new Error("CubismCore rejected .moc3 binary (version mismatch?)");
 
@@ -464,6 +521,25 @@
       const uploaded = [];
       for (const relTex of texUrls) {
         const img = await loadImage(base + encodeURI(relTex));
+        if (this._destroyed || loadSeq !== this._loadSeq || !this.gl || this.contextLost) {
+          if (img && typeof img.close === "function") {
+            try {
+              img.close();
+            } catch {}
+          }
+          for (const t of uploaded) {
+            try {
+              gl.deleteTexture(t);
+            } catch {}
+          }
+          try {
+            model.release();
+          } catch {}
+          try {
+            moc.release();
+          } catch {}
+          return null;
+        }
         const tex = gl.createTexture();
         gl.bindTexture(gl.TEXTURE_2D, tex);
         gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
@@ -484,6 +560,7 @@
       this.moc = moc;
       this.model = model;
       this.textures = uploaded;
+      this._rectDirty = true;
       this.expressions = Array.isArray(refs.Expressions)
         ? refs.Expressions.filter((e) => e && e.File).map((e) => ({
             name: String(e.Name || e.File.replace(/\.exp3\.json$/i, "")),
@@ -530,9 +607,13 @@
 
     unloadModel() {
       this._stopLoop();
+      this.dragging = "";
+      this._firstFrameFired = false;
       if (this.gl && this.textures.length) {
         for (const tex of this.textures) {
-          this.gl.deleteTexture(tex);
+          try {
+            this.gl.deleteTexture(tex);
+          } catch {}
         }
       }
       this.textures = [];
@@ -553,17 +634,76 @@
       this.expressionCache.clear();
       this.paramIndex.clear();
       this.sortedOrder = [];
-      if (this.gl) {
-        this.gl.clearColor(0, 0, 0, 0);
-        this.gl.clear(this.gl.COLOR_BUFFER_BIT);
+      if (this.gl && !this.contextLost) {
+        try {
+          this.gl.clearColor(0, 0, 0, 0);
+          this.gl.clear(this.gl.COLOR_BUFFER_BIT);
+        } catch {}
       }
     }
 
+    disposeContext({ loseContext = true } = {}) {
+      this.unloadModel();
+      const gl = this.gl;
+      if (!gl) return;
+      try {
+        if (this.posBuf) gl.deleteBuffer(this.posBuf);
+        if (this.uvBuf) gl.deleteBuffer(this.uvBuf);
+        if (this.idxBuf) gl.deleteBuffer(this.idxBuf);
+        if (this.maskTex) gl.deleteTexture(this.maskTex);
+        if (this.maskFbo) gl.deleteFramebuffer(this.maskFbo);
+        if (this.mainProg) gl.deleteProgram(this.mainProg);
+        if (this.maskProg) gl.deleteProgram(this.maskProg);
+        if (loseContext && typeof gl.isContextLost === "function" && !gl.isContextLost()) {
+          const ext = gl.getExtension("WEBGL_lose_context");
+          if (ext && typeof ext.loseContext === "function") {
+            ext.loseContext();
+          }
+        }
+      } catch {}
+      this.posBuf = null;
+      this.uvBuf = null;
+      this.idxBuf = null;
+      this.maskTex = null;
+      this.maskFbo = null;
+      this.mainProg = null;
+      this.maskProg = null;
+      this.mainLoc = null;
+      this.maskLoc = null;
+      this.gl = null;
+    }
+
+    destroy() {
+      this._destroyed = true;
+      this._loadSeq++;
+      this.disposeContext({ loseContext: true });
+      if (this._resizeObserver) {
+        try {
+          this._resizeObserver.disconnect();
+        } catch {}
+        this._resizeObserver = null;
+      }
+      if (this._onRectInvalidate) {
+        window.removeEventListener("resize", this._onRectInvalidate);
+        window.removeEventListener("scroll", this._onRectInvalidate, true);
+      }
+      if (this._onVisibility) {
+        document.removeEventListener("visibilitychange", this._onVisibility);
+      }
+      this.canvas.removeEventListener("webglcontextlost", this._onContextLost, false);
+      this.canvas.removeEventListener("pointermove", this._onPointerMove);
+      this.canvas.removeEventListener("pointerdown", this._onPointerDown);
+      this.canvas.removeEventListener("pointerup", this._onPointerUp);
+      this.canvas.removeEventListener("pointercancel", this._onPointerCancel);
+      this.canvas.removeEventListener("pointerleave", this._onPointerLeave);
+      this.canvas.removeEventListener("wheel", this._onWheel);
+    }
+
     _startLoop() {
-      if (this.rafId || document.hidden || !this.model) return;
+      if (this.rafId || document.hidden || !this.model || this.contextLost || this._destroyed) return;
       this.lastTime = performance.now();
       const tick = (now) => {
-        if (!this.model || document.hidden) {
+        if (!this.model || document.hidden || this.contextLost || this._destroyed) {
           this.rafId = 0;
           return;
         }
@@ -572,6 +712,14 @@
         this.elapsed += dt;
         this._updateModel(dt);
         this._renderFrame();
+        if (!this._firstFrameFired) {
+          this._firstFrameFired = true;
+          if (typeof this.onFirstFrame === "function") {
+            try {
+              this.onFirstFrame();
+            } catch {}
+          }
+        }
         this.rafId = requestAnimationFrame(tick);
       };
       this.rafId = requestAnimationFrame(tick);
@@ -682,7 +830,7 @@
     }
 
     _computeTransform() {
-      const rect = this.canvas.getBoundingClientRect();
+      const rect = this._getCanvasRect();
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const w = Math.max(1, Math.round(rect.width * dpr));
       const h = Math.max(1, Math.round(rect.height * dpr));
