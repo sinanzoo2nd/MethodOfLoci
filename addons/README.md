@@ -2,27 +2,31 @@
 
 `addons/` 폴더는 Method of Loci 코어(`loci/`) 및 Persona Studio(`adapters/persona_studio.py`)에 외부 앱 연동을 플러그인 방식으로 결합하는 확장 영역입니다.
 
-- 공식 내장 애드온: `addons/antigravity/` (Git 추적 대상)
+- 공식 내장 애드온: `addons/antigravity/`, `addons/risuai/` (Git 추적 대상)
 - 개인/커스텀 애드온: `addons/<my_app>/` (`.gitignore`에 의해 기본 제외되므로 개인 앱 연동 코드를 안전하게 추가·제거 가능)
 
 ## 자동 탐지 규칙
 
 `loci.discover_addons()`는 `addons/*/addon.py` 파일을 자동 탐색하여 다음 중 하나를 로드합니다.
 
-1. `create_addon() -> AddonPlugin` 팩토리 함수 (권장)
-2. `loci.AddonPlugin`을 상속하고 `id` 속성이 비어 있지 않은 클래스
+- `create_addon() -> AddonPlugin` 팩토리 함수 (권장)
+- `loci.AddonPlugin`을 상속하고 `id` 속성이 비어 있지 않은 클래스
 
-애드온이 로드되면 별도 코어 수정 없이 다음 UI·CLI가 자동 생성됩니다.
+애드온이 로드되면 별도 코어 수정 없이 다음 UI·CLI와 프로토콜 능력이 자동 연결됩니다.
 
-- **Persona Studio**:
+- Persona Studio:
   - 상단 `경로 설정` 모달: `config_fields()` 입력란 + 파일/폴더 탐색기
   - `01 기본 정보 · 스코프` 탭: `persona_fields()` 메타 입력란 및 `opt_in_per_persona=True` 동기화 토글
   - `03 앱별 애드온` 탭: `personas/<id>/addons/<addon_id>.md` 전용 편집기 및 기본 템플릿 삽입 버튼
   - 좌측 사이드바: `supports_hotswap=True` 시 즉시 핫스왑 버튼, `supports_import=True` 시 역수입 버튼, 페르소나별 뱃지
-- **CLI**:
+- CLI:
   - `py -3 adapters/cli.py persona addons`
   - `py -3 adapters/cli.py persona sync --targets <addon_id>`
   - `py -3 adapters/cli.py persona import <addon_id>`
+- 선택적 v4 프로토콜 확장(`loci/contracts.py`):
+  - `create_turn_runner(**kwargs) -> Optional[TurnRunner]`: 원탁 회의와 티타임 오케스트레이터에 커스텀 LLM 실행기를 제공합니다. `cli.py council --runner <addon_id>` 또는 `LOCI_TURN_RUNNER=<addon_id>`로 선택됩니다.
+  - `create_stage_host_provider(**kwargs) -> Optional[StageHostProvider]`: Persona Stage 서버에 호스트 텔레메트리, 할당량, 대화 목록, 슬롯 점검, 프리로드 스크립트, 호스트 런타임 환경변수 해석(`resolve_runtime_env`)을 제공합니다. `LOCI_STAGE_HOST=<addon_id>` 또는 `--host-provider <addon_id>`로 선택됩니다.
+- 의존성 경계 규칙: 코어(`loci/`)와 Layer 2(`adapters/`, `workflows/`, `sidecars/loci_stage/`)는 애드온 패키지를 정적 import하지 않습니다. 상세 규약은 [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md)를 참고하십시오.
 
 ## 최소 애드온 작성 예시
 

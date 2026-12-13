@@ -37,9 +37,17 @@
 ### Strict Dependency Boundary Rules
 
 - Layer 1 코어 모듈은 addons 패키지나 sidecars 패키지를 직접 import할 수 없습니다.
-- Layer 2 기능 모듈은 특정 외부 앱의 CLI나 RPC 프로토콜에 직접 결합하지 않고 loci/contracts.py에 정의된 Protocol 인터페이스를 통해 주입받아 동작합니다.
+- Layer 2 기능 모듈과 adapters 및 workflows 역시 특정 외부 앱의 CLI나 RPC 프로토콜에 직접 결합하지 않고 loci/contracts.py에 정의된 Protocol 인터페이스를 통해 주입받아 동작합니다.
 - 외부 앱 전용 바이너리 탐색, 플래그 조립, 호스트 환경 변수 파싱, 전용 텔레메트리는 반드시 해당 앱의 addons 디렉터리 내부에만 위치합니다.
 - 예외적으로 기존 호환성을 유지하기 위한 레거시 재노출 심볼은 얇은 어댑터 파사드로만 남기며 핵심 로직의 소유권은 애드온에 둡니다.
+- 공식 WAL 인프로세스 예외: 개인용 addons/dune_ai 브리지는 동일 머신, 동일 사용자, 인프로세스 파이썬 환경에서 SQLite WAL 직렬화 가드를 거쳐 palace.db와 personas 디렉터리를 직접 접근하는 예외 경로로 인정합니다. 이 예외는 세 번째 외부 앱 애드온 온보딩 PR을 열기 전에 Hub 단일 관문 통합 여부를 재평가하는 일몰 조항을 따릅니다.
+
+### v4.x Compatibility and v5.0.0 Sunset Policy
+
+- 비파괴 이중 지원: v4.x 기간 동안 스냅샷 키 host_slot과 antigravity_slot, 세션 저장 키 session_ids와 agy_conv_ids, 모델 캐시 마이그레이션은 신·구 양방향 호환을 유지합니다.
+- 레거시 파사드 유예: 폐지된 addons/risuai/card_exporter.py와 호환 심볼 sidecars/loci_stage/telemetry.py는 v4.x에서 DeprecationWarning 스텁으로 유지하고 파괴적 제거는 v5.0.0에서 일괄 수행합니다.
+- 환경변수 충돌 우선순위: Stage 서버 설정은 명시적 CLI 인자, 호스트 런타임 주입 변수, 중립 환경변수 LOCI_STAGE 계열, 코드 기본값 순서의 B안 절충형으로 해석합니다. 호스트 주입 변수와 중립 변수가 서로 다른 값으로 동시 감지되면 호스트 세션을 일관 적용하고 토큰을 마스킹한 경고 로그를 남깁니다.
+- 기억 출처 source_app 판별 계약: Layer 1 저장소의 미지정 기본값은 unknown으로 중립화하며 기존 palace.db에 이미 기록된 과거 행은 소급 수정하지 않습니다. MCP 서버는 CLI 플래그, LOCI_SOURCE_APP 환경변수, 정규화 및 제네릭 SDK 필터를 거친 initialize clientInfo.name, unknown 순으로 세션 단위에 바인딩합니다.
 
 ## Protocol Contracts
 
@@ -167,5 +175,5 @@ v1 첫 스키마부터 채팅 수정, 리롤, 스와이프, 복제, 분기, 그�
 ### Phase 3: PocketRisu Addon and Verification Matrix
 
 - 실제 Windows 네이티브 포켓리스 환경에서 Plugin API v3 nativeFetch의 GET, POST, Origin, Host, AdGuard WFP 간섭 여부 선행 실측.
-- addons/risuai/ 구현: Character Card V3 .charx 내보내기, dbWrite 무의존 Plugin API v3 .js, Module .module.charx 및 .risum 번들러.
+- addons/risuai/ 구현: v2 통합 구조인 dbWrite 무의존 Plugin API v3 .js, 범용 Module .module.charx 및 .risum 번들러, 스튜디오 실시간 동적 주입 API 연동. 폐지된 card_exporter.py는 v4.x에서 DeprecationWarning 스텁으로 유지 후 v5.0.0에서 일괄 제거.
 - 4가지 설치 조합 강등 매트릭스, 3종 프리셋 골든 OpenAIChat 스냅샷, 리롤 및 OOC 토글 전환 오염 방지, 50턴 fail-open E2E 회귀 테스트와 Docker 분리 README 작성.
