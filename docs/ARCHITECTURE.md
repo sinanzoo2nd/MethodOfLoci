@@ -1,0 +1,171 @@
+# Method of Loci v4 Architecture Constitution
+
+이 문서는 Method of Loci의 보편적 멀티 앱 확장 아키텍처와 포켓리스 연동 규격을 정의하는 공식 헌법입니다.
+
+## Core Philosophy
+
+- 단일 진실 원천: 페르소나 정의와 장기 기억은 Method of Loci가 소유하며 외부 앱은 애드온을 통해 연동합니다.
+- 기억 유실 제로와 오염 제로: 기억의 궁전에서 불러온 페르소나가 나눈 대화는 반드시 기록하되, 일반 역할극 세계관 서사가 동료 본체 기억에 섞이지 않도록 물리적으로 분리합니다.
+- 상속 대신 프로토콜 조합: 외부 앱과 실행 엔진은 거대한 베이스 클래스 상속 대신 Python typing.Protocol 기반 능력 조합으로 연결합니다.
+- 무의존성 순수 파이썬 코어: 핵심 커널과 기본 서버는 Python 표준 라이브러리만으로 동작하며 외부 패키지 의존을 강제하지 않습니다.
+- 하위 호환과 비파괴적 점진 전환: 기존 Antigravity 통합, Persona Stage 사이드카, CLI, MCP, 단위 테스트를 깨뜨리지 않으면서 단계적으로 경계를 분리합니다.
+
+## Three-Layer Dependency Topology
+
+```text
++----------------------------------------------------------------------+
+| Layer 3: App Addons (addons/*)                                       |
+|   addons/antigravity/  addons/dune_ai/  addons/risuai/ (Phase 3)     |
+|   - 앱 전용 동기화, 훅, 실행기 구현, 호스트 텔레메트리 구현          |
++----------------------------------+-----------------------------------+
+                                   | implements Protocols
+                                   v
++----------------------------------------------------------------------+
+| Layer 2: Feature Modules & Interfaces                                |
+|   loci/council.py  sidecars/loci_stage/  adapters/*  workflows/*     |
+|   - 원탁 및 티타임 오케스트레이션, Stage/Hub HTTP, MCP, CLI, Studio  |
++----------------------------------+-----------------------------------+
+                                   | depends on
+                                   v
++----------------------------------------------------------------------+
+| Layer 1: Core Kernel (loci/*)                                        |
+|   storage.py  palace.py  search.py  registry.py  mood.py             |
+|   visuals.py  puppet.py  remote.py  addons.py  contracts.py  sync.py |
++----------------------------------------------------------------------+
+```
+
+### Strict Dependency Boundary Rules
+
+- Layer 1 코어 모듈은 addons 패키지나 sidecars 패키지를 직접 import할 수 없습니다.
+- Layer 2 기능 모듈은 특정 외부 앱의 CLI나 RPC 프로토콜에 직접 결합하지 않고 loci/contracts.py에 정의된 Protocol 인터페이스를 통해 주입받아 동작합니다.
+- 외부 앱 전용 바이너리 탐색, 플래그 조립, 호스트 환경 변수 파싱, 전용 텔레메트리는 반드시 해당 앱의 addons 디렉터리 내부에만 위치합니다.
+- 예외적으로 기존 호환성을 유지하기 위한 레거시 재노출 심볼은 얇은 어댑터 파사드로만 남기며 핵심 로직의 소유권은 애드온에 둡니다.
+
+## Protocol Contracts
+
+loci/contracts.py는 모든 기능 모듈과 앱 애드온 사이의 공식 계약을 정의합니다.
+
+### TurnRunner Protocol
+
+- 역할: 원탁 회의와 티타임 일상 수다에서 단일 페르소나 턴을 비동기로 실행하는 추상 계약입니다.
+- 핵심 메서드: run_turn_async, discover_models, resolve_executable, runner_id 속성.
+- 표준 반환 구조: conversation_id, structured_output, response, usage, duration_seconds.
+- 표준 예외 규격: TurnExecutionError 계열 예외에 category, retryable, raw_output 속성을 노출해 오케스트레이터가 재시도 및 불참 처리를 앱 중립적으로 수행합니다.
+- 기본 구현체: addons/antigravity/runner.py의 AgyTurnRunner.
+
+### StageHostProvider Protocol
+
+- 역할: Persona Stage 서버가 호스트 앱의 선택적 기능인 텔레메트리, 할당량, 대화 목록, 슬롯 동기화 상태, 프리로드 스크립트를 조회하는 능력 기반 계약입니다.
+- 핵심 메서드: host_id, capabilities, scan_telemetry, fetch_quota, list_conversations, create_conversation, inspect_slot_status, load_preload_js.
+- 폴백 원칙: Antigravity 외의 독립 실행 환경이나 다른 앱 호스트에서는 NullStageHostProvider를 주입해 예외 없이 fail-closed 기본 응답을 반환합니다.
+- 기본 구현체: addons/antigravity/stage_host.py의 AntigravityStageHostProvider.
+
+### AddonPlugin Contract
+
+- 역할: addons/<id>/addon.py에서 자동 탐색되는 앱 연동 플러그인 계약입니다.
+- 기능: 전역 설정 필드, 페르소나별 메타 필드, 프롬프트 합성, 단방향 또는 양방향 동기화, 선택적 가져오기.
+
+## Storage Integrity and SQLite WAL Serialization
+
+- 저장 엔진: loci/storage.py의 PalaceStorage는 SQLite WAL 모드, foreign_keys ON, contentless FTS5 trigram 색인을 사용합니다.
+- 동시 쓰기 직렬화: 여러 스레드와 다중 프로세스가 동시에 palace.db에 쓸 때 SQLITE_BUSY 또는 SQLITE_LOCKED가 발생하지 않도록 프로세스 내 쓰기 락과 BEGIN IMMEDIATE 트랜잭션, 그리고 지수 백오프와 지터가 포함된 일시 잠금 재시도 가드를 적용합니다.
+- 읽기 경로 분리: 읽기 조회는 WAL 스냅샷 격리를 활용해 쓰기 락을 블로킹하지 않으며, 쓰기 트랜잭션은 짧고 원자적으로 유지합니다.
+
+## Local HTTP Hub Specification
+
+Phase 2에서 기존 sidecars/loci_stage/server.py를 단일 로컬 HTTP Hub로 승격해 모든 외부 앱 애드온이 하나의 프로세스와 포트를 공유하게 합니다.
+
+### Binding and Security Model
+
+- 고정 루프백 바인딩: Windows Node 17 이상 환경의 localhost IPv6 지연을 피하기 위해 127.0.0.1 고정 바인딩을 표준으로 삼습니다.
+- 주 방어선: Host 헤더 127.0.0.1 고정 검증과 로컬 영구 Bearer 토큰 인증을 필수 적용합니다.
+- Origin 검증 규칙: RisuAI Plugin API v3가 allow-same-origin 없는 srcdoc iframe에서 동작하며 포켓리스 Node 호스트를 경유할 때 Origin 헤더가 비거나 null로 올 수 있으므로, Origin이 비어 있거나 명시적 로컬 출처일 때만 허용하고 외부 웹 Origin은 즉시 거부합니다.
+- 라우터 예외 격리: /api/v1/palace/* 및 애드온 라우트에서 발생한 예외가 Stage UI 렌더링이나 헬스체크를 중단시키지 않도록 라우트 단위로 격리합니다.
+- 페어링 UX: 원클릭 토큰 복사 및 헬스체크 진단 API를 제공해 토큰 불일치, Origin 거부, Windows AdGuard WFP 가로채기 원인을 즉시 안내합니다.
+
+### Planned Hub API Surface
+
+- GET /api/v1/health: 허브 상태, 스키마 버전, 진단 코드 반환.
+- GET /api/v1/personas: Persona Studio 현재 활성 default_persona 및 등록 동료 목록 실시간 반환.
+- POST /api/v1/palace/context: 스튜디오 활성 추종 또는 고정 동료의 최신 SSOT 프롬프트, 전환 경계 마커, 섹션 보장 wakeup, 원본 채팅 쿼리 기반 recall 결과를 단일 페이로드로 동적 조립.
+- POST /api/v1/palace/wakeup: 지정 동료의 L0 정체성과 섹션별 보장 예산 기반 L1 라운지·개인 기억·앵커 로드.
+- POST /api/v1/palace/recall: 하이브리드 검색으로 관련 기억 스니펫 조회.
+- POST /api/v1/palace/turn/stage: 현재 턴의 모드와 확정 페르소나 ID 스탬프 등록.
+- POST /api/v1/palace/turn/commit: N-1 확정 턴의 멱등 저장, 수정 supersede, 격리함 라우팅 수행.
+- GET and POST /api/v1/palace/quarantine: 격리함 항목 목록 조회, 승인 승격, 폐기 처리.
+- POST /api/v1/mood: 실시간 표정과 포즈 동기화.
+- 영구 자동 호스팅: Persona Stage 사이드카와 Persona Studio 트레이 앱 양쪽이 Windows 배타 소켓 SO_EXCLUSIVEADDRUSE 기반 LocalHubServerManager로 127.0.0.1:8765를 무충돌 점유하며, 소유 프로세스 종료 시 4초 주기로 자동 인수인계.
+
+## PocketRisu Windows Native Integration
+
+두 번째 공식 앱 애드온 대상은 포켓리스이며, 1순위 실행 환경은 Windows 네이티브 Node 포터블입니다. Docker 환경은 별도 README 가이드로 분리합니다.
+
+### Terminology Alignment
+
+RisuAI 계열과 Method of Loci 사이의 용어 충돌을 막기 위해 애드온 UI, 코드, 문서 전반에서 아래 네 용어를 엄격히 구분합니다.
+
+- Loci Companion: Method of Loci가 관리하는 AI 동료 개체.
+- Risu User Persona: RisuAI 및 포켓리스 내부의 사용자 프로필.
+- RP Character: 포켓리스에서 역할극 상대로 사용하는 일반 캐릭터 봇 카드.
+- Preset OOC Prompt: RisuAI 프롬프트 프리셋 안에 내장된 메타 조수 또는 OOC 캐릭터 프롬프트.
+
+### Unified Plugin and Module Architecture
+
+- 페르소나별 캐릭터 카드 분리 폐지: v2.0.0부터 페르소나마다 개별 .charx 캐릭터 카드를 내보내는 정적 복사 구조를 폐지하고, 오직 플러그인 method_of_loci_hub.js 와 범용 모듈 method_of_loci.module.charx 2종만으로 연동합니다.
+- 스튜디오 실시간 동적 주입: 모듈에 페르소나 프롬프트를 정적으로 굽지 않고, 매 턴 beforeRequest에서 로컬 HTTP Hub /api/v1/palace/context가 Persona Studio 현재 활성 페르소나 또는 모듈에서 고정한 동료의 최신 SSOT 프롬프트와 기억을 실시간 조립해 주입합니다. 스튜디오에서 페르소나를 수정하거나 전환해도 포켓리스 모듈이나 플러그인을 재설치할 필요가 없습니다.
+- 원본 발화 쿼리 추출과 섹션 보장 wakeup: 프리셋 Post-History 지시문에 낚이지 않도록 chat.message 원본 배열의 마지막 사용자 발화를 1순위 검색어로 사용하며, wakeup 예산은 L1 공용 라운지와 활성 페르소나 개인 기억의 최소 몫을 개발 앵커보다 우선 보호합니다.
+- 내부 DB 직접 접근 금지: 포켓리스의 내부 SQLite 파일을 직접 열지 않고 단일 로컬 HTTP Hub API로만 통신해 잠금 경합과 업스트림 스키마 변경 위험을 차단합니다.
+- Plugin API v3 .js 파일: 네트워크 I/O와 최종 요청 조립 전담. dbWrite 권한을 요구하지 않는 완전 읽기 전용 원칙을 지키며, nativeFetch 호출 시 AbortController 타임아웃과 오프라인 턴 단락 차단을 적용합니다.
+- Module .module.charx 파일: UI와 표시 레이어 전담. 불변 namespace method_of_loci, 3단 Loci 동료 모드 토글, 스튜디오 활성 자동 추종 및 동료 선택 토글, editdisplay 정규식 태그 정리 및 배지 렌더링을 담당합니다.
+- 실패 개방 원칙: Hub 오프라인이나 타임아웃 시 약 1.5초 내로 즉시 포기하고 포켓리스 채팅 전송 자체를 절대 차단하지 않습니다.
+
+### Non-Invasive OOC Conflict Resolution
+
+- 파괴적 치환 전면 금지: 타사 프롬프트 프리셋의 시스템 메시지나 OOC 프롬프트를 정규식으로 삭제하거나 덮어쓰는 침습적 변조를 일절 금지합니다.
+- 기본 비침습 주입: beforeRequest에서 프리셋 원문을 한 글자도 건드리지 않고 마지막 시스템 블록 직후 또는 마지막 대화 턴 직전에 단일 loci memory 블록만 추가합니다.
+- 선택적 외교 계약: 불변 네임스페이스 method_of_loci와 전역 토글 변수 규격을 공개해, 호환을 원하는 프리셋 제작자가 moduleenabled 조건문 한 줄로 내장 OOC 블록을 깔끔히 양보할 수 있게 합니다.
+
+### Companion Modes and Zero RP Contamination
+
+- 꺼짐 모드 rp_only: 일반 RP 전용 격리 상태이며 기억의 궁전 주입과 저장을 수행하지 않습니다.
+- RP 직접 참가 모드 rp_guest: 활성 Loci 동료가 기존 RP 장면 안에 직접 등장해 RP 캐릭터 및 사용자와 함께 연기하되, 응답 말미의 loci_ooc 구획 태그 안에 1~2줄 체험 소감만 남기면 이를 추출해 해당 동료의 persona 스코프 산하 risuai/ooc 룸에 RP 체험 표식과 함께 격리 저장합니다. RP 소설 본문 자체는 동료 서랍에 절대 혼입하지 않습니다.
+- 순수 OOC 모드 pure_ooc: 현재 캐릭터 카드의 RP 시나리오를 잠시 멈추고 활성 Loci 동료와 단둘이 1:1 대화합니다. 구획 태그가 누락되어도 전체 발화를 fallback_full로 해당 동료의 risuai/ooc 룸에 100퍼센트 저장합니다.
+- 태그 누락 및 변조 격리함: rp_guest 또는 레거시 hybrid_ooc 턴에서 여는 태그 누락, 코드블록 내부 오인, 중첩 태그, companion 속성 불일치가 감지되면 기억을 폐기하지 않고 회상 인덱스에서 제외된 ooc_quarantine 격리함에 원문 해시와 함께 보관합니다.
+- 중간 페르소나 전환 경계 보호: turn/stage 시점에 확정된 resolved_persona를 스탬프로 고정하므로, 다음 턴 직전에 Persona Studio에서 활성 페르소나를 전환해도 직전 N-1 턴은 원래 페르소나 스코프에 저장되며 새 턴에는 LOCI PERSONA SWITCH 경계 마커가 자동 삽입됩니다.
+- 회상 문맥 분리: risuai/ooc 룸에서 회상된 기억에는 RP 체험 또는 OOC 출처 표식을 유지해 본체 일상 기억과 RP 체험극이 혼동되지 않게 합니다.
+
+### Unified v1 Sync Ledger Idempotency Schema
+
+v1 첫 스키마부터 채팅 수정, 리롤, 스와이프, 복제, 분기, 그룹챗, 자동번역 엣지 케이스를 한 번에 수용하는 sync_ledger 테이블을 설계합니다.
+
+- 수정 추적 식별자: chat_id, msg_uid 또는 turn_index, speaker_char_id, origin_mode, ooc_companion_id, segment_index 조합으로 동일 턴과 구획을 식별합니다.
+- 버전 해시 필드: editdisplay 정규식과 자동번역이 적용되기 직전의 NFC 정규화 원문에서 계산한 pre_display_raw_hash를 버전 필드로 저장합니다. 같은 식별자에서 해시가 같으면 무동작, 해시가 바뀌면 기존 서랍을 supersede로 갱신합니다.
+- 복제 및 분기 중복 차단: 직전 턴 원문 해시 parent_raw_hash와 speaker_char_id, pre_display_raw_hash, origin_mode, ooc_companion_id를 연쇄 결합한 lineage_hash 보조 인덱스를 두어, 채팅이 복제되어 새 chat_id가 발급되어도 공통 조상 턴의 중복 저장을 차단합니다.
+- 지연 N-1 커밋과 턴 시점 스탬프: 리롤이나 도중 토글 변경에 따른 오염을 막기 위해 커밋은 다음 beforeRequest 진입 시점에 수행하며, 현재 토글이 아니라 해당 턴이 최초 요청될 때 기록된 origin_mode와 ooc_companion_id 스탬프를 기준으로 스코프를 결정합니다.
+
+### Windows Native Diagnostics
+
+- 127.0.0.1 고정으로 Node IPv6 지연 문제를 제거합니다.
+- AdGuard WFP 드라이버나 로컬 시스템 프록시가 127.0.0.1 통신을 가로채는 경우를 헬스체크 실패 진단 UX에서 탐지해 예외 등록 절차를 안내합니다.
+
+## Phased Rollout Roadmap
+
+### Phase 1: Kernel Hardening and Antigravity Extraction
+
+- docs/ARCHITECTURE.md 헌법 문서화 및 기억 궁전 결정 기록.
+- loci/storage.py SQLite WAL 스레드 및 프로세스 동시성 직렬화 가드와 다중 프로세스 SQLITE_BUSY 회귀 테스트 추가.
+- loci/contracts.py 프로토콜 정의: TurnRunner, StageHostProvider, TurnExecutionError, NullStageHostProvider.
+- Antigravity 전용 CLI 실행기를 addons/antigravity/runner.py로, Antigravity 전용 Stage 호스트 텔레메트리와 대화 및 슬롯 연동을 addons/antigravity/stage_host.py로 분리하고 기존 공개 API 하위 호환 유지.
+- 공유 프로토콜 계약 테스트, 원탁 캐릭터라이제이션 테스트, AST 기반 코어-애드온 역방향 import 차단 테스트 추가.
+
+### Phase 2: Local HTTP Hub and Sync Ledger
+
+- sidecars/loci_stage/server.py에 /api/v1/* 허브 라우터와 예외 격리 미들웨어 추가.
+- 127.0.0.1 Host 검증, Origin 로컬 및 비어 있음 허용 규칙, 로컬 영구 Bearer 토큰과 원클릭 복사 페어링 UX 구현.
+- palace.db에 sync_ledger와 ooc_quarantine 테이블 및 멱등 supersede 파이프라인 구현.
+
+### Phase 3: PocketRisu Addon and Verification Matrix
+
+- 실제 Windows 네이티브 포켓리스 환경에서 Plugin API v3 nativeFetch의 GET, POST, Origin, Host, AdGuard WFP 간섭 여부 선행 실측.
+- addons/risuai/ 구현: Character Card V3 .charx 내보내기, dbWrite 무의존 Plugin API v3 .js, Module .module.charx 및 .risum 번들러.
+- 4가지 설치 조합 강등 매트릭스, 3종 프리셋 골든 OpenAIChat 스냅샷, 리롤 및 OOC 토글 전환 오염 방지, 50턴 fail-open E2E 회귀 테스트와 Docker 분리 README 작성.

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .contracts import StageHostProvider, TurnRunner
 from .registry import BASE_DIR, PersonaStore, _atomic_write_json, _atomic_write_text
 
 DEFAULT_ADDONS_DIR = BASE_DIR / "addons"
@@ -94,6 +95,14 @@ class AddonPlugin:
     ) -> Dict[str, Any]:
         raise NotImplementedError(f"Addon '{self.id}' does not support import")
 
+    def create_turn_runner(self, **kwargs: Any) -> Optional[TurnRunner]:
+        """Optional capability: returns a TurnRunner implementation for council/casual orchestration."""
+        return None
+
+    def create_stage_host_provider(self, **kwargs: Any) -> Optional[StageHostProvider]:
+        """Optional capability: returns a StageHostProvider for Persona Stage host telemetry/RPC."""
+        return None
+
 
 def discover_addons(addons_dir: Path | str = DEFAULT_ADDONS_DIR) -> Dict[str, AddonPlugin]:
     """Scans `addons/*/addon.py` and returns loaded AddonPlugin instances keyed by id."""
@@ -142,6 +151,54 @@ def discover_addons(addons_dir: Path | str = DEFAULT_ADDONS_DIR) -> Dict[str, Ad
     return {p.id: p for p in loaded}
 
 
+def resolve_addon_turn_runner(
+    addons_dir: Path | str = DEFAULT_ADDONS_DIR,
+    *,
+    preferred_id: Optional[str] = None,
+    **kwargs: Any,
+) -> Optional[TurnRunner]:
+    """Dynamically resolves a TurnRunner capability from discovered addons without static addon imports."""
+    addons = discover_addons(addons_dir)
+    ordered: List[AddonPlugin] = []
+    if preferred_id and preferred_id in addons:
+        ordered.append(addons[preferred_id])
+    for aid, plugin in addons.items():
+        if aid != preferred_id:
+            ordered.append(plugin)
+    for plugin in ordered:
+        try:
+            runner = plugin.create_turn_runner(**kwargs)
+        except Exception:
+            continue
+        if runner is not None and isinstance(runner, TurnRunner):
+            return runner
+    return None
+
+
+def resolve_addon_stage_host(
+    addons_dir: Path | str = DEFAULT_ADDONS_DIR,
+    *,
+    preferred_id: Optional[str] = None,
+    **kwargs: Any,
+) -> Optional[StageHostProvider]:
+    """Dynamically resolves a StageHostProvider capability from discovered addons."""
+    addons = discover_addons(addons_dir)
+    ordered: List[AddonPlugin] = []
+    if preferred_id and preferred_id in addons:
+        ordered.append(addons[preferred_id])
+    for aid, plugin in addons.items():
+        if aid != preferred_id:
+            ordered.append(plugin)
+    for plugin in ordered:
+        try:
+            provider = plugin.create_stage_host_provider(**kwargs)
+        except Exception:
+            continue
+        if provider is not None and isinstance(provider, StageHostProvider):
+            return provider
+    return None
+
+
 __all__ = [
     "AddonPlugin",
     "DEFAULT_ADDONS_DIR",
@@ -150,4 +207,6 @@ __all__ = [
     "_atomic_write_text",
     "backup_if_changed",
     "discover_addons",
+    "resolve_addon_stage_host",
+    "resolve_addon_turn_runner",
 ]

@@ -38,6 +38,8 @@ VALID_COUNCIL_MODELS: Tuple[str, ...] = VALID_COUNCIL_TIERS
 DEFAULT_COUNCIL_MODEL = "inherit"
 VALID_COUNCIL_EFFORTS: Tuple[str, ...] = ("auto", "none", "low", "medium", "high", "xhigh", "max")
 DEFAULT_COUNCIL_EFFORT = "auto"
+VALID_COUNCIL_MODES: Tuple[str, ...] = ("council", "casual")
+DEFAULT_COUNCIL_MODE = "council"
 DEFAULT_COUNCIL_ROUNDS = 3
 MIN_COUNCIL_ROUNDS = 1
 MAX_COUNCIL_ROUNDS = 3
@@ -92,6 +94,24 @@ def split_model_effort_suffix(model_id: str) -> Tuple[str, str]:
     return clean, ""
 
 
+def normalize_council_mode(raw: Optional[str], *, strict: bool = False) -> str:
+    """Normalizes Stage multi-persona mode (`council` = 원탁 회의 | `casual` = 티타임 · 일상 수다)."""
+    val = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if not val:
+        return DEFAULT_COUNCIL_MODE
+    if val in VALID_COUNCIL_MODES:
+        return val
+    if not strict:
+        if val in ("roundtable", "debate", "원탁", "원탁_회의", "원탁회의"):
+            return "council"
+        if val in ("teatime", "tea_time", "chitchat", "chit_chat", "lounge", "banter", "티타임", "일상", "일상_수다", "수다"):
+            return "casual"
+        return DEFAULT_COUNCIL_MODE
+    raise ValueError(
+        f"Unsupported council mode '{raw}'. Valid modes: {', '.join(VALID_COUNCIL_MODES)}"
+    )
+
+
 def normalize_council_prefs(
     raw: Any,
     *,
@@ -100,6 +120,7 @@ def normalize_council_prefs(
     """Normalizes Stage council remote preferences persisted in `personas/config.json -> council`."""
     src = raw if isinstance(raw, dict) else {}
     enabled = bool(src.get("enabled", False))
+    mode = normalize_council_mode(src.get("mode"), strict=False)
     try:
         rounds = int(src.get("rounds", DEFAULT_COUNCIL_ROUNDS))
     except (TypeError, ValueError):
@@ -124,6 +145,7 @@ def normalize_council_prefs(
 
     out: Dict[str, Any] = {
         "enabled": enabled,
+        "mode": mode,
         "personas": cleaned,
         "rounds": rounds,
     }
@@ -424,6 +446,9 @@ class PersonaRegistry:
             return f"persona:{self.default_persona}"
         if raw.lower() in ("shared", "common", "public"):
             return self.shared_scope
+        # Isolated external-app scopes (e.g. `app:risuai/char:elf`) stay outside `persona:*` and `shared`
+        if raw.lower().startswith("app:") and re.match(r"^app:[A-Za-z0-9._:/-]{1,120}$", raw):
+            return raw.lower()
         pid = self.resolve_persona_id(raw)
         return self.shared_scope if pid == self.shared_scope else f"persona:{pid}"
 
@@ -538,6 +563,7 @@ class PersonaStore:
         self,
         *,
         enabled: Optional[bool] = None,
+        mode: Optional[str] = None,
         personas: Optional[List[str]] = None,
         rounds: Optional[int] = None,
     ) -> Dict[str, Any]:
@@ -549,6 +575,8 @@ class PersonaStore:
         next_raw: Dict[str, Any] = dict(cur)
         if enabled is not None:
             next_raw["enabled"] = bool(enabled)
+        if mode is not None:
+            next_raw["mode"] = normalize_council_mode(mode, strict=True)
         if personas is not None:
             dedup_valid: List[str] = []
             seen_ids = set()

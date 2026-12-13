@@ -399,6 +399,43 @@ class MemoryPalace:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    @staticmethod
+    def _pack_section(header: str, items: List[str], budget: int) -> str:
+        """Packs a wakeup section header + bullet lines within `budget` chars, noting omissions."""
+        if not items or budget <= len(header) + 8:
+            return ""
+        out: List[str] = [header]
+        used = len(header)
+        included = 0
+        total = len(items)
+        for idx, line in enumerate(items):
+            rem_after = total - (idx + 1)
+            omission_reserve = len(f"\n- ...({rem_after}건 생략)") if rem_after > 0 else 0
+            needed = 1 + len(line)
+            if used + needed + omission_reserve <= budget:
+                out.append(line)
+                used += needed
+                included += 1
+            elif included == 0:
+                # Guarantee at least the top item fits cleanly even under tight budgets
+                avail = budget - used - omission_reserve - 2
+                if avail >= 16:
+                    trimmed = line[: avail - 1].rstrip() + "…"
+                    out.append(trimmed)
+                    used += 1 + len(trimmed)
+                    included += 1
+                break
+            else:
+                break
+        if included == 0:
+            return ""
+        omitted = total - included
+        if omitted > 0:
+            note = f"- ...({omitted}건 생략)"
+            if used + 1 + len(note) <= budget:
+                out.append(note)
+        return "\n".join(out)
+
     def wakeup(
         self,
         *,
@@ -406,6 +443,7 @@ class MemoryPalace:
         max_chars: int = 1400,
         max_highlights: int = 12,
         lounge_limit: int = 3,
+        private_limit: int = 4,
         include_map: bool = True,
     ) -> Dict[str, Any]:
         pid = self.registry.resolve_persona_id(persona)
@@ -415,6 +453,24 @@ class MemoryPalace:
 
         shared_id = self.get_identity(self.registry.shared_scope)
         persona_id = self.get_identity(p_scope) if p_scope else None
+
+        private_rows = (
+            self.storage.conn.execute(
+                """
+                SELECT id, scope, wing, room, hall, title, importance, pinned
+                FROM drawers
+                WHERE scope = ?
+                  AND status = 'active'
+                  AND wing != 'lounge'
+                ORDER BY pinned DESC, importance DESC, updated_at DESC, id DESC
+                LIMIT ?
+                """,
+                (p_scope, max(0, int(private_limit))),
+            ).fetchall()
+            if (p_scope and private_limit > 0)
+            else []
+        )
+        private_ids = {int(r["id"]) for r in private_rows}
 
         highlights = self.storage.conn.execute(
             f"""
@@ -447,34 +503,115 @@ class MemoryPalace:
 
         rooms = self.map_palace(persona=pid) if include_map else []
 
-        lines: List[str] = [f"[LOCI WAKEUP | persona={pid}]"]
+        base_lines: List[str] = [f"[LOCI WAKEUP | persona={pid}]"]
         if shared_id and shared_id.get("summary"):
-            lines.append(f"L0[shared]: {shared_id['summary']}")
+            base_lines.append(f"L0[shared]: {shared_id['summary']}")
         if persona_id and persona_id.get("summary"):
-            lines.append(f"L0[{pid}]: {persona_id['summary']}")
+            base_lines.append(f"L0[{pid}]: {persona_id['summary']}")
 
-        if highlights:
-            lines.append("L1[anchors]:")
-            for h in highlights:
-                sc = "S" if h["scope"] == self.registry.shared_scope else "P"
-                pin = "*" if h["pinned"] else ""
-                lines.append(f"- #{h['id']}[{sc}{pin}|{h['wing']}/{h['room']}] {h['title']}")
-
-        if recent_lounge:
-            lines.append("L1[lounge]:")
-            for m in reversed(recent_lounge):
-                lines.append(f"- #{m['id']}[{m['room']}|{m['author']}] {m['title']}")
-
+        # Newest lounge items first so budget trimming never drops the most recent tea-time / chat
+        lounge_items = [
+            f"- #{m['id']}[{m['room']}|{m['author']}] {m['title']}"
+            for m in recent_lounge
+        ]
+        private_items = [
+            f"- #{p['id']}[P{'*' if p['pinned'] else ''}|{p['wing']}/{p['room']}] {p['title']}"
+            for p in private_rows
+        ]
+        anchor_items = [
+            f"- #{h['id']}[{'S' if h['scope'] == self.registry.shared_scope else 'P'}{'*' if h['pinned'] else ''}|{h['wing']}/{h['room']}] {h['title']}"
+            for h in highlights
+            if int(h["id"]) not in private_ids
+        ]
+        map_line = ""
         if rooms:
             compact_map = ", ".join(
                 f"{'S' if r['scope'] == self.registry.shared_scope else 'P'}:{r['wing']}/{r['room']}({r['count']})"
                 for r in rooms
             )
-            lines.append(f"MAP: {compact_map}")
+            map_line = f"MAP: {compact_map}"
 
-        text = "\n".join(lines)
-        if max_chars > 0 and len(text) > max_chars:
-            text = text[: max_chars - 18] + "\n...(budget trim)"
+        full_sections: List[str] = ["\n".join(base_lines)]
+        if lounge_items:
+            full_sections.append("L1[lounge]:\n" + "\n".join(lounge_items))
+        if private_items:
+            full_sections.append(f"L1[private:{pid}]:\n" + "\n".join(private_items))
+        if anchor_items:
+            full_sections.append("L1[anchors]:\n" + "\n".join(anchor_items))
+        if map_line:
+            full_sections.append(map_line)
+        full_text = "\n".join(full_sections)
+
+        if max_chars <= 0 or len(full_text) <= max_chars:
+            text = full_text
+        else:
+            base_text = "\n".join(base_lines)
+            if len(base_text) + 32 >= max_chars:
+                cut = max(1, max_chars - 18)
+                text = full_text[:cut] + "\n...(budget trim)"
+            else:
+                remaining = max_chars - len(base_text)
+                has_lounge = bool(lounge_items)
+                has_private = bool(private_items)
+                has_anchors = bool(anchor_items)
+
+                # Guaranteed slot allocation: lounge & active persona private memories are protected first
+                lounge_full_len = (len("L1[lounge]:\n") + sum(len(x) + 1 for x in lounge_items)) if has_lounge else 0
+                private_full_len = (
+                    len(f"L1[private:{pid}]:\n") + sum(len(x) + 1 for x in private_items)
+                ) if has_private else 0
+
+                anchor_floor = int(remaining * 0.28) if has_anchors else 0
+                lp_pool = max(0, remaining - anchor_floor)
+
+                if has_lounge and has_private:
+                    lounge_budget = min(lounge_full_len, max(120, lp_pool // 2))
+                    private_budget = min(private_full_len, max(120, lp_pool - lounge_budget))
+                    # Re-check combined cap so anchors retain at least their floor
+                    if lounge_budget + private_budget > lp_pool and lp_pool > 0:
+                        half = lp_pool // 2
+                        lounge_budget = min(lounge_full_len, half)
+                        private_budget = min(private_full_len, lp_pool - lounge_budget)
+                elif has_lounge:
+                    lounge_budget = min(lounge_full_len, lp_pool)
+                    private_budget = 0
+                elif has_private:
+                    lounge_budget = 0
+                    private_budget = min(private_full_len, lp_pool)
+                else:
+                    lounge_budget = 0
+                    private_budget = 0
+
+                packed_sections: List[str] = [base_text]
+                used_chars = len(base_text)
+
+                if has_lounge and lounge_budget > 0:
+                    sec_l = self._pack_section("L1[lounge]:", lounge_items, lounge_budget - 1)
+                    if sec_l:
+                        packed_sections.append(sec_l)
+                        used_chars += 1 + len(sec_l)
+
+                if has_private and private_budget > 0:
+                    sec_p = self._pack_section(f"L1[private:{pid}]:", private_items, private_budget - 1)
+                    if sec_p:
+                        packed_sections.append(sec_p)
+                        used_chars += 1 + len(sec_p)
+
+                rem_for_anchors = max_chars - used_chars - 1
+                if has_anchors and rem_for_anchors > 24:
+                    map_reserve = (1 + len(map_line)) if (map_line and rem_for_anchors > len(map_line) + 140) else 0
+                    sec_a = self._pack_section("L1[anchors]:", anchor_items, rem_for_anchors - map_reserve)
+                    if sec_a:
+                        packed_sections.append(sec_a)
+                        used_chars += 1 + len(sec_a)
+
+                if map_line and used_chars + 1 + len(map_line) <= max_chars:
+                    packed_sections.append(map_line)
+                    used_chars += 1 + len(map_line)
+
+                text = "\n".join(packed_sections)
+                if len(text) > max_chars:
+                    text = text[: max(1, max_chars - 18)] + "\n...(budget trim)"
 
         return {
             "persona": pid,
@@ -483,6 +620,7 @@ class MemoryPalace:
             "char_count": len(text),
             "approx_tokens": int((len(text) + 2) // 2.5),
             "highlights_count": len(highlights),
+            "private_count": len(private_rows),
             "lounge_count": len(recent_lounge),
             "room_count": len(rooms),
         }

@@ -3,18 +3,91 @@
 from __future__ import annotations
 
 import os
+import random
 import sqlite3
 import sys
+import threading
+import time
 import zlib
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, Optional, Tuple, TypeVar
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DB_PATH = BASE_DIR / "data" / "palace.db"
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
+DEFAULT_SQLITE_TIMEOUT_SEC = 8.0
+DEFAULT_BUSY_TIMEOUT_MS = 8000
+DEFAULT_WRITE_MAX_RETRIES = 6
+DEFAULT_WRITE_RETRY_BASE_SEC = 0.025
+DEFAULT_WRITE_RETRY_MAX_SEC = 0.4
+
+_T = TypeVar("_T")
+_LOCK_REGISTRY_GUARD = threading.Lock()
+_DB_WRITE_LOCKS: Dict[str, threading.RLock] = {}
+
+
+def _get_path_write_lock(db_path: str) -> threading.RLock:
+    """Returns a process-wide reentrant write lock per canonical SQLite DB path."""
+    if db_path == ":memory:":
+        return threading.RLock()
+    key = os.path.normcase(os.path.abspath(db_path))
+    with _LOCK_REGISTRY_GUARD:
+        lock = _DB_WRITE_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DB_WRITE_LOCKS[key] = lock
+        return lock
+
+
+def is_sqlite_lock_error(exc: BaseException) -> bool:
+    """Returns True when an sqlite3 error represents transient SQLITE_BUSY or SQLITE_LOCKED."""
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(code, int) and (code & 0xFF) in (5, 6):
+        return True
+    msg = str(exc).lower()
+    return any(
+        tok in msg
+        for tok in (
+            "database is locked",
+            "database table is locked",
+            "database schema is locked",
+            "sqlite_busy",
+            "sqlite_locked",
+        )
+    )
+
+
+def run_with_sqlite_retry(
+    fn: Callable[[], _T],
+    *,
+    max_retries: int = DEFAULT_WRITE_MAX_RETRIES,
+    base_delay_sec: float = DEFAULT_WRITE_RETRY_BASE_SEC,
+    max_delay_sec: float = DEFAULT_WRITE_RETRY_MAX_SEC,
+    on_retry: Optional[Callable[[int, BaseException], None]] = None,
+) -> _T:
+    """Executes a callable with bounded exponential backoff + jitter on transient SQLite lock contention."""
+    retries = max(0, int(max_retries))
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except sqlite3.OperationalError as exc:
+            if attempt >= retries or not is_sqlite_lock_error(exc):
+                raise
+            attempt += 1
+            if on_retry is not None:
+                try:
+                    on_retry(attempt, exc)
+                except Exception:
+                    pass
+            cap = min(max_delay_sec, base_delay_sec * (2 ** (attempt - 1)))
+            delay = cap * (0.5 + random.random() * 0.5)
+            time.sleep(max(0.005, delay))
 
 
 def now_iso() -> str:
@@ -32,30 +105,58 @@ def decompress_text(blob: Optional[bytes]) -> str:
     return zlib.decompress(bytes(blob)).decode("utf-8")
 
 
-def _connect_sqlite(db_path: str) -> sqlite3.Connection:
+def _connect_sqlite(db_path: str, *, timeout_sec: float = DEFAULT_SQLITE_TIMEOUT_SEC) -> sqlite3.Connection:
     """Connects using Python 3.15+ keyword-only signature and modern autocommit."""
+    t = max(0.01, float(timeout_sec))
     if sys.version_info >= (3, 12):
-        conn = sqlite3.connect(db_path, timeout=5.0, autocommit=True)
+        conn = sqlite3.connect(db_path, timeout=t, autocommit=True)
     else:
-        conn = sqlite3.connect(db_path, timeout=5.0, isolation_level=None)
+        conn = sqlite3.connect(db_path, timeout=t, isolation_level=None)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 class PalaceStorage:
-    """Owns SQLite lifecycle, schema migration, transactions, and FTS5 sync."""
+    """Owns SQLite lifecycle, schema migration, WAL write serialization, and FTS5 sync."""
 
-    def __init__(self, db_path: Path | str = DEFAULT_DB_PATH) -> None:
+    def __init__(
+        self,
+        db_path: Path | str = DEFAULT_DB_PATH,
+        *,
+        busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS,
+        write_max_retries: int = DEFAULT_WRITE_MAX_RETRIES,
+        write_retry_base_sec: float = DEFAULT_WRITE_RETRY_BASE_SEC,
+    ) -> None:
         self.db_path = str(db_path)
+        self.busy_timeout_ms = max(1, int(busy_timeout_ms))
+        self.write_max_retries = max(0, int(write_max_retries))
+        self.write_retry_base_sec = max(0.005, float(write_retry_base_sec))
+        self.lock_retry_count = 0
+        self._write_lock = _get_path_write_lock(self.db_path)
         if self.db_path != ":memory:":
             os.makedirs(os.path.dirname(os.path.abspath(self.db_path)), exist_ok=True)
-        self.conn = _connect_sqlite(self.db_path)
-        self._init_pragmas()
-        self._init_schema()
+        timeout_sec = max(0.05, self.busy_timeout_ms / 1000.0)
+        self.conn = _connect_sqlite(self.db_path, timeout_sec=timeout_sec)
+        with self._write_lock:
+            run_with_sqlite_retry(
+                self._init_pragmas,
+                max_retries=self.write_max_retries,
+                base_delay_sec=self.write_retry_base_sec,
+                on_retry=self._record_lock_retry,
+            )
+            run_with_sqlite_retry(
+                self._init_schema,
+                max_retries=self.write_max_retries,
+                base_delay_sec=self.write_retry_base_sec,
+                on_retry=self._record_lock_retry,
+            )
+
+    def _record_lock_retry(self, _attempt: int, _exc: BaseException) -> None:
+        self.lock_retry_count += 1
 
     def _init_pragmas(self) -> None:
+        self.conn.execute(f"PRAGMA busy_timeout = {self.busy_timeout_ms};")
         self.conn.execute("PRAGMA journal_mode = WAL;")
-        self.conn.execute("PRAGMA busy_timeout = 5000;")
         self.conn.execute("PRAGMA foreign_keys = ON;")
         self.conn.execute("PRAGMA synchronous = NORMAL;")
         self.conn.execute("PRAGMA temp_store = MEMORY;")
@@ -116,6 +217,75 @@ class PalaceStorage:
 
             CREATE INDEX IF NOT EXISTS idx_relations_from ON relations(from_id);
             CREATE INDEX IF NOT EXISTS idx_relations_to ON relations(to_id);
+
+            CREATE TABLE IF NOT EXISTS staged_turns (
+              source_app TEXT NOT NULL,
+              chat_id TEXT NOT NULL,
+              turn_index INTEGER NOT NULL,
+              msg_uid TEXT NOT NULL DEFAULT '',
+              origin_mode TEXT NOT NULL,
+              ooc_companion_id TEXT NOT NULL DEFAULT '',
+              speaker_char_id TEXT NOT NULL DEFAULT '',
+              card_companion_id TEXT NOT NULL DEFAULT '',
+              parent_raw_hash TEXT NOT NULL DEFAULT '',
+              staged_at TEXT NOT NULL,
+              PRIMARY KEY (source_app, chat_id, turn_index)
+            );
+
+            CREATE TABLE IF NOT EXISTS ooc_quarantine (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              source_app TEXT NOT NULL,
+              chat_id TEXT NOT NULL,
+              turn_index INTEGER NOT NULL DEFAULT 0,
+              msg_uid TEXT NOT NULL DEFAULT '',
+              speaker_char_id TEXT NOT NULL DEFAULT '',
+              ooc_companion_id TEXT NOT NULL DEFAULT '',
+              origin_mode TEXT NOT NULL,
+              reason TEXT NOT NULL,
+              raw_hash TEXT NOT NULL,
+              raw_text_compressed BLOB NOT NULL,
+              raw_bytes INTEGER NOT NULL DEFAULT 0,
+              status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'approved', 'discarded')),
+              approved_drawer_id INTEGER REFERENCES drawers(id) ON DELETE SET NULL,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_ooc_quarantine_status
+              ON ooc_quarantine(status, created_at DESC);
+
+            CREATE INDEX IF NOT EXISTS idx_ooc_quarantine_dedupe
+              ON ooc_quarantine(source_app, chat_id, turn_index, raw_hash, status);
+
+            CREATE TABLE IF NOT EXISTS sync_ledger (
+              id INTEGER PRIMARY KEY AUTOINCREMENT,
+              source_app TEXT NOT NULL,
+              chat_id TEXT NOT NULL,
+              msg_uid TEXT NOT NULL DEFAULT '',
+              turn_index INTEGER NOT NULL DEFAULT 0,
+              speaker_char_id TEXT NOT NULL DEFAULT '',
+              origin_mode TEXT NOT NULL,
+              ooc_companion_id TEXT NOT NULL DEFAULT '',
+              segment_index INTEGER NOT NULL DEFAULT 0,
+              identity_key TEXT NOT NULL UNIQUE,
+              pre_display_raw_hash TEXT NOT NULL,
+              parent_raw_hash TEXT NOT NULL DEFAULT '',
+              lineage_hash TEXT NOT NULL,
+              target_scope TEXT NOT NULL,
+              wing TEXT NOT NULL DEFAULT '',
+              room TEXT NOT NULL DEFAULT '',
+              parse_status TEXT NOT NULL DEFAULT 'ok',
+              drawer_id INTEGER REFERENCES drawers(id) ON DELETE SET NULL,
+              quarantine_id INTEGER REFERENCES ooc_quarantine(id) ON DELETE SET NULL,
+              created_at TEXT NOT NULL,
+              updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_sync_ledger_lineage
+              ON sync_ledger(source_app, lineage_hash, parse_status);
+
+            CREATE INDEX IF NOT EXISTS idx_sync_ledger_chat
+              ON sync_ledger(source_app, chat_id, turn_index);
             """
         )
 
@@ -146,7 +316,7 @@ class PalaceStorage:
             """
         self.conn.execute(fts_sql)
         self.conn.execute(
-            "INSERT OR IGNORE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('schema_version', ?)",
             (SCHEMA_VERSION,),
         )
 
@@ -155,16 +325,41 @@ class PalaceStorage:
 
     @contextmanager
     def write_tx(self) -> Iterator[sqlite3.Connection]:
-        self.conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield self.conn
-            self.conn.execute("COMMIT")
-        except Exception:
+        """Serializes writes per DB path and retries transient SQLITE_BUSY on BEGIN IMMEDIATE."""
+        with self._write_lock:
+            run_with_sqlite_retry(
+                lambda: self.conn.execute("BEGIN IMMEDIATE"),
+                max_retries=self.write_max_retries,
+                base_delay_sec=self.write_retry_base_sec,
+                on_retry=self._record_lock_retry,
+            )
             try:
-                self.conn.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            raise
+                yield self.conn
+                run_with_sqlite_retry(
+                    lambda: self.conn.execute("COMMIT"),
+                    max_retries=self.write_max_retries,
+                    base_delay_sec=self.write_retry_base_sec,
+                    on_retry=self._record_lock_retry,
+                )
+            except Exception:
+                try:
+                    self.conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
+    def execute_write_retry(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
+        """Runs an idempotent write closure inside `write_tx()` with full retry protection."""
+        def _once() -> _T:
+            with self.write_tx() as conn:
+                return fn(conn)
+
+        return run_with_sqlite_retry(
+            _once,
+            max_retries=self.write_max_retries,
+            base_delay_sec=self.write_retry_base_sec,
+            on_retry=self._record_lock_retry,
+        )
 
     def sync_fts(
         self,
@@ -221,6 +416,17 @@ class PalaceStorage:
         }
 
     def compact(self) -> Dict[str, Any]:
-        self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-        self.conn.execute("VACUUM;")
+        with self._write_lock:
+            run_with_sqlite_retry(
+                lambda: self.conn.execute("PRAGMA wal_checkpoint(TRUNCATE);"),
+                max_retries=self.write_max_retries,
+                base_delay_sec=self.write_retry_base_sec,
+                on_retry=self._record_lock_retry,
+            )
+            run_with_sqlite_retry(
+                lambda: self.conn.execute("VACUUM;"),
+                max_retries=self.write_max_retries,
+                base_delay_sec=self.write_retry_base_sec,
+                on_retry=self._record_lock_retry,
+            )
         return self.stats()

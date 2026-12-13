@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import io
+import sqlite3
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -15,7 +18,7 @@ if str(ROOT_DIR) not in sys.path:
 
 from adapters.cli import main as cli_main
 from adapters.mcp_server import LociMCPServer, _read_message, _write_message
-from loci import MemoryPalace, PersonaRegistry, PersonaStore
+from loci import MemoryPalace, PalaceStorage, PersonaRegistry, PersonaStore
 
 
 class TestMethodOfLoci(unittest.TestCase):
@@ -381,6 +384,116 @@ class TestMethodOfLoci(unittest.TestCase):
             ]
         )
         self.assertEqual(rc_strict, 1)
+
+    def test_sqlite_busy_retry_guard_recovers_from_exclusive_lock(self) -> None:
+        # Prepare a guarded storage with a tiny busy_timeout so SQLITE_BUSY fires deterministically
+        guarded = PalaceStorage(
+            self.db_path,
+            busy_timeout_ms=15,
+            write_max_retries=12,
+            write_retry_base_sec=0.02,
+        )
+        lock_acquired = threading.Event()
+        release_done = threading.Event()
+        lock_errors = []
+
+        def hold_lock() -> None:
+            blocker = None
+            try:
+                blocker = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
+                blocker.execute("BEGIN EXCLUSIVE")
+                lock_acquired.set()
+                time.sleep(0.14)
+                blocker.execute("COMMIT")
+            except Exception as exc:
+                lock_errors.append(exc)
+                lock_acquired.set()
+            finally:
+                if blocker is not None:
+                    blocker.close()
+                release_done.set()
+
+        t = threading.Thread(target=hold_lock, daemon=True)
+        t.start()
+        self.assertTrue(lock_acquired.wait(timeout=3.0))
+        self.assertEqual(lock_errors, [])
+
+        try:
+            with guarded.write_tx() as conn:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO identities(scope, display_name, summary, updated_at)
+                    VALUES ('persona:alpha', '알파', 'busy-retry-recovered', '2026-12-13T00:00:00Z')
+                    """
+                )
+            self.assertGreaterEqual(guarded.lock_retry_count, 1)
+            row = guarded.conn.execute(
+                "SELECT summary FROM identities WHERE scope = 'persona:alpha'"
+            ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertEqual(row["summary"], "busy-retry-recovered")
+        finally:
+            guarded.close()
+            release_done.wait(timeout=3.0)
+
+    def test_multiprocess_wal_concurrent_writes_and_integrity(self) -> None:
+        worker_code = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(ROOT_DIR)!r})\n"
+            "from loci import MemoryPalace\n"
+            "db_path, pdir, wid = sys.argv[1], sys.argv[2], int(sys.argv[3])\n"
+            "persona_id = 'alpha' if wid % 2 == 0 else 'beta'\n"
+            "with MemoryPalace(db_path=db_path, personas_dir=pdir) as p:\n"
+            "    last_id = None\n"
+            "    for n in range(12):\n"
+            "        res = p.remember(\n"
+            "            persona=persona_id,\n"
+            "            wing='mp_stress',\n"
+            "            room=f'proc_{wid}',\n"
+            "            hall='episode',\n"
+            "            title=f'mp-{wid}-{n}',\n"
+            "            body=f'multiprocess wal contention payload {wid}:{n}',\n"
+            "            tags=f'mp,w{wid}',\n"
+            "            dedupe=False,\n"
+            "        )\n"
+            "        last_id = res['id']\n"
+            "    p.supersede(\n"
+            "        old_id=last_id,\n"
+            "        persona=persona_id,\n"
+            "        title=f'mp-{wid}-superseded',\n"
+            "        body=f'updated final entry for worker {wid}',\n"
+            "        tags=f'mp,w{wid},updated',\n"
+            "    )\n"
+        )
+        procs = [
+            subprocess.Popen(
+                [sys.executable, "-c", worker_code, str(self.db_path), str(self.personas_dir), str(wid)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            for wid in range(4)
+        ]
+        failures = []
+        for wid, proc in enumerate(procs):
+            out, err = proc.communicate(timeout=30)
+            if proc.returncode != 0:
+                failures.append((wid, proc.returncode, out, err))
+        self.assertEqual(failures, [])
+
+        # Verify total counts, integrity check, and FTS search consistency
+        stats = self.palace.stats()
+        active_cnt = sum(r["count"] for r in stats["breakdown"] if r["status"] == "active")
+        superseded_cnt = sum(r["count"] for r in stats["breakdown"] if r["status"] == "superseded")
+        self.assertEqual(active_cnt, 48)
+        self.assertEqual(superseded_cnt, 4)
+
+        integrity = self.palace.storage.conn.execute("PRAGMA integrity_check;").fetchone()[0]
+        self.assertEqual(str(integrity).lower(), "ok")
+        hits = self.palace.recall(query="updated final entry", persona="alpha", limit=10)
+        self.assertGreaterEqual(len(hits), 2)
 
 
 if __name__ == "__main__":
