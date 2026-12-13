@@ -162,6 +162,8 @@ class TestStudioStartupAndLowMemoryTray(unittest.TestCase):
         self.assertTrue(parse_studio_args(["--tray"]).tray)
         self.assertTrue(parse_studio_args(["--minimized"]).tray)
         self.assertTrue(parse_studio_args(["--no-tray"]).no_tray)
+        self.assertFalse(parse_studio_args([]).no_local_hub)
+        self.assertTrue(parse_studio_args(["--no-local-hub"]).no_local_hub)
 
         norm = normalize_studio_settings({"minimize_to_tray": False})
         self.assertFalse(norm["minimize_to_tray"])
@@ -429,6 +431,106 @@ class TestStudioStartupAndLowMemoryTray(unittest.TestCase):
         finally:
             tray.stop(timeout=2.0)
         self.assertFalse(tray.running)
+
+    def test_studio_auto_hosts_local_hub_in_low_memory_tray_and_stops_cleanly(self) -> None:
+        import http.client
+        import json
+        import socket
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe_sock:
+            probe_sock.bind(("127.0.0.1", 0))
+            hub_port = int(probe_sock.getsockname()[1])
+
+        data_dir = self.db_path.parent
+        data_dir.mkdir(parents=True, exist_ok=True)
+        hub_cfg_path = data_dir / "local_hub.json"
+        hub_token = "loci_hub_studio_tray_test_token_123456"
+        hub_cfg_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "enabled": True,
+                    "host": "127.0.0.1",
+                    "port": hub_port,
+                    "token": hub_token,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
+        tray = FakeTrayController()
+        root = tk.Tk()
+        root.withdraw()
+        app: Optional[PersonaStudioApp] = None
+        try:
+            app = PersonaStudioApp(
+                root,
+                personas_dir=self.personas_dir,
+                db_path=self.db_path,
+                addons_dir=self.empty_addons_dir,
+                enable_tray=True,
+                start_in_tray=True,
+                tray_controller=tray,
+                launcher_path=self.launcher_path,
+                start_local_hub=True,
+                local_hub_poll_interval=0.2,
+            )
+            root.update_idletasks()
+
+            # Still zero decoded portrait frames in low-memory tray mode
+            self.assertTrue(app._in_tray)
+            self.assertEqual(app.portrait_card.memory_stats()["cached_frames"], 0)  # type: ignore[union-attr]
+            self.assertIsNotNone(app._local_hub_mgr)
+            self.assertTrue(app._local_hub_mgr.is_listening)
+            self.assertIn(f"Hub :{hub_port}", tray.tooltip)
+
+            # Live /api/v1/health & /api/v1/palace/wakeup work while Studio sits in tray
+            conn = http.client.HTTPConnection("127.0.0.1", hub_port, timeout=5)
+            try:
+                conn.request("GET", "/api/v1/health", headers={"Host": f"127.0.0.1:{hub_port}"})
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(body["ok"])
+            finally:
+                conn.close()
+
+            conn2 = http.client.HTTPConnection("127.0.0.1", hub_port, timeout=5)
+            try:
+                payload = json.dumps({"persona": "nova"}).encode("utf-8")
+                conn2.request(
+                    "POST",
+                    "/api/v1/palace/wakeup",
+                    body=payload,
+                    headers={
+                        "Host": f"127.0.0.1:{hub_port}",
+                        "Content-Type": "application/json",
+                        "X-Loci-Hub-Token": hub_token,
+                    },
+                )
+                resp2 = conn2.getresponse()
+                body2 = json.loads(resp2.read().decode("utf-8"))
+                self.assertEqual(resp2.status, 200)
+                self.assertTrue(body2["ok"])
+                self.assertEqual(body2["persona"], "nova")
+            finally:
+                conn2.close()
+
+            # Quitting Studio cleanly shuts down and releases the hub socket
+            app.quit_app()
+            self.assertIsNone(app._local_hub_mgr)
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as verify_free:
+                verify_free.bind(("127.0.0.1", hub_port))
+        finally:
+            if app is not None:
+                app._stop_local_hub()
+            try:
+                root.destroy()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

@@ -42,13 +42,20 @@ if str(ROOT_DIR) not in sys.path:
 from loci import (
     DEFAULT_ADDONS_DIR,
     DEFAULT_DB_PATH,
+    DEFAULT_LOCAL_HUB_HOST,
+    DEFAULT_LOCAL_HUB_PORT,
     DEFAULT_PERSONAS_DIR,
+    LocalHubConfigStore,
+    NullStageHostProvider,
     PersonaMoodStore,
     PersonaStore,
     PersonaSyncEngine,
     RemoteGatewayStore,
     SESSION_COOKIE_NAME,
+    StageHostProvider,
     derive_session_cookie,
+    mask_hub_token,
+    resolve_addon_stage_host,
     slugify_persona_id,
 )
 from sidecars.loci_stage.assets_resolver import (
@@ -56,12 +63,7 @@ from sidecars.loci_stage.assets_resolver import (
     _safe_child_path,
     guess_mime,
 )
-from sidecars.loci_stage.telemetry import (
-    ConversationServiceClient,
-    FailClosedQuotaClient,
-    IncrementalTranscriptScanner,
-    resolve_app_data_dir,
-)
+from sidecars.loci_stage.hub_router import ADGUARD_WFP_HINT, HUB_API_VERSION, HubRouter
 
 MAX_POST_BYTES = 1024 * 1024  # 1 MiB
 HTML_ATTR_RE = re.compile(r'\b(href|src)=(["\'])(/[^"\'\s>]*)\2')
@@ -214,6 +216,7 @@ class _CouncilStateCache:
         return {
             "active": False,
             "status": "idle",
+            "mode": "council",
             "seq": 0,
             "session_id": "",
             "topic": "",
@@ -225,6 +228,8 @@ class _CouncilStateCache:
             "replay_file": "",
             "updated_at": 0.0,
             "finished_at": 0.0,
+            "escalate_suggested": False,
+            "casual_metrics": None,
             "participants": [],
             "has_detail": False,
         }
@@ -278,15 +283,24 @@ class _CouncilStateCache:
                     "seq": int(p.get("seq") or 0),
                     "duration_ms": int(p.get("duration_ms") or 0),
                     "speaking": bool(p.get("speaking")),
+                    "spoke": bool(p.get("spoke", bool(p.get("latest_speech")))),
+                    "reply_to": str(p.get("reply_to") or ""),
+                    "escalate": bool(p.get("escalate")),
+                    "char_count": int(p.get("char_count") or 0),
+                    "over_limit": bool(p.get("over_limit")),
                     "latest_stance": str(p.get("latest_stance") or ""),
                     "latest_speech": str(p.get("latest_speech") or ""),
                     "updated_at": float(p.get("updated_at") or 0.0),
                 }
             )
         consensus = raw.get("consensus") if isinstance(raw.get("consensus"), dict) else None
+        casual_metrics = raw.get("casual_metrics") if isinstance(raw.get("casual_metrics"), dict) else None
+        raw_mode = str(raw.get("mode") or "council").strip().lower()
+        mode_val = "casual" if raw_mode == "casual" else "council"
         return {
             "active": bool(raw.get("active")),
             "status": str(raw.get("status") or ("running" if raw.get("active") else "idle")),
+            "mode": mode_val,
             "seq": int(raw.get("seq") or 0),
             "session_id": str(raw.get("session_id") or ""),
             "topic": str(raw.get("topic") or ""),
@@ -299,6 +313,8 @@ class _CouncilStateCache:
             "started_at": float(raw.get("started_at") or 0.0),
             "updated_at": float(raw.get("updated_at") or 0.0),
             "finished_at": float(raw.get("finished_at") or 0.0),
+            "escalate_suggested": bool(raw.get("escalate_suggested")),
+            "casual_metrics": casual_metrics,
             "participants": parts_out,
             "consensus": consensus,
             "error": str(raw.get("error") or ""),
@@ -331,6 +347,11 @@ class _CouncilStateCache:
                 "seq": int(p.get("seq") or 0),
                 "duration_ms": int(p.get("duration_ms") or 0),
                 "speaking": bool(p.get("speaking")) if is_active else False,
+                "spoke": bool(p.get("spoke", bool(p.get("latest_speech")))),
+                "reply_to": str(p.get("reply_to") or "")[:64],
+                "escalate": bool(p.get("escalate")),
+                "char_count": int(p.get("char_count") or 0),
+                "over_limit": bool(p.get("over_limit")),
                 "latest_stance": str(p.get("latest_stance") or "")[:240],
                 "updated_at": float(p.get("updated_at") or 0.0),
             }
@@ -340,9 +361,13 @@ class _CouncilStateCache:
 
         consensus = raw.get("consensus") if isinstance(raw.get("consensus"), dict) else None
         consensus_summary = str((consensus or {}).get("summary") or "")[:360] if consensus else ""
+        casual_metrics = raw.get("casual_metrics") if isinstance(raw.get("casual_metrics"), dict) else None
+        raw_mode = str(raw.get("mode") or "council").strip().lower()
+        mode_val = "casual" if raw_mode == "casual" else "council"
         return {
             "active": is_active,
             "status": status,
+            "mode": mode_val,
             "seq": int(raw.get("seq") or 0),
             "session_id": str(raw.get("session_id") or ""),
             "topic": str(raw.get("topic") or "")[:240],
@@ -354,6 +379,8 @@ class _CouncilStateCache:
             "replay_file": str(raw.get("replay_file") or ""),
             "updated_at": float(raw.get("updated_at") or 0.0),
             "finished_at": float(raw.get("finished_at") or 0.0),
+            "escalate_suggested": bool(raw.get("escalate_suggested")),
+            "casual_metrics": casual_metrics,
             "participants": parts_out,
             "consensus_summary": consensus_summary,
             "error": str(raw.get("error") or "")[:240],
@@ -374,15 +401,17 @@ class SidecarState:
         web_dir: Path = WEB_DIR,
         vendor_dir: Path = VENDOR_DIR,
         auth_token: Optional[str] = None,
-        quota_client: Optional[FailClosedQuotaClient] = None,
-        scanner: Optional[IncrementalTranscriptScanner] = None,
-        conversations_client: Optional[ConversationServiceClient] = None,
+        host_provider: Optional[StageHostProvider] = None,
+        quota_client: Optional[Any] = None,
+        scanner: Optional[Any] = None,
+        conversations_client: Optional[Any] = None,
         remote_store: Optional[RemoteGatewayStore] = None,
+        hub_auth_store: Optional[LocalHubConfigStore] = None,
+        hub_router: Optional[HubRouter] = None,
     ) -> None:
         self.personas_dir = Path(personas_dir)
         self.db_path = Path(db_path)
         self.addons_dir = Path(addons_dir)
-        self.app_data_dir = resolve_app_data_dir(app_data_dir)
         self.web_dir = Path(web_dir)
         self.vendor_dir = Path(vendor_dir)
 
@@ -409,9 +438,49 @@ class SidecarState:
         )
         self.council_cache = _CouncilStateCache(self.db_path.parent / "council_state.json")
         self.remote_store = remote_store or RemoteGatewayStore(self.db_path.parent / "remote_gateway.json")
-        self.scanner = scanner or IncrementalTranscriptScanner(app_data_dir=self.app_data_dir)
-        self.quota = quota_client or FailClosedQuotaClient()
-        self.conversations = conversations_client or ConversationServiceClient()
+        self.hub_auth = hub_auth_store or LocalHubConfigStore(self.db_path.parent / "local_hub.json")
+        self.hub_router = hub_router or HubRouter(
+            db_path=self.db_path,
+            personas_dir=self.personas_dir,
+            mood_store=self.moods,
+            auth_store=self.hub_auth,
+        )
+        self._local_bound_host: str = DEFAULT_LOCAL_HUB_HOST
+        self._local_bound_port: int = 0
+        self._hub_bound_host: str = DEFAULT_LOCAL_HUB_HOST
+        self._hub_bound_port: int = 0
+        self._hub_role: str = "inactive"
+        self._hub_last_error: str = ""
+
+        if host_provider is not None:
+            self.host_provider: StageHostProvider = host_provider
+        else:
+            host_kwargs: Dict[str, Any] = {
+                "app_data_dir": app_data_dir,
+                "scanner": scanner,
+                "quota_client": quota_client,
+                "conversations_client": conversations_client,
+                "slot_inspector": self._inspect_antigravity_slot,
+            }
+            resolved_host = resolve_addon_stage_host(
+                self.addons_dir,
+                preferred_id="antigravity",
+                **host_kwargs,
+            )
+            if resolved_host is None and self.addons_dir.resolve() != DEFAULT_ADDONS_DIR.resolve():
+                resolved_host = resolve_addon_stage_host(
+                    DEFAULT_ADDONS_DIR,
+                    preferred_id="antigravity",
+                    **host_kwargs,
+                )
+            self.host_provider = resolved_host if resolved_host is not None else NullStageHostProvider()
+
+        self.app_data_dir = getattr(self.host_provider, "app_data_dir", None) or (
+            Path(app_data_dir) if app_data_dir else None
+        )
+        self.scanner = getattr(self.host_provider, "scanner", None)
+        self.quota = getattr(self.host_provider, "quota", None)
+        self.conversations = getattr(self.host_provider, "conversations", None)
         self.rate_limiter = _AuthRateLimiter()
         self._preload_cache: Optional[str] = None
         self._switch_lock = threading.Lock()
@@ -421,7 +490,8 @@ class SidecarState:
 
     def get_preload_js(self) -> str:
         if self._preload_cache is None:
-            self._preload_cache = load_host_preload_js(self.app_data_dir)
+            host_js = self.host_provider.load_preload_js()
+            self._preload_cache = host_js if host_js else PRELOAD_STUB_JS
         return self._preload_cache
 
     def has_local_cubism_core(self) -> bool:
@@ -474,8 +544,8 @@ class SidecarState:
                     "visuals": vis,
                 }
 
-        telemetry = self.scanner.scan(conversation_id)
-        quota = self.quota.fetch(force=force_quota)
+        telemetry = self.host_provider.scan_telemetry(conversation_id)
+        quota = self.host_provider.fetch_quota(force=force_quota)
         raw_all_moods = self.moods.get_all_moods()
         # Omit continuously ticking `age_seconds` so ETag 304 caching remains effective when mood is steady
         all_live_moods: Dict[str, Dict[str, Any]] = {}
@@ -519,7 +589,7 @@ class SidecarState:
         council_prefs = self.store.get_council_prefs()
         council_live = self.council_cache.get_snapshot_payload()
         rcfg = self.remote_store.load()
-        slot_status = self._inspect_antigravity_slot()
+        slot_status = self.host_provider.inspect_slot_status()
 
         return {
             "ok": True,
@@ -539,11 +609,23 @@ class SidecarState:
                 "reasoning_output": False,
                 "visual_management": "studio",
                 "gateway_mode": gateway_mode,
-                "conversations_available": self.conversations.is_available(),
+                "host_id": self.host_provider.host_id,
+                "host_capabilities": self.host_provider.capabilities.to_dict(),
+                "conversations_available": self.host_provider.conversations_available(),
                 "remote_allow_new_chat": bool(rcfg.get("allow_new_chat", True)),
                 "default_model": str(rcfg.get("default_model") or "pro"),
                 "default_project_id": str(rcfg.get("default_project_id") or ""),
                 "antigravity_slot": slot_status,
+                "local_hub": {
+                    "api_version": HUB_API_VERSION,
+                    "api_base": "/api/v1",
+                    "bind_host": self._hub_bound_host or self._local_bound_host or DEFAULT_LOCAL_HUB_HOST,
+                    "bind_port": self._hub_bound_port or self._local_bound_port,
+                    "role": self._hub_role,
+                    "token_configured": bool(self.hub_auth.get_token()),
+                    "token_masked": mask_hub_token(self.hub_auth.get_token()),
+                    "quarantine_pending": self.hub_router.pending_quarantine_count(),
+                },
                 "remote_gateway": {
                     "enabled": bool(rcfg.get("enabled", False)),
                     "host": str(rcfg.get("host") or "127.0.0.1"),
@@ -584,19 +666,21 @@ class SidecarState:
     def switch_persona(self, persona_id: str) -> Dict[str, Any]:
         with self._switch_lock:
             res = self.engine.switch_persona(persona_id)
-            res["antigravity_slot"] = self._inspect_antigravity_slot()
+            res["antigravity_slot"] = self.host_provider.inspect_slot_status()
             return res
 
     def update_council_prefs(
         self,
         *,
         enabled: Optional[bool] = None,
+        mode: Optional[str] = None,
         personas: Optional[Sequence[str]] = None,
         rounds: Optional[int] = None,
     ) -> Dict[str, Any]:
         with self._switch_lock:
             prefs = self.store.set_council_prefs(
                 enabled=enabled,
+                mode=mode,
                 personas=list(personas) if personas is not None else None,
                 rounds=rounds,
             )
@@ -766,7 +850,35 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                 raise ValueError("json_object_required")
             return parsed
 
+        def _send_hub_response(
+            self,
+            status: int,
+            data: Optional[Dict[str, Any]],
+            extra_headers: Sequence[Tuple[str, str]],
+        ) -> None:
+            """Sends `/api/v1/*` responses with strict hub CORS headers (never wildcard `*`)."""
+            payload = b"" if data is None else json.dumps(data, ensure_ascii=False).encode("utf-8")
+            ctype = "text/plain; charset=utf-8" if data is None else "application/json; charset=utf-8"
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for hk, hv in extra_headers:
+                self.send_header(hk, hv)
+            self.end_headers()
+            if payload:
+                self.wfile.write(payload)
+
         def do_OPTIONS(self) -> None:  # noqa: N802
+            pathname = urllib.parse.urlsplit(self.path).path or "/"
+            if pathname.startswith("/api/v1/"):
+                if is_remote:
+                    self._send_hub_response(403, {"ok": False, "error": "local_hub_only"}, [])
+                    return
+                status, data, hdrs = state.hub_router.handle_options(pathname, self.headers)
+                self._send_hub_response(status, data, hdrs)
+                return
             if is_remote:
                 self._send_bytes(b"", content_type="text/plain; charset=utf-8", status=HTTPStatus.METHOD_NOT_ALLOWED)
                 return
@@ -776,6 +888,14 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
             parsed = urllib.parse.urlsplit(self.path)
             pathname = parsed.path or "/"
             query = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items() if v}
+
+            if pathname.startswith("/api/v1/"):
+                if is_remote:
+                    self._send_hub_response(403, {"ok": False, "error": "local_hub_only"}, [])
+                    return
+                status, data, hdrs = state.hub_router.handle_get(pathname, query, self.headers)
+                self._send_hub_response(status, data, hdrs)
+                return
 
             if pathname == "/healthz":
                 self._send_json({"ok": True, "sidecar": "loci-stage", "mode": gateway_mode})
@@ -866,9 +986,49 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                 self._send_json({"ok": True, "live": detail}, status=200)
                 return
 
+            if pathname == "/api/hub/status":
+                auth_ok, auth_status, auth_err = self._validate_post_token(query)
+                if not auth_ok:
+                    self._send_json({"error": auth_err, "remote": is_remote}, status=auth_status)
+                    return
+                if gateway_mode == "hub":
+                    hc = state.hub_auth.validate_request(
+                        host_header=str(self.headers.get("Host") or ""),
+                        origin_header=str(self.headers.get("Origin") or ""),
+                        require_token=False,
+                    )
+                    if not hc["ok"]:
+                        self._send_json({"error": hc["error"]}, status=int(hc["status"]))
+                        return
+                tok = state.hub_auth.get_token()
+                host_str = state._hub_bound_host or state._local_bound_host or DEFAULT_LOCAL_HUB_HOST
+                port_num = state._hub_bound_port or state._local_bound_port or int(self.server.server_address[1])
+                base_url = f"http://{host_str}:{port_num}"
+                try:
+                    q_items = state.hub_router.list_quarantine_internal(status="pending", limit=30)
+                except Exception:
+                    q_items = []
+                payload: Dict[str, Any] = {
+                    "ok": True,
+                    "api_version": HUB_API_VERSION,
+                    "base_url": base_url,
+                    "health_url": f"{base_url}/api/v1/health",
+                    "hub_role": state._hub_role,
+                    "token_masked": mask_hub_token(tok),
+                    "remote": is_remote,
+                    "adguard_hint": ADGUARD_WFP_HINT,
+                    "quarantine_pending": len(q_items),
+                    "quarantine_items": q_items,
+                }
+                # Never expose plaintext local hub token over the remote gateway
+                if not is_remote:
+                    payload["token"] = tok
+                self._send_json(payload, status=200)
+                return
+
             if pathname == "/api/conversations":
                 rcfg = state.remote_store.load()
-                data = state.conversations.list_conversations(page_size=40, include_archived=False)
+                data = state.host_provider.list_conversations(page_size=40, include_archived=False)
                 aliases = dict(rcfg.get("project_aliases") or {})
                 default_proj = str(rcfg.get("default_project_id") or "")
 
@@ -911,7 +1071,7 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                             "conversation_count": 0,
                         }
 
-                quota_info = state.quota.fetch(force=False)
+                quota_info = state.host_provider.fetch_quota(force=False)
                 models = list(quota_info.get("models") or [])
 
                 data["project_items"] = list(proj_items_by_id.values())
@@ -987,10 +1147,24 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
             try:
                 body = self._read_json_body()
             except OverflowError:
+                if pathname.startswith("/api/v1/"):
+                    self._send_hub_response(413, {"ok": False, "error": "payload_too_large"}, [])
+                    return
                 self._send_json({"error": "payload_too_large"}, status=413)
                 return
             except Exception as exc:
+                if pathname.startswith("/api/v1/"):
+                    self._send_hub_response(400, {"ok": False, "error": f"bad_request: {exc}"}, [])
+                    return
                 self._send_json({"error": f"bad_request: {exc}"}, status=400)
+                return
+
+            if pathname.startswith("/api/v1/"):
+                if is_remote:
+                    self._send_hub_response(403, {"ok": False, "error": "local_hub_only"}, [])
+                    return
+                status, data, hdrs = state.hub_router.handle_post(pathname, body, self.headers)
+                self._send_hub_response(status, data, hdrs)
                 return
 
             # Remote token login / logout endpoints (handled before general auth gate)
@@ -1082,6 +1256,12 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                     raw_enabled = body.get("enabled") if "enabled" in body else None
                     if raw_enabled is not None and not isinstance(raw_enabled, bool):
                         raise ValueError("enabled must be a boolean")
+                    raw_mode = body.get("mode") if "mode" in body else None
+                    parsed_mode: Optional[str] = None
+                    if raw_mode is not None:
+                        if not isinstance(raw_mode, str) or not raw_mode.strip():
+                            raise ValueError("mode must be 'council' or 'casual'")
+                        parsed_mode = raw_mode.strip()
                     raw_personas = body.get("personas") if "personas" in body else None
                     parsed_personas: Optional[list[str]] = None
                     if raw_personas is not None:
@@ -1100,8 +1280,46 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                             raise ValueError("rounds must be an integer between 1 and 3") from exc
                     res = state.update_council_prefs(
                         enabled=raw_enabled,
+                        mode=parsed_mode,
                         personas=parsed_personas,
                         rounds=parsed_rounds,
+                    )
+                    self._send_json(res, status=200)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=500)
+                return
+
+            if pathname == "/api/hub/token/rotate":
+                if is_remote:
+                    self._send_json({"error": "local_hub_only"}, status=403)
+                    return
+                if gateway_mode == "hub":
+                    hc = state.hub_auth.validate_request(
+                        host_header=str(self.headers.get("Host") or ""),
+                        origin_header=str(self.headers.get("Origin") or ""),
+                        require_token=False,
+                    )
+                    if not hc["ok"]:
+                        self._send_json({"error": hc["error"]}, status=int(hc["status"]))
+                        return
+                try:
+                    res = state.hub_auth.rotate_token()
+                    self._send_json(res, status=200)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=500)
+                return
+
+            if pathname == "/api/hub/quarantine/resolve":
+                try:
+                    if "id" not in body:
+                        raise ValueError("id is required")
+                    res = state.hub_router.resolve_quarantine_internal(
+                        int(body["id"]),
+                        action=str(body.get("action") or ""),
+                        edited_text=str(body["edited_text"]) if body.get("edited_text") is not None else None,
+                        companion_id=str(body["companion_id"]) if body.get("companion_id") else None,
                     )
                     self._send_json(res, status=200)
                 except ValueError as exc:
@@ -1127,7 +1345,7 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                 if is_remote and not bool(rcfg.get("allow_new_chat", True)):
                     self._send_json({"error": "new_chat_disabled"}, status=403)
                     return
-                if not state.conversations.is_available():
+                if not state.host_provider.conversations_available():
                     self._send_json({"error": "ls_env_unavailable"}, status=503)
                     return
                 try:
@@ -1139,7 +1357,7 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                             sw = state.switch_persona(req_persona)
                             switched_persona = sw.get("switched_to")
 
-                    conv = state.conversations.create_conversation(
+                    conv = state.host_provider.create_conversation(
                         title=str(body.get("title") or ""),
                         prompt=str(body.get("prompt") or ""),
                         model=str(body.get("model") or rcfg.get("default_model") or "pro"),
@@ -1174,17 +1392,187 @@ class LociStageHTTPServerV6(LociStageHTTPServer):
     address_family = socket.AF_INET6
 
 
+class LociHubExclusiveHTTPServer(ThreadingHTTPServer):
+    """Exclusive loopback HTTP server preventing Windows SO_REUSEADDR double-bind races."""
+
+    allow_reuse_address = os.name != "nt"
+    daemon_threads = True
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
+
+
+class LociHubExclusiveHTTPServerV6(LociHubExclusiveHTTPServer):
+    address_family = socket.AF_INET6
+
+
 def create_server(
     *,
     host: str = "127.0.0.1",
     port: int = 0,
     state: Optional[SidecarState] = None,
     gateway_mode: str = "sidecar",
-) -> Tuple[LociStageHTTPServer, SidecarState]:
+    exclusive: bool = False,
+) -> Tuple[ThreadingHTTPServer, SidecarState]:
     st = state or SidecarState()
-    srv_cls = LociStageHTTPServerV6 if ":" in str(host) else LociStageHTTPServer
+    is_v6 = ":" in str(host)
+    if exclusive:
+        srv_cls = LociHubExclusiveHTTPServerV6 if is_v6 else LociHubExclusiveHTTPServer
+    else:
+        srv_cls = LociStageHTTPServerV6 if is_v6 else LociStageHTTPServer
     srv = srv_cls((host, port), _make_handler(st, gateway_mode=gateway_mode))
+    if gateway_mode == "sidecar":
+        st._local_bound_host = str(srv.server_address[0])
+        st._local_bound_port = int(srv.server_address[1])
+    elif gateway_mode == "hub":
+        st._hub_bound_host = str(srv.server_address[0])
+        st._hub_bound_port = int(srv.server_address[1])
     return srv, st
+
+
+class LocalHubServerManager:
+    """Keeps the fixed `127.0.0.1:8765` Local HTTP Hub alive with automatic conflict-free failover.
+
+    Hosted by both the Antigravity sidecar (`server.py`) and the Persona Studio Windows tray app:
+    - Whichever process starts first claims `127.0.0.1:<port>` exclusively (`SO_EXCLUSIVEADDRUSE`).
+    - Any second process detects `EADDRINUSE` cleanly, stays in `standby`, and automatically takes
+      over within `poll_interval` seconds if the active owner exits.
+    """
+
+    def __init__(
+        self,
+        state: SidecarState,
+        *,
+        primary_port: int = 0,
+        poll_interval: float = 4.0,
+    ) -> None:
+        self.state = state
+        self.primary_port = int(primary_port or 0)
+        self.poll_interval = max(0.2, float(poll_interval))
+        self._lock = threading.Lock()
+        self._stop_evt = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._server: Optional[ThreadingHTTPServer] = None
+        self._srv_thread: Optional[threading.Thread] = None
+        self._active_key: Tuple[bool, str, int] = (False, "", 0)
+
+    @property
+    def is_listening(self) -> bool:
+        return self._server is not None
+
+    @property
+    def bound_port(self) -> int:
+        if self._server is not None:
+            return int(self._server.server_address[1])
+        return 0
+
+    def _stop_listener_unlocked(self) -> None:
+        srv = self._server
+        self._server = None
+        self._active_key = (False, "", 0)
+        if srv is not None:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            try:
+                srv.server_close()
+            except Exception:
+                pass
+
+    def reconcile_once(self) -> str:
+        with self._lock:
+            cfg = self.state.hub_auth.load()
+            want_enabled = bool(cfg.get("enabled", True))
+            raw_host = str(cfg.get("host") or DEFAULT_LOCAL_HUB_HOST).strip() or DEFAULT_LOCAL_HUB_HOST
+            want_host = raw_host if raw_host in ("127.0.0.1", "::1") else DEFAULT_LOCAL_HUB_HOST
+            try:
+                want_port = int(cfg.get("port") or DEFAULT_LOCAL_HUB_PORT)
+            except (TypeError, ValueError):
+                want_port = DEFAULT_LOCAL_HUB_PORT
+            if not (1 <= want_port <= 65535):
+                want_port = DEFAULT_LOCAL_HUB_PORT
+
+            if not want_enabled:
+                self._stop_listener_unlocked()
+                self.state._hub_role = "disabled"
+                self.state._hub_bound_port = 0
+                self.state._hub_last_error = ""
+                return "disabled"
+
+            if self.primary_port > 0 and want_port == self.primary_port:
+                self._stop_listener_unlocked()
+                self.state._hub_bound_host = want_host
+                self.state._hub_bound_port = self.primary_port
+                self.state._hub_role = "primary"
+                self.state._hub_last_error = ""
+                return "primary"
+
+            desired = (True, want_host, want_port)
+            if desired == self._active_key and self._server is not None:
+                return "managed"
+
+            self._stop_listener_unlocked()
+            try:
+                srv, _ = create_server(
+                    host=want_host,
+                    port=want_port,
+                    state=self.state,
+                    gateway_mode="hub",
+                    exclusive=True,
+                )
+            except OSError as exc:
+                # Another local Loci process (Studio tray or Antigravity sidecar) already owns the port
+                self.state._hub_bound_host = want_host
+                self.state._hub_bound_port = want_port
+                self.state._hub_role = "standby"
+                self.state._hub_last_error = str(exc)[:180]
+                return "standby"
+
+            self._server = srv
+            bound_host = str(srv.server_address[0])
+            bound_port = int(srv.server_address[1])
+            self._active_key = desired
+            self.state._hub_bound_host = bound_host
+            self.state._hub_bound_port = bound_port
+            self.state._hub_role = "managed"
+            self.state._hub_last_error = ""
+            self._srv_thread = threading.Thread(
+                target=srv.serve_forever,
+                kwargs={"poll_interval": 0.25},
+                name=f"loci-hub-{bound_port}",
+                daemon=True,
+            )
+            self._srv_thread.start()
+            sys.stderr.write(f"[loci-hub] persistent local hub listening on http://{bound_host}:{bound_port}\n")
+            sys.stderr.flush()
+            return "managed"
+
+    def start(self) -> str:
+        role = self.reconcile_once()
+
+        def _loop() -> None:
+            while not self._stop_evt.wait(self.poll_interval):
+                try:
+                    self.reconcile_once()
+                except Exception:
+                    pass
+
+        self._thread = threading.Thread(target=_loop, name="loci-hub-watch", daemon=True)
+        self._thread.start()
+        return role
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        with self._lock:
+            self._stop_listener_unlocked()
+            if self.state._hub_role == "managed":
+                self.state._hub_role = "stopped"
 
 
 class RemoteGatewayManager:
@@ -1295,6 +1683,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         addons_dir=args.addons_dir,
     )
     server, _ = create_server(host=args.host, port=args.port, state=state, gateway_mode="sidecar")
+    bound_port = int(server.server_address[1])
+    hub_mgr = LocalHubServerManager(state, primary_port=bound_port)
+    hub_mgr.start()
     remote_mgr = RemoteGatewayManager(state)
     remote_mgr.start()
 
@@ -1309,12 +1700,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             except Exception:
                 pass
 
-    bound_port = server.server_address[1]
     sys.stderr.write(f"[loci-stage] listening on http://{args.host}:{bound_port}\n")
     sys.stderr.flush()
     try:
         server.serve_forever(poll_interval=0.25)
     finally:
+        hub_mgr.stop()
         remote_mgr.stop()
         server.server_close()
     return 0

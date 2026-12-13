@@ -27,6 +27,10 @@
       </div>
       <div class="status-cluster">
         <span class="remote-pill hidden" id="remote-pill">REMOTE</span>
+        <button type="button" class="chip-btn hub-btn" id="btn-hub-dialog" aria-label="로컬 허브 페어링 및 OOC 격리함 열기" title="로컬 HTTP Hub 페어링 · 격리함">
+          <span>Hub</span>
+          <span class="hub-q-badge hidden" id="hub-q-badge">0</span>
+        </button>
         <button type="button" class="chip-btn new-chat-btn hidden" id="btn-new-chat" aria-label="새 채팅 생성" title="Antigravity 새 채팅 생성">+ 새 채팅</button>
         <span class="state-pill" id="activity-pill" data-state="idle">
           <span class="state-dot" aria-hidden="true"></span>
@@ -57,9 +61,10 @@
             <span class="council-live-phase" id="council-live-phase">COUNCIL STANDBY</span>
           </div>
           <div class="council-live-actions">
+            <button type="button" class="chip-btn tea-escalate-btn hidden" id="btn-council-escalate" aria-label="원탁 회의로 전환">원탁 전환</button>
             <button type="button" class="chip-btn hidden" id="btn-council-unpin" aria-label="스포트라이트 핀 해제">핀 해제</button>
             <button type="button" class="chip-btn council-quad-btn hidden" id="btn-council-quad" aria-pressed="false" aria-label="2x2 와이드 라운지 전환">2x2</button>
-            <button type="button" class="chip-btn accent hidden" id="btn-council-sheet" aria-label="원탁 발언록 열기">발언록</button>
+            <button type="button" class="chip-btn accent hidden" id="btn-council-sheet" aria-label="발언록 열기">발언록</button>
           </div>
         </div>
 
@@ -97,18 +102,18 @@
           </div>
         </div>
 
-        <!-- 1-Line Spotlight Speech Banner (opens full Bottom Sheet) -->
+        <!-- 1-Line Spotlight Speech Banner (skips queued casual bubble or opens full Bottom Sheet) -->
         <button type="button" class="council-speech-bar hidden" id="council-speech-bar" aria-label="발언 전문 및 합의안 열기">
           <span class="council-speech-speaker" id="council-speech-speaker">—</span>
           <span class="council-speech-text" id="council-speech-text"></span>
-          <span class="council-speech-more" aria-hidden="true">전문 ↗</span>
+          <span class="council-speech-more" id="council-speech-more" aria-hidden="true">전문 ↗</span>
         </button>
 
         <!-- Fixed-Height 3-Slot Avatar Mini-Dock (Zero CLS on spotlight swaps) -->
         <div class="council-dock hidden" id="council-dock" role="group" aria-label="원탁 참여자 미니 도크"></div>
       </section>
 
-      <!-- 2. Persona Council Remote Control (ON/OFF Toggle, Member Select, Rounds) -->
+      <!-- 2. Multi-Persona Remote Control (ON/OFF Toggle, Mode: Council / Tea Time, Member Select, Rounds) -->
       <section class="card council-card" id="council-card" aria-labelledby="council-heading">
         <div class="card-head council-card-head">
           <div class="council-title-group">
@@ -117,16 +122,23 @@
           </div>
           <label class="council-switch-label" for="council-toggle">
             <span class="council-switch-caption" id="council-switch-caption">원탁 OFF</span>
-            <input id="council-toggle" class="council-switch" type="checkbox" switch aria-label="원탁 회의 모드 켜기 또는 끄기">
+            <input id="council-toggle" class="council-switch" type="checkbox" switch aria-label="멀티 페르소나 모드 켜기 또는 끄기">
           </label>
         </div>
-        <div class="council-member-pills" id="council-member-pills" role="group" aria-label="원탁 참여 페르소나 선택"></div>
-        <div class="council-footer-row">
-          <div class="council-rounds-group" id="council-rounds-group" role="group" aria-label="원탁 라운드 수 선택">
+        <div class="council-toolbar" id="council-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="멀티 페르소나 모드 및 라운드 제어" aria-controls="stage-card">
+          <div class="council-mode-group" id="council-mode-group" role="group" aria-label="대화 모드 선택">
+            <button type="button" class="mode-btn" data-mode="council" aria-pressed="true">원탁 회의</button>
+            <button type="button" class="mode-btn" data-mode="casual" aria-pressed="false">티타임 · 일상 수다</button>
+          </div>
+          <span class="council-toolbar-sep" role="separator" aria-orientation="vertical"></span>
+          <div class="council-rounds-group" id="council-rounds-group" role="group" aria-label="라운드 수 선택">
             <button type="button" class="round-btn" data-rounds="1" aria-pressed="false">1R</button>
             <button type="button" class="round-btn" data-rounds="2" aria-pressed="false">2R</button>
             <button type="button" class="round-btn" data-rounds="3" aria-pressed="true">3R</button>
           </div>
+        </div>
+        <div class="council-member-pills" id="council-member-pills" role="group" aria-label="참여 페르소나 선택"></div>
+        <div class="council-footer-row">
           <span class="mono-meta council-hint" id="council-hint">꺼짐 · 1:1 대화</span>
         </div>
       </section>
@@ -312,6 +324,56 @@
       </div>
       <div class="council-sheet-body" id="council-sheet-body">
         <p class="field-hint">아직 기록된 원탁 회의 발언이 없습니다.</p>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- Local HTTP Hub Pairing & OOC Quarantine Dialog -->
+  <dialog id="hub-dialog" class="volt-dialog hub-dialog" closedby="any" aria-labelledby="hub-dialog-title">
+    <div class="dialog-inner hub-dialog-inner">
+      <div class="dialog-head">
+        <div>
+          <p class="eyebrow">METHOD OF LOCI · LOCAL HTTP HUB V1</p>
+          <h1 id="hub-dialog-title" class="dialog-title">로컬 허브 페어링 및 OOC 격리함</h1>
+        </div>
+        <button type="button" class="icon-btn" id="btn-hub-close" aria-label="닫기" title="닫기" autofocus>✕</button>
+      </div>
+
+      <div class="hub-dialog-body">
+        <section class="hub-section" aria-labelledby="hub-pairing-heading">
+          <div class="hub-section-head">
+            <h2 id="hub-pairing-heading" class="sheet-section-label">PAIRING · 127.0.0.1 LOOPBACK</h2>
+            <span class="mono-meta" id="hub-status-pill">READY</span>
+          </div>
+
+          <label class="field-label" for="hub-url-input">로컬 허브 주소</label>
+          <div class="hub-copy-row">
+            <input id="hub-url-input" class="volt-input" type="text" readonly value="http://127.0.0.1:8765">
+            <button type="button" class="btn outline hub-copy-btn" id="btn-hub-copy-url">복사</button>
+          </div>
+
+          <label class="field-label" for="hub-token-input">영구 Bearer 토큰</label>
+          <div class="hub-copy-row">
+            <input id="hub-token-input" class="volt-input" type="password" readonly value="">
+            <button type="button" class="btn outline hub-copy-btn" id="btn-hub-toggle-token" aria-pressed="false">표시</button>
+            <button type="button" class="btn primary hub-copy-btn" id="btn-hub-copy-token">복사</button>
+          </div>
+          <div class="hub-token-actions">
+            <p class="field-hint" id="hub-adguard-hint">Windows AdGuard WFP 사용 시 127.0.0.1 루프백을 필터링 예외에 추가하십시오.</p>
+            <button type="button" class="btn danger hub-rotate-btn" id="btn-hub-rotate-token">토큰 재발급</button>
+          </div>
+        </section>
+
+        <section class="hub-section" aria-labelledby="hub-quarantine-heading">
+          <div class="hub-section-head">
+            <h2 id="hub-quarantine-heading" class="sheet-section-label">OOC QUARANTINE · 검토 대기</h2>
+            <span class="mono-meta" id="hub-quarantine-count">0건</span>
+          </div>
+          <p class="field-hint">하이브리드 RP+OOC 응답에서 구획 태그가 누락되거나 변형된 기억은 오염 방지를 위해 여기에 안전 보관됩니다.</p>
+          <div id="hub-quarantine-list" class="hub-quarantine-list" aria-live="polite">
+            <p class="field-hint">대기 중인 격리 항목이 없습니다.</p>
+          </div>
+        </section>
       </div>
     </div>
   </dialog>

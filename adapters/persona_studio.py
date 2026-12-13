@@ -836,6 +836,8 @@ class PersonaStudioApp:
         startup_manager: Optional[StartupManager] = None,
         tray_controller: Optional[Any] = None,
         launcher_path: Optional[Path | str] = None,
+        start_local_hub: bool = False,
+        local_hub_poll_interval: float = 4.0,
     ) -> None:
         self.root = root
         self.personas_dir = Path(personas_dir)
@@ -878,6 +880,10 @@ class PersonaStudioApp:
         self._model_catalog_cache_path: Path = self.db_path.parent / ".agy_models_cache.json"
         self._model_catalog_mem: Optional[Dict[str, Any]] = None
         self._syncing_council_fields: bool = False
+        self._local_hub_mgr: Optional[Any] = None
+        self._local_hub_state: Optional[Any] = None
+        self._local_hub_error: str = ""
+        self._local_hub_poll_interval: float = max(0.2, float(local_hub_poll_interval))
 
         # Stage Visuals tab bindings (SSOT managed by PersonaVisualStore)
         self.var_live2d_path = tk.StringVar()
@@ -913,6 +919,7 @@ class PersonaStudioApp:
         self._build_layout()
         self._bind_shortcuts()
         self.root.bind("<Unmap>", self._on_root_unmap)
+        self.root.bind("<Destroy>", self._on_root_destroy)
         self.root.protocol("WM_DELETE_WINDOW", self._on_window_close)
 
         boot_in_tray = False
@@ -929,6 +936,9 @@ class PersonaStudioApp:
         self._initial_load_pending = False
         self._sync_external_baseline()
         self._schedule_external_poll()
+
+        if start_local_hub:
+            self._start_local_hub()
 
         if boot_in_tray:
             self._update_tray_tooltip()
@@ -3186,7 +3196,10 @@ class PersonaStudioApp:
                 names = ", ".join(str(k) for k in item["exposed_keys"]) or "없음"
                 lines.append(f"• {t}: {len(item['exposed_keys'])}개 실시간 직독 연동 중 ({names})")
             elif "synced" in item:
-                names = ", ".join(str(x.get("plugin") or x.get("id") or "") for x in item["synced"]) or "없음"
+                names = ", ".join(
+                    str(x.get("plugin") or x.get("id") or "") if isinstance(x, dict) else str(x)
+                    for x in item["synced"]
+                ) or "없음"
                 extras: List[str] = []
                 if item.get("mcp_bundled"):
                     extras.append("MCP")
@@ -3194,8 +3207,13 @@ class PersonaStudioApp:
                     extras.append("전환 훅")
                 if item.get("skills_bundled"):
                     extras.append("원탁 스킬")
+                if item.get("module_bundled"):
+                    extras.append("모듈")
+                if item.get("plugin_bundled"):
+                    extras.append("플러그인")
                 extra_suffix = f" · {'+'.join(extras)} 번들링 포함" if extras else ""
-                lines.append(f"• {t}: {len(item['synced'])}개 슬롯 동기화 ({names}{extra_suffix})")
+                unit_label = "슬롯 동기화" if item.get("mode") == "single_slot" else "동기화"
+                lines.append(f"• {t}: {len(item['synced'])}개 {unit_label} ({names}{extra_suffix})")
             elif not item.get("ok"):
                 lines.append(f"• {t}: 실패 ({item.get('error')})")
             else:
@@ -3823,17 +3841,72 @@ class PersonaStudioApp:
             return True
         return bool(self._tray.start())
 
+    def _start_local_hub(self) -> Optional[str]:
+        """Starts the persistent exclusive 127.0.0.1:8765 Local HTTP Hub in-process (fail-safe)."""
+        if self._local_hub_mgr is not None:
+            return getattr(self._local_hub_state, "_hub_role", None)
+        try:
+            from loci.contracts import NullStageHostProvider
+            from sidecars.loci_stage.server import LocalHubServerManager, SidecarState
+
+            hub_state = SidecarState(
+                personas_dir=self.personas_dir,
+                db_path=self.db_path,
+                addons_dir=self.engine.addons_dir,
+                host_provider=NullStageHostProvider(),
+            )
+            mgr = LocalHubServerManager(
+                hub_state,
+                primary_port=0,
+                poll_interval=self._local_hub_poll_interval,
+            )
+            role = mgr.start()
+            self._local_hub_state = hub_state
+            self._local_hub_mgr = mgr
+            self._local_hub_error = ""
+            return role
+        except Exception as exc:
+            self._local_hub_error = str(exc)
+            return None
+
+    def _stop_local_hub(self) -> None:
+        mgr = self._local_hub_mgr
+        self._local_hub_mgr = None
+        if mgr is not None:
+            try:
+                mgr.stop()
+            except Exception:
+                pass
+        self._local_hub_state = None
+
+    def _on_root_destroy(self, event: tk.Event) -> None:
+        if event.widget is self.root:
+            self._stop_local_hub()
+
+    def _local_hub_tooltip_suffix(self) -> str:
+        st = self._local_hub_state
+        if st is None:
+            return ""
+        role = str(getattr(st, "_hub_role", "") or "")
+        port = int(getattr(st, "_hub_bound_port", 0) or 0)
+        if role in ("managed", "primary") and port > 0:
+            return f" · Hub :{port}"
+        if role == "standby" and port > 0:
+            return f" · Hub :{port} 대기"
+        return ""
+
     def _compose_tray_tooltip(self) -> str:
+        suffix = self._local_hub_tooltip_suffix()
         try:
             cfg = self.store.load_config()
             default_id = str(cfg.get("default_persona") or "").strip()
             if default_id:
                 rec = self.store.get_persona(default_id)
                 label = (rec.get("display_name") if rec else default_id) or default_id
-                return f"Method of Loci — {label}"
+                return f"Method of Loci — {label}{suffix}"
         except Exception:
             pass
-        return "Method of Loci — Persona Studio"
+        return f"Method of Loci — Persona Studio{suffix}"
 
     def _update_tray_tooltip(self) -> None:
         if self._tray is not None and getattr(self._tray, "running", False):
@@ -4235,6 +4308,7 @@ class PersonaStudioApp:
             except Exception:
                 pass
             self._catalog_warm_after_id = None
+        self._stop_local_hub()
         if self.portrait_card is not None:
             try:
                 self.portrait_card.release_memory()
@@ -4504,6 +4578,12 @@ def parse_studio_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespac
         action="store_true",
         help="Disable system tray integration and run as a regular desktop window.",
     )
+    parser.add_argument(
+        "--no-local-hub",
+        dest="no_local_hub",
+        action="store_true",
+        help="Disable automatic persistent 127.0.0.1:8765 Local HTTP Hub hosting.",
+    )
     return parser.parse_args(list(argv) if argv is not None else [])
 
 
@@ -4535,6 +4615,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             root,
             enable_tray=IS_WINDOWS and not args.no_tray,
             start_in_tray=bool(args.tray),
+            start_local_hub=not bool(args.no_local_hub),
         )
         root.mainloop()
         return 0

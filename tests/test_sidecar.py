@@ -1147,6 +1147,83 @@ class TestPersonaStageSidecar(unittest.TestCase):
                 urllib.request.urlopen(req_over, timeout=5)
             self.assertEqual(ctx_over.exception.code, 400)
             ctx_over.exception.close()
+
+            # 7. Switching to casual mode (`티타임 · 일상 수다`) persists mode & exposes casual live fields
+            req_casual = urllib.request.Request(
+                f"{base}/api/council/prefs",
+                data=json.dumps({"enabled": True, "mode": "casual", "rounds": 1}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Sidecar-Token": "council-tok-123"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_casual, timeout=5) as r_cas:
+                cas_body = json.loads(r_cas.read().decode("utf-8"))
+                self.assertTrue(cas_body["ok"])
+                self.assertEqual(cas_body["prefs"]["mode"], "casual")
+                self.assertEqual(cas_body["prefs"]["rounds"], 1)
+
+            req_bad_mode = urllib.request.Request(
+                f"{base}/api/council/prefs",
+                data=json.dumps({"mode": "invalid_tea"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Sidecar-Token": "council-tok-123"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_bad_mode:
+                urllib.request.urlopen(req_bad_mode, timeout=5)
+            self.assertEqual(ctx_bad_mode.exception.code, 400)
+            ctx_bad_mode.exception.close()
+
+            cstore.start_session(
+                session_id="sess-casual-1",
+                topic="좋은 아침!",
+                participants=[
+                    {"id": "angela", "display_name": "안젤라", "specialty": "아키텍처", "model": "pro", "effort": "low"},
+                    {"id": "helena", "display_name": "헬레나", "specialty": "리서치", "model": "flash", "effort": "low"},
+                ],
+                chair_id="angela",
+                total_rounds=1,
+                backend="agy",
+                mode="casual",
+            )
+            cstore.update_participant(
+                "angela",
+                round_id=1,
+                mood="smug",
+                state="done",
+                latest_speech="좋은 아침입니다, 주인님.",
+                speaking=False,
+                spoke=True,
+                reply_to="user",
+                char_count=14,
+                over_limit=False,
+            )
+            cstore.update_participant(
+                "helena",
+                round_id=1,
+                mood="teasing",
+                state="passed",
+                clear_speech=True,
+                speaking=False,
+                spoke=False,
+                reply_to="angela",
+                escalate=True,
+            )
+            cstore.finish_session(
+                status="completed",
+                metrics={"spoken_count": 1, "passed_count": 1, "listening_count": 0, "avg_chars": 14.0, "over_limit_count": 0, "avg_duration_ms": 950},
+                escalate_suggested=True,
+            )
+
+            with urllib.request.urlopen(f"{base}/api/snapshot", timeout=5) as r_cas_snap:
+                snap_cas = json.loads(r_cas_snap.read().decode("utf-8"))
+                self.assertEqual(snap_cas["council"]["prefs"]["mode"], "casual")
+                self.assertEqual(snap_cas["council"]["live"]["mode"], "casual")
+                self.assertTrue(snap_cas["council"]["live"]["escalate_suggested"])
+                self.assertEqual(snap_cas["council"]["live"]["casual_metrics"]["passed_count"], 1)
+                p_by_id = {p["id"]: p for p in snap_cas["council"]["live"]["participants"]}
+                self.assertTrue(p_by_id["angela"]["spoke"])
+                self.assertEqual(p_by_id["angela"]["reply_to"], "user")
+                self.assertFalse(p_by_id["helena"]["spoke"])
+                self.assertEqual(p_by_id["helena"]["state"], "passed")
         finally:
             srv.shutdown()
             srv.server_close()

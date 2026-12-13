@@ -21,6 +21,10 @@
   --volt-on-primary: #101010;
 
   --volt-warn: #f0a840;
+  --volt-tea: #f0a840;
+  --volt-tea-soft: #ffd08a;
+  --volt-tea-dim: rgba(240, 168, 64, 0.16);
+  --volt-on-tea: #161108;
   --volt-danger: #e07070;
   --volt-danger-border: #7f3838;
   --volt-cyan: #38bdf8;
@@ -756,6 +760,25 @@ dialog::backdrop {
   background: var(--volt-cyan);
 }
 
+.council-live-dot.is-tea {
+  background: var(--volt-tea);
+  box-shadow: 0 0 8px rgba(240, 168, 64, 0.55);
+}
+
+.tea-escalate-btn {
+  border-color: rgba(240, 168, 64, 0.65);
+  background: var(--volt-tea-dim);
+  color: var(--volt-tea-soft);
+}
+
+@media (hover: hover) {
+  .tea-escalate-btn:hover {
+    border-color: var(--volt-tea);
+    background: var(--volt-tea);
+    color: var(--volt-on-tea);
+  }
+}
+
 .council-live-phase {
   font-family: var(--font-mono);
   font-size: 10.5px;
@@ -894,6 +917,19 @@ dialog::backdrop {
   color: var(--volt-cyan);
 }
 
+.dock-slot.is-passed {
+  border-color: rgba(240, 168, 64, 0.45);
+  background: rgba(240, 168, 64, 0.06);
+}
+
+.dock-slot-mood.is-passed {
+  color: var(--volt-tea-soft);
+}
+
+.dock-slot-mood.is-listening {
+  color: var(--volt-mute);
+}
+
 .quota-sub-row {
   display: flex;
   align-items: center;
@@ -1001,12 +1037,35 @@ dialog::backdrop {
 
 /* ── Council Remote Control Card ────────────────────────────────────── */
 .council-card {
-  transition: border-color 180ms ease, background-color 180ms ease;
+  border-color: var(--volt-border);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .council-card {
+    transition: border-color 180ms ease, background-color 180ms ease;
+  }
 }
 
 .council-card.is-enabled {
   border-color: rgba(0, 217, 146, 0.55);
   background: linear-gradient(180deg, rgba(0, 217, 146, 0.06) 0%, var(--volt-surface) 100%);
+}
+
+.council-card.is-casual.is-enabled {
+  border-color: rgba(240, 168, 64, 0.6);
+  background: linear-gradient(180deg, rgba(240, 168, 64, 0.08) 0%, var(--volt-surface) 100%);
+}
+
+.council-status-pill.is-tea {
+  border-color: rgba(240, 168, 64, 0.65);
+  background: var(--volt-tea-dim);
+  color: var(--volt-tea-soft);
+}
+
+.council-status-pill.is-tea-live {
+  border-color: var(--volt-tea);
+  background: var(--volt-tea);
+  color: var(--volt-on-tea);
 }
 
 .council-card-head {
@@ -1150,6 +1209,75 @@ input[type="checkbox"][switch].council-switch.is-switch-fallback:checked::before
   color: var(--volt-mute);
 }
 
+.council-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.council-mode-group {
+  display: inline-flex;
+  align-items: center;
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  border: 1px solid var(--volt-border);
+  border-radius: 7px;
+  overflow: clip;
+  background: var(--volt-canvas);
+}
+
+.mode-btn {
+  flex: 1 1 auto;
+  min-block-size: 28px;
+  min-inline-size: 64px;
+  padding: 4px 10px;
+  border: 0;
+  border-inline-end: 1px solid var(--volt-border);
+  background: transparent;
+  color: var(--volt-mute);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: pan-y;
+}
+
+.mode-btn:last-child {
+  border-inline-end: 0;
+}
+
+.mode-btn[aria-pressed="true"][data-mode="council"] {
+  background: var(--volt-primary);
+  color: var(--volt-on-primary);
+}
+
+.mode-btn[aria-pressed="true"][data-mode="casual"] {
+  background: var(--volt-tea);
+  color: var(--volt-on-tea);
+}
+
+.mode-btn[aria-disabled="true"],
+.round-btn[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.mode-btn:focus-visible,
+.round-btn:focus-visible {
+  outline: 2px solid var(--volt-ink-strong);
+  outline-offset: -2px;
+}
+
+.council-toolbar-sep {
+  display: inline-block;
+  inline-size: 0;
+  block-size: 18px;
+  border-inline-start: 1px solid var(--volt-border);
+  flex-shrink: 0;
+}
+
 .council-footer-row {
   display: flex;
   align-items: center;
@@ -1162,14 +1290,15 @@ input[type="checkbox"][switch].council-switch.is-switch-fallback:checked::before
   display: inline-flex;
   align-items: center;
   border: 1px solid var(--volt-border);
-  border-radius: 6px;
+  border-radius: 7px;
   overflow: clip;
   background: var(--volt-canvas);
+  flex-shrink: 0;
 }
 
 .round-btn {
-  min-block-size: 26px;
-  min-inline-size: 34px;
+  min-block-size: 28px;
+  min-inline-size: 32px;
   padding: 2px 8px;
   border: 0;
   border-inline-end: 1px solid var(--volt-border);
@@ -1179,20 +1308,66 @@ input[type="checkbox"][switch].council-switch.is-switch-fallback:checked::before
   font-size: 10.5px;
   font-weight: 700;
   cursor: pointer;
+  touch-action: pan-y;
 }
 
 .round-btn:last-child {
   border-inline-end: 0;
 }
 
-.round-btn:hover {
-  color: var(--volt-ink);
-  background: var(--volt-surface-2);
+@media (hover: hover) {
+  .mode-btn[aria-pressed="false"]:not([aria-disabled="true"]):hover,
+  .round-btn[aria-pressed="false"]:not([aria-disabled="true"]):hover {
+    color: var(--volt-ink);
+    background: var(--volt-surface-2);
+  }
 }
 
 .round-btn[aria-pressed="true"] {
   background: var(--volt-primary);
   color: var(--volt-on-primary);
+}
+
+.council-card.is-casual .round-btn[aria-pressed="true"] {
+  background: var(--volt-tea);
+  color: var(--volt-on-tea);
+}
+
+@media (pointer: coarse) {
+  .mode-btn,
+  .round-btn {
+    min-block-size: 38px;
+  }
+}
+
+@media (forced-colors: active) {
+  .mode-btn[aria-pressed="true"],
+  .round-btn[aria-pressed="true"] {
+    background: Highlight;
+    color: HighlightText;
+    outline: 2px solid ButtonText;
+    outline-offset: -2px;
+  }
+  .council-toolbar-sep {
+    border-inline-start-color: ButtonText;
+  }
+}
+
+.sheet-casual-metrics {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--volt-tea-soft);
+  padding: 6px 9px;
+  border-radius: 7px;
+  border: 1px solid rgba(240, 168, 64, 0.35);
+  background: rgba(240, 168, 64, 0.08);
+}
+
+.sheet-reply-tag {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--volt-tea-soft);
+  margin-inline-start: 6px;
 }
 
 .council-hint {
@@ -1714,6 +1889,173 @@ input[type="checkbox"][switch].council-switch.is-switch-fallback:checked::before
 
 .recent-state.running {
   color: var(--volt-primary-soft);
+}
+
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* ── Local HTTP Hub Pairing & OOC Quarantine Dialog ────────────────── */
+.hub-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-color: rgba(148, 163, 184, 0.35);
+}
+
+.hub-btn.has-pending {
+  border-color: rgba(245, 166, 35, 0.65);
+  color: var(--volt-tea, #f5a623);
+  background: rgba(245, 166, 35, 0.12);
+}
+
+.hub-q-badge {
+  min-inline-size: 16px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--volt-tea, #f5a623);
+  color: #101114;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 800;
+  line-height: 15px;
+  text-align: center;
+}
+
+.hub-dialog {
+  inline-size: min(520px, calc(100vw - 24px));
+  max-block-size: min(86dvh, 720px);
+}
+
+.hub-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.hub-dialog-inner {
+  min-block-size: 0;
+  max-block-size: min(86dvh, 720px);
+}
+
+.hub-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  overscroll-behavior: contain;
+  padding-inline-end: 2px;
+}
+
+.hub-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--volt-border);
+  background: var(--volt-surface);
+}
+
+.hub-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.hub-copy-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hub-copy-row .volt-input {
+  flex: 1;
+  min-inline-size: 0;
+}
+
+.hub-copy-btn {
+  flex-shrink: 0;
+  min-block-size: 36px;
+  padding: 6px 11px;
+}
+
+.hub-token-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.hub-rotate-btn {
+  flex-shrink: 0;
+  min-block-size: 30px;
+  padding: 4px 10px;
+  font-size: 11px;
+}
+
+.hub-quarantine-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hub-quarantine-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border-radius: 7px;
+  border: 1px solid rgba(245, 166, 35, 0.42);
+  background: rgba(245, 166, 35, 0.06);
+}
+
+.hub-q-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--volt-mute);
+}
+
+.hub-q-reason {
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(245, 166, 35, 0.2);
+  color: var(--volt-tea, #f5a623);
+  font-weight: 700;
+}
+
+.hub-q-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.hub-q-actions .volt-select {
+  flex: 1;
+  min-inline-size: 110px;
+  min-block-size: 32px;
+  padding: 4px 8px;
+  font-size: 11px;
+}
+
+.hub-q-btns {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 /* ── Toast ──────────────────────────────────────────────────────────── */

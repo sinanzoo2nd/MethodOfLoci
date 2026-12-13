@@ -9,6 +9,10 @@
   const ACTIVE_POLL_MS = 1600;
   const HIDDEN_POLL_MS = 15000;
   const SPOTLIGHT_HOLD_MS = 4500;
+  const CASUAL_BASE_HOLD_MS = 800;
+  const CASUAL_CHAR_HOLD_MS = 60;
+  const CASUAL_MIN_HOLD_MS = 1400;
+  const CASUAL_MAX_HOLD_MS = 6500;
   const WIDE_PANEL_MIN_PX = 600;
   const MAX_COUNCIL_PARTICIPANTS = 4;
 
@@ -69,6 +73,7 @@
     lastCouncilSessionId: "",
     lastSpotlightId: "",
     lastAutoSpotlightAt: 0,
+    currentSpotlightHoldMs: SPOTLIGHT_HOLD_MS,
     spotlightQueue: [],
     seenMemberSeq: new Map(),
     councilRoundWatermark: 0,
@@ -83,6 +88,8 @@
     panelRoot: $("panel-root"),
     modelLabel: $("model-label"),
     remotePill: $("remote-pill"),
+    btnHubDialog: $("btn-hub-dialog"),
+    hubQBadge: $("hub-q-badge"),
     btnNewChat: $("btn-new-chat"),
     btnLogout: $("btn-logout"),
     activityPill: $("activity-pill"),
@@ -108,6 +115,7 @@
     councilLiveBar: $("council-live-bar"),
     councilLiveDot: $("council-live-dot"),
     councilLivePhase: $("council-live-phase"),
+    btnCouncilEscalate: $("btn-council-escalate"),
     btnCouncilUnpin: $("btn-council-unpin"),
     btnCouncilQuad: $("btn-council-quad"),
     btnCouncilSheet: $("btn-council-sheet"),
@@ -115,12 +123,15 @@
     councilSpeechBar: $("council-speech-bar"),
     councilSpeechSpeaker: $("council-speech-speaker"),
     councilSpeechText: $("council-speech-text"),
+    councilSpeechMore: $("council-speech-more"),
     councilDock: $("council-dock"),
 
     councilCard: $("council-card"),
     councilStatusPill: $("council-status-pill"),
     councilSwitchCaption: $("council-switch-caption"),
     councilToggle: $("council-toggle"),
+    councilToolbar: $("council-toolbar"),
+    councilModeGroup: $("council-mode-group"),
     councilMemberPills: $("council-member-pills"),
     councilRoundsGroup: $("council-rounds-group"),
     councilHint: $("council-hint"),
@@ -130,6 +141,19 @@
     councilSheetTitle: $("council-sheet-title"),
     councilSheetBody: $("council-sheet-body"),
     btnCouncilSheetClose: $("btn-council-sheet-close"),
+
+    hubDialog: $("hub-dialog"),
+    btnHubClose: $("btn-hub-close"),
+    hubStatusPill: $("hub-status-pill"),
+    hubUrlInput: $("hub-url-input"),
+    btnHubCopyUrl: $("btn-hub-copy-url"),
+    hubTokenInput: $("hub-token-input"),
+    btnHubToggleToken: $("btn-hub-toggle-token"),
+    btnHubCopyToken: $("btn-hub-copy-token"),
+    btnHubRotateToken: $("btn-hub-rotate-token"),
+    hubAdguardHint: $("hub-adguard-hint"),
+    hubQuarantineCount: $("hub-quarantine-count"),
+    hubQuarantineList: $("hub-quarantine-list"),
 
     switcherCount: $("switcher-count"),
     switcherGrid: $("switcher-grid"),
@@ -220,8 +244,29 @@
     const moodText =
       moodObj && moodObj.active && moodObj.mood && moodObj.mood !== "default"
         ? String(moodObj.mood).toUpperCase()
-        : "READY";
-    return { text: member && member.speaking ? `● ${moodText}` : moodText, cls: "", failed: false };
+        : "";
+    if (st === "passed") {
+      return { text: moodText ? `${moodText} · 반응` : "표정 반응", cls: "is-passed", failed: false };
+    }
+    if (st === "listening") {
+      return { text: moodText ? `${moodText} · 경청` : "경청 중", cls: "is-listening", failed: false };
+    }
+    const baseMood = moodText || "READY";
+    return { text: member && member.speaking ? `● ${baseMood}` : baseMood, cls: "", failed: false };
+  }
+
+  function computeSpotlightHoldMs(member, isCasual) {
+    if (!isCasual) return SPOTLIGHT_HOLD_MS;
+    const text = String((member && member.latest_speech) || "").trim();
+    const raw = CASUAL_BASE_HOLD_MS + text.length * CASUAL_CHAR_HOLD_MS;
+    return Math.min(CASUAL_MAX_HOLD_MS, Math.max(CASUAL_MIN_HOLD_MS, raw));
+  }
+
+  function formatReplyTargetLabel(replyTo, roster) {
+    const raw = String(replyTo || "").trim();
+    if (!raw || raw === "user") return "주인님";
+    const found = Array.isArray(roster) ? roster.find((m) => m && m.id === raw) : null;
+    return (found && found.display_name) || raw;
   }
 
   function releaseLive2DEngine() {
@@ -513,8 +558,8 @@
 
   function getCouncilInfo(snap) {
     const council = (snap && snap.council) || {};
-    const prefs = council.prefs || { enabled: false, personas: [], rounds: 3 };
-    const live = council.live || { active: false, status: "idle", participants: [] };
+    const prefs = council.prefs || { enabled: false, mode: "council", personas: [], rounds: 3 };
+    const live = council.live || { active: false, status: "idle", mode: "council", participants: [] };
     return { prefs, live };
   }
 
@@ -573,6 +618,11 @@
           seq: Number(lp.seq || 0),
           duration_ms: Number(lp.duration_ms || 0),
           speaking: Boolean(lp.speaking),
+          spoke: Boolean(lp.spoke),
+          reply_to: lp.reply_to || "",
+          escalate: Boolean(lp.escalate),
+          char_count: Number(lp.char_count || 0),
+          over_limit: Boolean(lp.over_limit),
           latest_stance: lp.latest_stance || "",
           latest_speech: lp.latest_speech || "",
           updated_at: Number(lp.updated_at || 0),
@@ -609,6 +659,11 @@
         seq: Number((lp && lp.seq) || 0),
         duration_ms: Number((lp && lp.duration_ms) || 0),
         speaking: false,
+        spoke: Boolean(lp && lp.spoke),
+        reply_to: (lp && lp.reply_to) || "",
+        escalate: Boolean(lp && lp.escalate),
+        char_count: Number((lp && lp.char_count) || 0),
+        over_limit: Boolean(lp && lp.over_limit),
         latest_stance: (lp && lp.latest_stance) || "",
         latest_speech: (lp && lp.latest_speech) || "",
         updated_at: Number((lp && lp.updated_at) || 0),
@@ -653,6 +708,7 @@
     }
 
     // 2. Arrival-order spotlight queue guarded by monotonic `seq` + `round_id` watermark
+    const isCasualLive = String(live.mode || "council") === "casual";
     if (live.active) {
       const freshArrivals = [];
       for (const m of roster) {
@@ -665,7 +721,9 @@
         }
         if (mSeq > prevSeq) {
           state.seenMemberSeq.set(m.id, mSeq);
-          const isCompletedSpeech = m.state === "done" && Boolean(m.latest_stance || m.latest_speech);
+          const isCompletedSpeech = isCasualLive
+            ? m.state === "done" && Boolean(m.latest_speech)
+            : m.state === "done" && Boolean(m.latest_stance || m.latest_speech);
           if (isCompletedSpeech) {
             freshArrivals.push({ id: m.id, seq: mSeq, roundId: mRound });
           }
@@ -681,20 +739,23 @@
 
       const now = Date.now();
       const elapsed = now - state.lastAutoSpotlightAt;
+      const activeHoldMs = state.currentSpotlightHoldMs || (isCasualLive ? CASUAL_MIN_HOLD_MS : SPOTLIGHT_HOLD_MS);
       if (state.spotlightQueue.length > 0) {
-        if (!state.lastSpotlightId || elapsed >= SPOTLIGHT_HOLD_MS) {
+        if (!state.lastSpotlightId || elapsed >= activeHoldMs) {
           while (state.spotlightQueue.length > 0) {
             const nextItem = state.spotlightQueue.shift();
             if (nextItem.roundId > 0 && curRound > 0 && nextItem.roundId < curRound) continue;
             const nextMember = roster.find((m) => m.id === nextItem.id);
             if (nextMember) {
+              const nextHold = computeSpotlightHoldMs(nextMember, isCasualLive);
               state.lastSpotlightId = nextMember.id;
               state.lastAutoSpotlightAt = now;
+              state.currentSpotlightHoldMs = nextHold;
               clearTimeout(state.spotlightCooldownTimer);
               if (state.spotlightQueue.length > 0) {
                 state.spotlightCooldownTimer = setTimeout(() => {
                   if (!state.councilPinId && state.snap) syncStageAndCouncil(state.snap);
-                }, SPOTLIGHT_HOLD_MS + 40);
+                }, nextHold + 40);
               }
               return { member: nextMember, isPinned: false };
             }
@@ -703,7 +764,7 @@
           clearTimeout(state.spotlightCooldownTimer);
           state.spotlightCooldownTimer = setTimeout(() => {
             if (!state.councilPinId && state.snap) syncStageAndCouncil(state.snap);
-          }, Math.max(200, SPOTLIGHT_HOLD_MS - elapsed + 40));
+          }, Math.max(180, activeHoldMs - elapsed + 40));
           const held = roster.find((m) => m.id === state.lastSpotlightId);
           if (held) return { member: held, isPinned: false };
         }
@@ -727,7 +788,10 @@
     const { prefs, live } = getCouncilInfo(snap);
     const personas = Array.isArray(snap && snap.personas) ? snap.personas : [];
     const enabled = Boolean(prefs.enabled);
-    const rounds = Number(prefs.rounds || 3);
+    const mode = String(prefs.mode || "council") === "casual" ? "casual" : "council";
+    const isCasual = mode === "casual";
+    const liveIsCasual = String(live.mode || mode) === "casual";
+    const rounds = Number(prefs.rounds || (isCasual ? 1 : 3));
     const allIds = personas.map((p) => p.id);
     const activeId = String((snap && snap.active_persona && snap.active_persona.id) || "");
     let defaultIds = allIds;
@@ -740,23 +804,48 @@
     const effectiveSet = new Set(explicitIds.length ? explicitIds : defaultIds.slice(0, MAX_COUNCIL_PARTICIPANTS));
 
     els.councilCard.classList.toggle("is-enabled", enabled || live.active);
+    els.councilCard.classList.toggle("is-casual", live.active ? liveIsCasual : isCasual);
     if (els.councilToggle) {
       els.councilToggle.checked = enabled;
       els.councilToggle.disabled = state.savingCouncilPrefs;
     }
     if (els.councilSwitchCaption) {
-      els.councilSwitchCaption.textContent = enabled ? "원탁 ON" : "원탁 OFF";
+      els.councilSwitchCaption.textContent = isCasual
+        ? (enabled ? "티타임 ON" : "티타임 OFF")
+        : (enabled ? "원탁 ON" : "원탁 OFF");
     }
     if (els.councilStatusPill) {
       if (live.active) {
-        els.councilStatusPill.textContent = `LIVE · R${live.current_round || 1}/${live.total_rounds || rounds}`;
-        els.councilStatusPill.className = "council-status-pill is-live";
+        if (liveIsCasual) {
+          els.councilStatusPill.textContent = `TEA · ${live.current_round || 1}/${live.total_rounds || rounds}`;
+          els.councilStatusPill.className = "council-status-pill is-tea-live";
+        } else {
+          els.councilStatusPill.textContent = `LIVE · R${live.current_round || 1}/${live.total_rounds || rounds}`;
+          els.councilStatusPill.className = "council-status-pill is-live";
+        }
       } else if (enabled) {
-        els.councilStatusPill.textContent = `ON · ${effectiveSet.size}/${MAX_COUNCIL_PARTICIPANTS}명 · ${rounds}R`;
-        els.councilStatusPill.className = "council-status-pill is-on";
+        if (isCasual) {
+          els.councilStatusPill.textContent = `티타임 · ${effectiveSet.size}/${MAX_COUNCIL_PARTICIPANTS}명 · ${rounds}R`;
+          els.councilStatusPill.className = "council-status-pill is-tea";
+        } else {
+          els.councilStatusPill.textContent = `ON · ${effectiveSet.size}/${MAX_COUNCIL_PARTICIPANTS}명 · ${rounds}R`;
+          els.councilStatusPill.className = "council-status-pill is-on";
+        }
       } else {
         els.councilStatusPill.textContent = "OFF";
         els.councilStatusPill.className = "council-status-pill";
+      }
+    }
+
+    if (els.councilModeGroup) {
+      for (const btn of els.councilModeGroup.querySelectorAll(".mode-btn")) {
+        const val = btn.dataset.mode === "casual" ? "casual" : "council";
+        btn.setAttribute("aria-pressed", val === mode ? "true" : "false");
+        if (state.savingCouncilPrefs) {
+          btn.setAttribute("aria-disabled", "true");
+        } else {
+          btn.removeAttribute("aria-disabled");
+        }
       }
     }
 
@@ -790,7 +879,7 @@
             next.delete(p.id);
           } else {
             if (next.size >= MAX_COUNCIL_PARTICIPANTS) {
-              showToast(`원탁 최대 참여 인원은 ${MAX_COUNCIL_PARTICIPANTS}명입니다`);
+              showToast(`최대 참여 인원은 ${MAX_COUNCIL_PARTICIPANTS}명입니다`);
               return;
             }
             next.add(p.id);
@@ -807,18 +896,25 @@
       for (const btn of els.councilRoundsGroup.querySelectorAll(".round-btn")) {
         const val = Number(btn.dataset.rounds || 3);
         btn.setAttribute("aria-pressed", val === rounds ? "true" : "false");
-        btn.disabled = state.savingCouncilPrefs;
+        if (state.savingCouncilPrefs) {
+          btn.setAttribute("aria-disabled", "true");
+        } else {
+          btn.removeAttribute("aria-disabled");
+        }
       }
     }
 
     if (els.councilHint) {
       if (live.active) {
-        els.councilHint.textContent = live.phase || "원탁 진행 중";
+        els.councilHint.textContent = live.phase || (liveIsCasual ? "티타임 · 일상 수다 진행 중" : "원탁 진행 중");
       } else if (enabled) {
         const warn = effectiveSet.size < 2 ? " · 2명 이상 권장" : "";
-        els.councilHint.textContent = `채팅 입력 시 자동 발동${warn}`;
+        els.councilHint.textContent = isCasual
+          ? `티타임 · 짧은 1~3문장 티키타카 (말할 멤버만 발화)${warn}`
+          : `채팅 입력 시 원탁 자동 발동${warn}`;
       } else {
-        els.councilHint.textContent = live.has_detail ? "꺼짐 · 최근 발언록 보기 가능" : "꺼짐 · 1:1 대화";
+        const recentLabel = live.mode === "casual" ? "최근 수다 기록 보기 가능" : "최근 발언록 보기 가능";
+        els.councilHint.textContent = live.has_detail ? `꺼짐 · ${recentLabel}` : "꺼짐 · 1:1 대화";
       }
     }
   }
@@ -837,23 +933,31 @@
       if (!res.ok || !data.ok) {
         throw new Error(data.error || `HTTP ${res.status}`);
       }
-      if (typeof patch.enabled === "boolean") {
+      const savedMode = (data.prefs && data.prefs.mode) || patch.mode || "council";
+      const modeName = savedMode === "casual" ? "티타임 · 일상 수다" : "원탁 회의";
+      if (typeof patch.enabled === "boolean" && !patch.mode) {
         if (!patch.enabled) {
           state.councilPinId = "";
           state.quadMode = false;
           destroyQuadEngines();
         }
-        showToast(patch.enabled ? "원탁 리모컨 ON — 다음 입력부터 원탁 발동" : "원탁 리모컨 OFF — 1:1 대화 복귀");
+        showToast(patch.enabled ? `${modeName} ON — 다음 입력부터 발동` : `${modeName} OFF — 1:1 대화 복귀`);
+      } else if (typeof patch.mode === "string") {
+        showToast(
+          patch.mode === "casual"
+            ? "모드 전환: 티타임 · 일상 수다 (저지연 단문)"
+            : "모드 전환: 원탁 회의"
+        );
       } else if (typeof patch.rounds === "number") {
-        showToast(`원탁 라운드 설정: ${patch.rounds}R`);
+        showToast(`${modeName} 라운드 설정: ${patch.rounds}R`);
       } else if (Array.isArray(patch.personas)) {
         const count = patch.personas.length || ((state.snap && state.snap.personas && state.snap.personas.length) || 0);
-        showToast(`원탁 참여 인원: ${count}명`);
+        showToast(`참여 인원: ${count}명`);
       }
       state.etag = "";
       await poll({ force: true });
     } catch (err) {
-      showToast(`원탁 설정 저장 실패: ${err.message}`);
+      showToast(`설정 저장 실패: ${err.message}`);
     } finally {
       state.savingCouncilPrefs = false;
       if (state.snap) renderCouncilRemote(state.snap);
@@ -913,7 +1017,16 @@
 
       const stance = document.createElement("span");
       stance.className = "dock-slot-stance";
-      stance.textContent = m.error_reason || m.latest_stance || m.specialty || "대기 중";
+      const stLower = String(m.state || "").toLowerCase();
+      if (m.error_reason) {
+        stance.textContent = m.error_reason;
+      } else if (stLower === "passed") {
+        stance.textContent = "말없이 표정으로 반응 중";
+      } else if (stLower === "listening") {
+        stance.textContent = "대화 경청 중";
+      } else {
+        stance.textContent = m.latest_stance || (m.latest_speech ? m.latest_speech.replace(/\s+/g, " ").trim() : "") || m.specialty || "대기 중";
+      }
 
       slot.append(top, stance);
       slot.addEventListener("click", () => {
@@ -1025,26 +1138,50 @@
     const { prefs, live } = getCouncilInfo(snap);
     const isCouncilLounge = Boolean(live.active || prefs.enabled);
     const showLiveBar = Boolean(isCouncilLounge || live.has_detail);
+    const effectiveMode = live.active ? String(live.mode || "council") : String(prefs.mode || "council");
+    const isCasual = effectiveMode === "casual";
 
     if (els.councilLiveBar) {
       els.councilLiveBar.classList.toggle("hidden", !showLiveBar);
     }
     if (els.councilLiveDot) {
-      els.councilLiveDot.className = `council-live-dot${live.active ? " is-live" : prefs.enabled ? " is-standby" : ""}`;
+      els.councilLiveDot.className = `council-live-dot${
+        live.active
+          ? (isCasual ? " is-tea" : " is-live")
+          : prefs.enabled
+            ? (isCasual ? " is-tea" : " is-standby")
+            : ""
+      }`;
     }
     if (els.councilLivePhase) {
       if (live.active) {
-        const rTag = live.total_rounds ? `R${live.current_round || 1}/${live.total_rounds}` : "LIVE";
-        els.councilLivePhase.textContent = `${rTag} · ${live.phase || live.topic || "원탁 진행 중"}`;
+        if (isCasual) {
+          const rTag = live.total_rounds > 1 ? ` ${live.current_round || 1}/${live.total_rounds}` : "";
+          els.councilLivePhase.textContent = `티타임 · 일상 수다${rTag}`;
+        } else {
+          const rTag = live.total_rounds ? `R${live.current_round || 1}/${live.total_rounds}` : "LIVE";
+          els.councilLivePhase.textContent = `${rTag} · ${live.phase || live.topic || "원탁 진행 중"}`;
+        }
       } else if (prefs.enabled) {
         const rosterPreview = buildCouncilRoster(snap);
-        els.councilLivePhase.textContent = `COUNCIL STANDBY · ${rosterPreview.length}명 · ${prefs.rounds || 3}R`;
+        els.councilLivePhase.textContent = isCasual
+          ? `TEA TIME · 일상 수다 · ${rosterPreview.length}명 · ${prefs.rounds || 1}R`
+          : `COUNCIL STANDBY · ${rosterPreview.length}명 · ${prefs.rounds || 3}R`;
       } else if (live.has_detail) {
-        els.councilLivePhase.textContent = `최근 원탁 · ${live.topic || live.status || "완료"}`;
+        const prevTag = live.mode === "casual" ? "최근 티타임" : "최근 원탁";
+        els.councilLivePhase.textContent = `${prevTag} · ${live.topic || live.status || "완료"}`;
       }
+    }
+    if (els.btnCouncilEscalate) {
+      const showEscalate = Boolean((isCasual && isCouncilLounge) || live.escalate_suggested);
+      els.btnCouncilEscalate.classList.toggle("hidden", !showEscalate);
+      els.btnCouncilEscalate.textContent = live.escalate_suggested ? "원탁 전환 권장" : "원탁 전환";
     }
     if (els.btnCouncilSheet) {
       els.btnCouncilSheet.classList.toggle("hidden", !live.has_detail);
+      const sheetLabel = (live.mode === "casual" || (isCasual && !live.has_detail)) ? "수다 기록" : "발언록";
+      els.btnCouncilSheet.textContent = sheetLabel;
+      els.btnCouncilSheet.setAttribute("aria-label", `${sheetLabel} 열기`);
     }
 
     if (!isCouncilLounge) {
@@ -1072,10 +1209,18 @@
       if (els.btnCouncilUnpin) els.btnCouncilUnpin.classList.add("hidden");
       if (els.councilDock) els.councilDock.classList.add("hidden");
       if (els.councilSpeechBar) {
-        const summaryText = live.consensus_summary || live.topic || "와이드 2x2 멀티 라운지 (셀 클릭 시 스포트라이트 확대)";
+        const summaryText =
+          live.consensus_summary ||
+          live.topic ||
+          (isCasual
+            ? "와이드 2x2 티타임 뷰 (셀 클릭 시 스포트라이트 확대)"
+            : "와이드 2x2 멀티 라운지 (셀 클릭 시 스포트라이트 확대)");
         els.councilSpeechBar.classList.remove("hidden");
-        els.councilSpeechSpeaker.textContent = live.active ? "LIVE 2x2" : "LOUNGE 2x2";
+        els.councilSpeechSpeaker.textContent = live.active ? (isCasual ? "TEA 2x2" : "LIVE 2x2") : "STAGE 2x2";
         els.councilSpeechText.textContent = summaryText;
+        if (els.councilSpeechMore) {
+          els.councilSpeechMore.textContent = isCasual ? "기록 ↗" : "전문 ↗";
+        }
       }
       await syncQuadView(roster, snap);
       return;
@@ -1097,15 +1242,37 @@
       });
 
       if (els.councilSpeechBar) {
-        const line =
-          spotlight.latest_stance ||
-          (spotlight.latest_speech ? spotlight.latest_speech.replace(/\s+/g, " ").trim() : "") ||
-          live.consensus_summary ||
-          spotlight.specialty ||
-          "채팅창에 안건을 입력하면 선택된 페르소나 원탁이 자동 시작됩니다.";
+        const cleanSpeech = spotlight.latest_speech ? spotlight.latest_speech.replace(/\s+/g, " ").trim() : "";
+        const stLower = String(spotlight.state || "").toLowerCase();
+        const line = isCasual
+          ? (cleanSpeech ||
+              (stLower === "passed"
+                ? "말없이 표정으로 반응하고 있습니다."
+                : stLower === "listening"
+                  ? "대화를 경청하고 있습니다."
+                  : "가볍게 말을 건네면 선택된 페르소나들과 티타임 수다가 시작됩니다."))
+          : (spotlight.latest_stance ||
+              cleanSpeech ||
+              live.consensus_summary ||
+              spotlight.specialty ||
+              "채팅창에 안건을 입력하면 선택된 페르소나 원탁이 자동 시작됩니다.");
+        const speakerLabel =
+          isCasual && cleanSpeech && spotlight.reply_to
+            ? `${spotlight.display_name || spotlight.id} → ${formatReplyTargetLabel(spotlight.reply_to, roster)}`
+            : (spotlight.display_name || spotlight.id);
+        const hasQueuedNext = !isPinned && live.active && state.spotlightQueue.length > 0;
         els.councilSpeechBar.classList.remove("hidden");
-        els.councilSpeechSpeaker.textContent = spotlight.display_name || spotlight.id;
+        els.councilSpeechSpeaker.textContent = speakerLabel;
         els.councilSpeechText.textContent = line;
+        if (els.councilSpeechMore) {
+          els.councilSpeechMore.textContent = hasQueuedNext ? "다음 ›" : (isCasual ? "기록 ↗" : "전문 ↗");
+        }
+        els.councilSpeechBar.setAttribute(
+          "aria-label",
+          hasQueuedNext
+            ? "다음 말풍선으로 바로 넘기기"
+            : (isCasual ? "티타임 수다 기록 열기" : "발언 전문 및 합의안 열기")
+        );
       }
       renderCouncilDock(roster, spotlight.id, snap);
     }
@@ -1115,21 +1282,37 @@
     if (!els.councilSheetBody) return;
     els.councilSheetBody.textContent = "";
     const d = detail || {};
+    const isCasual = String(d.mode || "council") === "casual";
     const parts = Array.isArray(d.participants) ? d.participants : [];
-    const statusLabel = d.active ? `LIVE · R${d.current_round || 1}/${d.total_rounds || 3}` : (d.status || "IDLE").toUpperCase();
+    const statusLabel = d.active
+      ? (isCasual ? `LIVE · ${d.current_round || 1}/${d.total_rounds || 1}` : `LIVE · R${d.current_round || 1}/${d.total_rounds || 3}`)
+      : (d.status || "IDLE").toUpperCase();
     if (els.councilSheetEyebrow) {
       const backendTag = d.backend ? ` · ${String(d.backend).toUpperCase()}` : "";
-      els.councilSheetEyebrow.textContent = `PERSONA COUNCIL · ${statusLabel}${backendTag}`;
+      els.councilSheetEyebrow.textContent = `${isCasual ? "TEA TIME · 일상 수다" : "PERSONA COUNCIL"} · ${statusLabel}${backendTag}`;
     }
     if (els.councilSheetTitle) {
-      els.councilSheetTitle.textContent = d.phase || "원탁 발언록";
+      els.councilSheetTitle.textContent = d.phase || (isCasual ? "티타임 대화 기록" : "원탁 발언록");
     }
 
     if (d.topic) {
       const topicBox = document.createElement("div");
       topicBox.className = "sheet-topic-box";
-      topicBox.textContent = `안건: ${d.topic}`;
+      topicBox.textContent = `${isCasual ? "대화" : "안건"}: ${d.topic}`;
       els.councilSheetBody.append(topicBox);
+    }
+
+    if (isCasual && d.casual_metrics && typeof d.casual_metrics === "object") {
+      const m = d.casual_metrics;
+      const metricsBar = document.createElement("div");
+      metricsBar.className = "sheet-casual-metrics";
+      const rUsed = Number(m.resumed_count || 0);
+      const rTotal = rUsed + Number(m.fresh_count || 0);
+      const reuseTxt = rTotal > 0 ? ` · 세션 재사용 ${rUsed}/${rTotal}` : "";
+      metricsBar.textContent =
+        `발화 ${m.spoken_count || 0} · 표정 반응 ${m.passed_count || 0} · 경청 ${m.listening_count || 0} · ` +
+        `평균 ${m.avg_chars || 0}자 · 초과 ${m.over_limit_count || 0}건 · 평균 ${((m.avg_duration_ms || 0) / 1000).toFixed(1)}s${reuseTxt}`;
+      els.councilSheetBody.append(metricsBar);
     }
 
     if (d.consensus && typeof d.consensus === "object") {
@@ -1148,6 +1331,7 @@
       for (const [key, title] of [
         ["consensus_points", "핵심 합의"],
         ["recommended_next_steps", "실행 항목"],
+        ["open_tradeoffs", "남은 트레이드오프"],
         ["open_tensions", "잔여 쟁점"],
       ]) {
         const arr = Array.isArray(d.consensus[key]) ? d.consensus[key] : [];
@@ -1170,7 +1354,7 @@
     if (!parts.length) {
       const empty = document.createElement("p");
       empty.className = "field-hint";
-      empty.textContent = "아직 기록된 원탁 회의 발언이 없습니다.";
+      empty.textContent = isCasual ? "아직 기록된 티타임 대화가 없습니다." : "아직 기록된 원탁 회의 발언이 없습니다.";
       els.councilSheetBody.append(empty);
       return;
     }
@@ -1191,8 +1375,14 @@
 
       const nm = document.createElement("span");
       nm.className = "sheet-member-name";
-      const chairMark = p.id === d.chair_id ? " ★" : "";
+      const chairMark = !isCasual && p.id === d.chair_id ? " ★" : "";
       nm.textContent = `${p.display_name || p.id}${chairMark}`;
+      if (isCasual && p.reply_to && p.latest_speech) {
+        const rtag = document.createElement("span");
+        rtag.className = "sheet-reply-tag";
+        rtag.textContent = `→ ${formatReplyTargetLabel(p.reply_to, parts)}`;
+        nm.append(rtag);
+      }
 
       const meta = document.createElement("span");
       meta.className = "sheet-member-meta";
@@ -1202,7 +1392,7 @@
 
       head.append(nm, meta);
       const stBadge = formatMemberStateBadge(p, null);
-      if (stBadge.cls === "is-error" || stBadge.cls === "is-retrying") {
+      if (stBadge.cls === "is-error" || stBadge.cls === "is-retrying" || stBadge.cls === "is-passed" || stBadge.cls === "is-listening") {
         const pill = document.createElement("span");
         pill.className = `sheet-state-pill ${stBadge.cls}`;
         pill.textContent = stBadge.text;
@@ -1210,7 +1400,7 @@
       }
       card.append(head);
 
-      if (p.latest_stance) {
+      if (!isCasual && p.latest_stance) {
         const st = document.createElement("div");
         st.className = "sheet-member-stance";
         st.textContent = p.latest_stance;
@@ -1219,7 +1409,16 @@
 
       const speech = document.createElement("p");
       speech.className = "sheet-member-speech";
-      speech.textContent = p.latest_speech || "(발언 대기 중)";
+      const stLower = String(p.state || "").toLowerCase();
+      if (p.latest_speech) {
+        speech.textContent = p.latest_speech;
+      } else if (stLower === "passed") {
+        speech.textContent = `말없이 표정(${p.mood || "default"})으로 반응했습니다.`;
+      } else if (stLower === "listening") {
+        speech.textContent = "다른 멤버의 이야기를 경청했습니다.";
+      } else {
+        speech.textContent = "(발언 대기 중)";
+      }
       card.append(speech);
 
       els.councilSheetBody.append(card);
@@ -1539,6 +1738,15 @@
     if (els.btnLogout) els.btnLogout.classList.toggle("hidden", !remoteMode);
     const canNewChat = Boolean(rt.conversations_available) && (!remoteMode || rt.remote_allow_new_chat !== false);
     if (els.btnNewChat) els.btnNewChat.classList.toggle("hidden", !canNewChat);
+    const hubMeta = rt.local_hub || {};
+    const qPending = Math.max(0, Number(hubMeta.quarantine_pending || 0));
+    if (els.hubQBadge) {
+      els.hubQBadge.textContent = String(qPending);
+      els.hubQBadge.classList.toggle("hidden", qPending === 0);
+    }
+    if (els.btnHubDialog) {
+      els.btnHubDialog.classList.toggle("has-pending", qPending > 0);
+    }
   }
 
   function populateModelSelect(models, preferredId) {
@@ -1830,19 +2038,75 @@
     state.isWidePanel = els.panelRoot.clientWidth >= WIDE_PANEL_MIN_PX;
   }
 
+  // Progressive enhancement roving-tabindex fallback for `focusgroup="toolbar wrap"` (modern-web-guidance)
+  if (els.councilToolbar && !("focusGroup" in HTMLElement.prototype)) {
+    const toolbarItems = Array.from(els.councilToolbar.querySelectorAll("button"));
+    if (toolbarItems.length > 0) {
+      toolbarItems.forEach((b, i) => {
+        b.tabIndex = i === 0 ? 0 : -1;
+      });
+      els.councilToolbar.addEventListener("focusin", ({ target }) => {
+        if (toolbarItems.includes(target)) {
+          toolbarItems.forEach((b) => {
+            b.tabIndex = b === target ? 0 : -1;
+          });
+        }
+      });
+      els.councilToolbar.addEventListener("keydown", (e) => {
+        const idx = toolbarItems.indexOf(document.activeElement);
+        if (idx < 0) return;
+        const rtl = getComputedStyle(els.councilToolbar).direction === "rtl";
+        let nextIdx = -1;
+        if (e.key === "ArrowRight") {
+          nextIdx = (idx + (rtl ? -1 : 1) + toolbarItems.length) % toolbarItems.length;
+        } else if (e.key === "ArrowLeft") {
+          nextIdx = (idx + (rtl ? 1 : -1) + toolbarItems.length) % toolbarItems.length;
+        } else if (e.key === "Home") {
+          nextIdx = 0;
+        } else if (e.key === "End") {
+          nextIdx = toolbarItems.length - 1;
+        }
+        if (nextIdx >= 0) {
+          e.preventDefault();
+          toolbarItems.forEach((b, i) => {
+            b.tabIndex = i === nextIdx ? 0 : -1;
+          });
+          toolbarItems[nextIdx].focus();
+        }
+      });
+    }
+  }
+
   // Council remote & lounge event bindings
   if (els.councilToggle) {
     els.councilToggle.addEventListener("change", () => {
       saveCouncilPrefs({ enabled: Boolean(els.councilToggle.checked) });
     });
   }
+  if (els.councilModeGroup) {
+    for (const btn of els.councilModeGroup.querySelectorAll(".mode-btn")) {
+      btn.addEventListener("click", () => {
+        if (btn.getAttribute("aria-disabled") === "true") return;
+        const nextMode = btn.dataset.mode === "casual" ? "casual" : "council";
+        const curPrefs = getCouncilInfo(state.snap).prefs;
+        if (curPrefs.mode === nextMode) return;
+        saveCouncilPrefs({ mode: nextMode });
+      });
+    }
+  }
   if (els.councilRoundsGroup) {
     for (const btn of els.councilRoundsGroup.querySelectorAll(".round-btn")) {
       btn.addEventListener("click", () => {
+        if (btn.getAttribute("aria-disabled") === "true") return;
         const rounds = Number(btn.dataset.rounds || 3);
         saveCouncilPrefs({ rounds });
       });
     }
+  }
+  if (els.btnCouncilEscalate) {
+    els.btnCouncilEscalate.addEventListener("click", () => {
+      saveCouncilPrefs({ mode: "council", enabled: true });
+    });
   }
   if (els.btnCouncilUnpin) {
     els.btnCouncilUnpin.addEventListener("click", () => {
@@ -1864,7 +2128,16 @@
     els.btnCouncilSheet.addEventListener("click", () => openCouncilSheet());
   }
   if (els.councilSpeechBar) {
-    els.councilSpeechBar.addEventListener("click", () => openCouncilSheet());
+    els.councilSpeechBar.addEventListener("click", () => {
+      const { live } = getCouncilInfo(state.snap);
+      if (!state.councilPinId && live.active && state.spotlightQueue.length > 0) {
+        state.lastAutoSpotlightAt = 0;
+        clearTimeout(state.spotlightCooldownTimer);
+        if (state.snap) syncStageAndCouncil(state.snap);
+        return;
+      }
+      openCouncilSheet();
+    });
   }
   if (els.btnCouncilSheetClose) {
     els.btnCouncilSheetClose.addEventListener("click", () => {
@@ -2103,6 +2376,260 @@
         }
       }
     });
+  }
+
+  // ── Local HTTP Hub Pairing & OOC Quarantine Dialog ──────────────────
+  let cachedHubToken = "";
+
+  async function copyTextToClipboard(text, label) {
+    const val = String(text || "");
+    if (!val) {
+      showToast(`${label} 값이 비어 있습니다.`);
+      return;
+    }
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(val);
+        showToast(`${label} 복사 완료`);
+        return;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = val;
+      ta.setAttribute("readonly", "");
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.append(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      showToast(ok ? `${label} 복사 완료` : `${label} 복사 실패`);
+    } catch {
+      showToast(`${label} 복사 실패`);
+    }
+  }
+
+  function renderHubQuarantineList(items) {
+    if (!els.hubQuarantineList) return;
+    els.hubQuarantineList.textContent = "";
+    const list = Array.isArray(items) ? items : [];
+    if (els.hubQuarantineCount) {
+      els.hubQuarantineCount.textContent = `${list.length}건`;
+    }
+    if (!list.length) {
+      const empty = document.createElement("p");
+      empty.className = "field-hint";
+      empty.textContent = "대기 중인 격리 항목이 없습니다.";
+      els.hubQuarantineList.append(empty);
+      return;
+    }
+
+    const personas = (state.snap && Array.isArray(state.snap.personas) ? state.snap.personas : []) || [];
+    for (const item of list) {
+      const card = document.createElement("div");
+      card.className = "hub-quarantine-card";
+
+      const meta = document.createElement("div");
+      meta.className = "hub-q-meta";
+      const left = document.createElement("span");
+      left.textContent = `#${item.id} · ${item.source_app || "risuai"} · turn ${item.turn_index ?? 0}`;
+      const reason = document.createElement("span");
+      reason.className = "hub-q-reason";
+      reason.textContent = item.reason || "ambiguous_parse";
+      meta.append(left, reason);
+
+      const ta = document.createElement("textarea");
+      ta.className = "volt-input volt-textarea";
+      ta.rows = 3;
+      ta.value = item.raw_text || "";
+      ta.setAttribute("aria-label", `격리 항목 ${item.id} 편집`);
+
+      const actions = document.createElement("div");
+      actions.className = "hub-q-actions";
+
+      const sel = document.createElement("select");
+      sel.className = "volt-input volt-select";
+      sel.setAttribute("aria-label", `격리 항목 ${item.id} 대상 동료 선택`);
+      for (const p of personas) {
+        const opt = document.createElement("option");
+        opt.value = p.id;
+        opt.textContent = `${p.display_name || p.id} (${p.id})`;
+        sel.append(opt);
+      }
+      if (item.ooc_companion_id) {
+        sel.value = item.ooc_companion_id;
+      }
+
+      const btns = document.createElement("div");
+      btns.className = "hub-q-btns";
+      const btnApprove = document.createElement("button");
+      btnApprove.type = "button";
+      btnApprove.className = "btn primary";
+      btnApprove.textContent = "기억으로 승인";
+      const btnDiscard = document.createElement("button");
+      btnDiscard.type = "button";
+      btnDiscard.className = "btn danger";
+      btnDiscard.textContent = "폐기";
+
+      const runResolve = async (action) => {
+        btnApprove.disabled = true;
+        btnDiscard.disabled = true;
+        try {
+          const res = await sidecarFetch("/api/hub/quarantine/resolve", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              id: item.id,
+              action,
+              edited_text: action === "approve" ? ta.value : undefined,
+              companion_id: action === "approve" ? sel.value : undefined,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok || !data.ok) {
+            throw new Error(data.error || `HTTP ${res.status}`);
+          }
+          showToast(action === "approve" ? `격리 항목 #${item.id} 기억 승인 완료` : `격리 항목 #${item.id} 폐기 완료`);
+          await refreshHubStatus();
+          state.etag = "";
+          poll({ force: true });
+        } catch (err) {
+          showToast(`격리 처리 실패: ${err.message}`);
+          btnApprove.disabled = false;
+          btnDiscard.disabled = false;
+        }
+      };
+
+      btnApprove.addEventListener("click", () => runResolve("approve"));
+      btnDiscard.addEventListener("click", () => runResolve("discard"));
+      btns.append(btnApprove, btnDiscard);
+      actions.append(sel, btns);
+      card.append(meta, ta, actions);
+      els.hubQuarantineList.append(card);
+    }
+  }
+
+  async function refreshHubStatus() {
+    try {
+      const res = await sidecarFetch("/api/hub/status", { method: "GET" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      if (els.hubUrlInput) els.hubUrlInput.value = data.base_url || "http://127.0.0.1:8765";
+      if (els.hubStatusPill) {
+        els.hubStatusPill.textContent = data.remote ? "REMOTE · MASKED" : `V1 · ${data.quarantine_pending || 0} PENDING`;
+      }
+      if (els.hubAdguardHint && data.adguard_hint) {
+        els.hubAdguardHint.textContent = data.adguard_hint;
+      }
+      cachedHubToken = typeof data.token === "string" ? data.token : "";
+      if (els.hubTokenInput) {
+        if (cachedHubToken) {
+          els.hubTokenInput.value = cachedHubToken;
+          els.hubTokenInput.type = "password";
+        } else {
+          els.hubTokenInput.value = data.token_masked || "(원격 모드에서는 마스킹됨)";
+          els.hubTokenInput.type = "text";
+        }
+      }
+      if (els.btnHubToggleToken) {
+        els.btnHubToggleToken.disabled = !cachedHubToken;
+        els.btnHubToggleToken.setAttribute("aria-pressed", "false");
+        els.btnHubToggleToken.textContent = "표시";
+      }
+      if (els.btnHubCopyToken) els.btnHubCopyToken.disabled = !cachedHubToken;
+      if (els.btnHubRotateToken) els.btnHubRotateToken.disabled = Boolean(data.remote);
+      renderHubQuarantineList(data.quarantine_items);
+    } catch (err) {
+      if (els.hubStatusPill) els.hubStatusPill.textContent = "ERROR";
+      showToast(`허브 상태 조회 실패: ${err.message}`);
+    }
+  }
+
+  async function openHubDialog() {
+    if (!els.hubDialog) return;
+    if (typeof els.hubDialog.showModal === "function") {
+      if (!els.hubDialog.open) els.hubDialog.showModal();
+    } else {
+      els.hubDialog.setAttribute("open", "");
+    }
+    await refreshHubStatus();
+  }
+
+  if (els.btnHubDialog) {
+    els.btnHubDialog.addEventListener("click", () => openHubDialog());
+  }
+  if (els.btnHubClose) {
+    els.btnHubClose.addEventListener("click", () => {
+      if (els.hubDialog && els.hubDialog.open) els.hubDialog.close();
+    });
+  }
+  if (els.hubDialog) {
+    els.hubDialog.addEventListener("close", () => {
+      els.hubDialog.returnValue = "";
+    });
+  }
+  if (els.btnHubCopyUrl) {
+    els.btnHubCopyUrl.addEventListener("click", () => {
+      copyTextToClipboard(els.hubUrlInput ? els.hubUrlInput.value : "", "허브 주소");
+    });
+  }
+  if (els.btnHubCopyToken) {
+    els.btnHubCopyToken.addEventListener("click", () => {
+      copyTextToClipboard(cachedHubToken, "Bearer 토큰");
+    });
+  }
+  if (els.btnHubToggleToken) {
+    els.btnHubToggleToken.addEventListener("click", () => {
+      if (!els.hubTokenInput || !cachedHubToken) return;
+      const showing = els.hubTokenInput.type === "text";
+      els.hubTokenInput.type = showing ? "password" : "text";
+      els.btnHubToggleToken.setAttribute("aria-pressed", String(!showing));
+      els.btnHubToggleToken.textContent = showing ? "표시" : "숨김";
+    });
+  }
+  if (els.btnHubRotateToken) {
+    els.btnHubRotateToken.addEventListener("click", async () => {
+      els.btnHubRotateToken.disabled = true;
+      try {
+        const res = await sidecarFetch("/api/hub/token/rotate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          throw new Error(data.error || `HTTP ${res.status}`);
+        }
+        showToast("새 Bearer 토큰을 발급했습니다. 연동된 플러그인에도 새 토큰을 붙여넣으십시오.");
+        await refreshHubStatus();
+      } catch (err) {
+        showToast(`토큰 재발급 실패: ${err.message}`);
+      } finally {
+        els.btnHubRotateToken.disabled = false;
+      }
+    });
+  }
+
+  // Fallback light-dismiss for browsers lacking native `<dialog closedby="any">` (modern-web-guidance)
+  if (typeof HTMLDialogElement !== "undefined" && !("closedBy" in HTMLDialogElement.prototype)) {
+    const isOutsideDialog = (evt, dlg) => {
+      const r = dlg.getBoundingClientRect();
+      return evt.clientX < r.left || evt.clientX > r.right || evt.clientY < r.top || evt.clientY > r.bottom;
+    };
+    for (const dlg of document.querySelectorAll('dialog[closedby="any"]')) {
+      let pressedOutside = false;
+      dlg.addEventListener("pointerdown", (evt) => {
+        pressedOutside = isOutsideDialog(evt, dlg);
+      });
+      dlg.addEventListener("pointerup", (evt) => {
+        if (pressedOutside && isOutsideDialog(evt, dlg) && dlg.open) {
+          dlg.close();
+        }
+      });
+    }
   }
 
   document.addEventListener("visibilitychange", () => {
