@@ -843,6 +843,111 @@ class TestLocalHubAndSyncLedger(unittest.TestCase):
             mgr1.stop()
             mgr2.stop()
 
+    def test_pna_preflight_cors_and_concurrent_multitab_commit_race(self) -> None:
+        state = SidecarState(
+            personas_dir=self.personas_dir,
+            db_path=self.db_path,
+            addons_dir=self.empty_addons_dir,
+            host_provider=NullStageHostProvider(),
+        )
+        srv, _ = create_server(host="127.0.0.1", port=0, state=state, gateway_mode="sidecar")
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        th.start()
+        try:
+            tok = state.hub_auth.get_token()
+
+            # 1. Chromium/Edge PNA preflight from allowed local origin -> 204 + PNA header
+            st_pna, hdrs_pna, _ = _http_call(
+                port,
+                "OPTIONS",
+                "/api/v1/palace/context",
+                headers={
+                    "Host": f"127.0.0.1:{port}",
+                    "Origin": "http://localhost:6001",
+                    "Access-Control-Request-Private-Network": "true",
+                },
+            )
+            self.assertEqual(st_pna, 204)
+            self.assertEqual(hdrs_pna.get("access-control-allow-origin"), "http://localhost:6001")
+            self.assertEqual(hdrs_pna.get("access-control-allow-private-network"), "true")
+
+            # 2. Normal OPTIONS without PNA header -> omits PNA header
+            st_norm, hdrs_norm, _ = _http_call(
+                port,
+                "OPTIONS",
+                "/api/v1/palace/context",
+                headers={
+                    "Host": f"127.0.0.1:{port}",
+                    "Origin": "http://localhost:6001",
+                },
+            )
+            self.assertEqual(st_norm, 204)
+            self.assertNotIn("access-control-allow-private-network", hdrs_norm)
+
+            # 3. Foreign origin with PNA header -> strictly rejected 403 without PNA grant
+            st_evil, hdrs_evil, _ = _http_call(
+                port,
+                "OPTIONS",
+                "/api/v1/palace/context",
+                headers={
+                    "Host": f"127.0.0.1:{port}",
+                    "Origin": "https://evil.example.com",
+                    "Access-Control-Request-Private-Network": "true",
+                },
+            )
+            self.assertEqual(st_evil, 403)
+            self.assertNotIn("access-control-allow-private-network", hdrs_evil)
+
+            # 4. 8 concurrent threads firing identical turn/commit simultaneously (multi-tab / swipe burst)
+            n_threads = 8
+            barrier = threading.Barrier(n_threads)
+            outcomes = []
+            lock = threading.Lock()
+
+            def _worker() -> None:
+                barrier.wait()
+                st, _, body = _http_call(
+                    port,
+                    "POST",
+                    "/api/v1/palace/turn/commit",
+                    body={
+                        "source_app": "risuai",
+                        "chat_id": "race-chat-1",
+                        "turn_index": 1,
+                        "msg_uid": "race-m1",
+                        "origin_mode": "pure_ooc",
+                        "ooc_companion_id": "angela",
+                        "raw_text": "동시 다중 탭 연타 테스트 문장입니다.",
+                    },
+                    headers={
+                        "Host": f"127.0.0.1:{port}",
+                        "X-Loci-Hub-Token": tok,
+                    },
+                )
+                with lock:
+                    outcomes.append((st, body))
+
+            workers = [threading.Thread(target=_worker) for _ in range(n_threads)]
+            for w in workers:
+                w.start()
+            for w in workers:
+                w.join(timeout=15)
+
+            self.assertEqual(len(outcomes), n_threads)
+            statuses = [st for st, _ in outcomes]
+            actions = [body.get("action") for _, body in outcomes]
+            self.assertTrue(all(st == 200 for st in statuses), f"Unexpected statuses: {outcomes}")
+            self.assertEqual(actions.count("committed"), 1, f"Expected exactly 1 commit, got: {actions}")
+            self.assertEqual(actions.count("noop"), n_threads - 1, f"Expected {n_threads - 1} noops, got: {actions}")
+
+            with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
+                hits = palace.recall(query="동시 다중 탭 연타 테스트", persona="angela", limit=10)
+                self.assertEqual(len(hits), 1)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

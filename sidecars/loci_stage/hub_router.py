@@ -40,9 +40,13 @@ def _header_get(headers: Mapping[str, str], name: str) -> str:
     return ""
 
 
-def _build_hub_cors_headers(echo_origin: str) -> List[Tuple[str, str]]:
+def _build_hub_cors_headers(
+    echo_origin: str,
+    *,
+    allow_private_network: bool = False,
+) -> List[Tuple[str, str]]:
     out: List[Tuple[str, str]] = [
-        ("Vary", "Origin"),
+        ("Vary", "Origin, Access-Control-Request-Private-Network"),
         ("X-Loci-Hub-Version", HUB_API_VERSION),
     ]
     if echo_origin:
@@ -54,6 +58,8 @@ def _build_hub_cors_headers(echo_origin: str) -> List[Tuple[str, str]]:
                 ("Access-Control-Max-Age", "300"),
             ]
         )
+        if allow_private_network:
+            out.append(("Access-Control-Allow-Private-Network", "true"))
     return out
 
 
@@ -282,7 +288,12 @@ class HubRouter:
             alt_token_header=_header_get(headers, "X-Loci-Hub-Token"),
             require_token=require_token,
         )
-        extra_headers = _build_hub_cors_headers(str(check.get("echo_origin") or ""))
+        pna_requested = _header_get(headers, "Access-Control-Request-Private-Network").lower() == "true"
+        allow_pna = bool(check.get("ok") and check.get("echo_origin") and pna_requested)
+        extra_headers = _build_hub_cors_headers(
+            str(check.get("echo_origin") or ""),
+            allow_private_network=allow_pna,
+        )
         return check, extra_headers
 
     def handle_options(
@@ -351,13 +362,6 @@ class HubRouter:
                 )
 
             if pathname == "/api/v1/personas":
-                check, extra_headers = self._validate(headers, require_token=True)
-                if not check["ok"]:
-                    return (
-                        int(check["status"]),
-                        {"ok": False, "error": check["error"], "diagnostics": check["diagnostics"]},
-                        extra_headers,
-                    )
                 store = self._open_store()
                 all_p = store.list_all()
                 cfg = store.load_config()

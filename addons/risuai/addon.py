@@ -116,6 +116,7 @@ class RisuAiAddon(AddonPlugin):
         _ensure_root_on_path()
         from addons.risuai.module_builder import export_loci_module_charx
         from addons.risuai.plugin_builder import DEFAULT_HUB_URL, export_loci_plugin_js
+        from addons.risuai.version import RISUAI_BUNDLE_VERSION
 
         raw_dir = str(addon_cfg.get("export_dir") or "").strip()
         if not raw_dir:
@@ -148,6 +149,7 @@ class RisuAiAddon(AddonPlugin):
             "target": self.id,
             "ok": True,
             "architecture": "plugin_module_only",
+            "bundle_version": RISUAI_BUNDLE_VERSION,
             "export_dir": str(export_root),
             "hub_url": hub_url,
             "cards": [],

@@ -39,6 +39,7 @@ from addons.risuai.module_builder import (
     decode_risum_bytes,
 )
 from addons.risuai.plugin_builder import PLUGIN_VERSION
+from addons.risuai.version import RISUAI_BUNDLE_VERSION
 from loci import (
     AddonPlugin,
     DEFAULT_ADDONS_DIR,
@@ -127,6 +128,11 @@ class TestRisuAiPocketRisuAddon(unittest.TestCase):
         )
         self.assertTrue(res["ok"])
         self.assertEqual(res["architecture"], "plugin_module_only")
+        self.assertEqual(res["bundle_version"], RISUAI_BUNDLE_VERSION)
+        self.assertEqual(MODULE_VERSION, RISUAI_BUNDLE_VERSION)
+        self.assertEqual(PLUGIN_VERSION, RISUAI_BUNDLE_VERSION)
+        self.assertEqual(res["module"]["version"], RISUAI_BUNDLE_VERSION)
+        self.assertEqual(res["plugin"]["version"], RISUAI_BUNDLE_VERSION)
         self.assertEqual(res["cards"], [])
         self.assertFalse((self.export_dir / "cards").exists())
         self.assertEqual(sorted(x["id"] for x in res["synced"]), ["angela", "helena"])
@@ -504,7 +510,33 @@ async function main() {{
   curChat.message.push({{ role: "char", chatId: "p1", data: "주인님, 단둘이 부르시다니 무슨 용건이십니까?" }});
   const instantPure = await rt.commitCurrentTurnNow();
 
-  // 7. 9-cell safety matrix: offline hub & missing token must NEVER throw or block
+  // 7. Offline 3-turn reconnect backfill + concurrent same-chat serialization guard
+  //    While Hub is offline, user plays 3 turns in rp_guest: Turn A (plain RP, no tag -> must NOT contaminate),
+  //    Turn B & Turn C (explicit <loci_ooc companion="angela">). On reconnect, B & C backfill cleanly!
+  toggleOocMode = "1";
+  toggleCompanion = "1"; // pinned angela
+  curChat = {{
+    id: "chat-backfill-1",
+    message: [
+      {{ role: "user", data: "오프라인 1" }},
+      {{ role: "char", chatId: "bf1", data: "고블린야영지 태그 없는 일반 RP 문장입니다." }},
+      {{ role: "user", data: "오프라인 2" }},
+      {{ role: "char", chatId: "bf2", data: '성문을 열었다.\\n<loci_ooc companion="angela">청동성문돌파 에피소드입니다.</loci_ooc>' }},
+      {{ role: "user", data: "오프라인 3" }},
+      {{ role: "char", chatId: "bf3", data: '보스를 쓰러뜨렸다.\\n<loci_ooc companion="angela">암흑와이번토벌 에피소드입니다.</loci_ooc>' }},
+      {{ role: "user", data: "허브 다시 켜졌네!" }},
+    ],
+  }};
+  args.hub_url = {json.dumps(hub_url)};
+  args.hub_token = {json.dumps(hub_token)};
+  // Fire two overlapping calls simultaneously on the same chat to verify in-flight chat serialization
+  const [bfOut1, bfOut2] = await Promise.all([
+    rt.handleBeforeRequest(presetMsgsWithWrapper.map((m) => ({{ ...m }})), "model"),
+    rt.handleBeforeRequest(presetMsgsWithWrapper.map((m) => ({{ ...m }})), "model"),
+  ]);
+  const backfillBurstOk = Array.isArray(bfOut1) && Array.isArray(bfOut2);
+
+  // 8. 9-cell safety matrix: offline hub & missing token must NEVER throw or block
   const matrixResults = {{}};
   for (const [mLabel, oocIdx] of [["rp_off", "0"], ["rp_guest", "1"], ["pure_ooc", "2"]]) {{
     toggleOocMode = oocIdx;
@@ -539,6 +571,7 @@ async function main() {{
     pureOocTailIsMem:
       pureOocReq.length > 0 && pureOocReq[pureOocReq.length - 1].content.startsWith("<loci:memory>"),
     instantPureOk: Boolean(instantPure && instantPure.ok),
+    backfillBurstOk,
     matrixResults,
   }}));
 }}
@@ -573,6 +606,7 @@ main().catch((e) => {{ console.error(e); process.exit(1); }});
             self.assertIn("Pure OOC Direct Conversation Mode | companion=angela", pure_mem)
             self.assertIn("격식 있는 메이드식 존댓말", pure_mem)
             self.assertTrue(res["instantPureOk"])
+            self.assertTrue(res["backfillBurstOk"])
 
             # Verify 9-cell safety matrix invariants
             mres = res["matrixResults"]
@@ -610,7 +644,20 @@ main().catch((e) => {{ console.error(e); process.exit(1); }});
                 self.assertEqual(q_items[0]["ooc_companion_id"], "helena")
                 self.assertEqual(q_items[0]["origin_mode"], "rp_guest")
 
-            # 5. Live mood synced for Angela via output listener
+                # 5. Offline 3-turn reconnect backfill recovered tagged Turn B & C (zero duplicates)
+                #    while safely skipping untagged Turn A (zero RP contamination)
+                bf2 = palace.recall(query="청동성문돌파", persona="angela", limit=5)
+                bf3 = palace.recall(query="암흑와이번토벌", persona="angela", limit=5)
+                bf1_contam = palace.recall(query="고블린야영지", persona="angela", limit=5)
+                self.assertEqual(len(bf2), 1)
+                self.assertEqual(len(bf3), 1)
+                self.assertEqual(bf1_contam, [])
+                bf_ledger_rows = palace.storage.conn.execute(
+                    "SELECT COUNT(*) FROM sync_ledger WHERE chat_id = 'chat-backfill-1'"
+                ).fetchone()[0]
+                self.assertEqual(bf_ledger_rows, 2)
+
+            # 6. Live mood synced for Angela via output listener
             self.assertEqual(state.moods.get_mood("angela")["mood"], "smug")
         finally:
             srv.shutdown()

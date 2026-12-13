@@ -27,9 +27,11 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from loci.registry import PersonaStore, slugify_persona_id
 
+from .version import RISUAI_BUNDLE_VERSION
+
 MODULE_NAMESPACE = "method_of_loci"
 MODULE_NAME = "Method of Loci"
-MODULE_VERSION = "2.0.0"
+MODULE_VERSION = RISUAI_BUNDLE_VERSION
 
 # Toggle keys exposed via RisuAI `toggle_<key>` global variables
 TOGGLE_MEMORY_ENABLED = "loci_memory_enabled"
@@ -359,6 +361,7 @@ def export_loci_module_charx(
     return {
         "ok": True,
         "namespace": MODULE_NAMESPACE,
+        "version": MODULE_VERSION,
         "path": str(out_path),
         "risum_path": written_risum_path,
         "embedded_module_risum": risum_bytes is not None,

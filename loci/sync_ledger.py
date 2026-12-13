@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sqlite3
 import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -326,47 +327,48 @@ class SyncLedgerService:
         raw_text: str,
         raw_hash: str,
     ) -> Tuple[int, bool]:
-        """Inserts a quarantined OOC turn if not already pending with the same raw hash."""
-        existing = self.palace.storage.conn.execute(
-            """
-            SELECT id FROM ooc_quarantine
-            WHERE source_app = ? AND chat_id = ? AND turn_index = ? AND raw_hash = ? AND status = 'pending'
-            LIMIT 1
-            """,
-            (source_app, chat_id, turn_index, raw_hash),
-        ).fetchone()
-        if existing:
-            return int(existing["id"]), False
-
-        blob, raw_bytes = compress_text(raw_text)
-        ts = now_iso()
-        with self.palace.storage.write_tx() as conn:
-            cur = conn.execute(
+        """Inserts a quarantined OOC turn atomically if not already pending with the same raw hash."""
+        with self.palace.storage._write_lock:
+            existing = self.palace.storage.conn.execute(
                 """
-                INSERT INTO ooc_quarantine(
-                  source_app, chat_id, turn_index, msg_uid, speaker_char_id,
-                  ooc_companion_id, origin_mode, reason, raw_hash,
-                  raw_text_compressed, raw_bytes, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                SELECT id FROM ooc_quarantine
+                WHERE source_app = ? AND chat_id = ? AND turn_index = ? AND raw_hash = ? AND status = 'pending'
+                LIMIT 1
                 """,
-                (
-                    source_app,
-                    chat_id,
-                    turn_index,
-                    msg_uid,
-                    speaker_char_id,
-                    ooc_companion_id,
-                    origin_mode,
-                    reason,
-                    raw_hash,
-                    blob,
-                    raw_bytes,
-                    ts,
-                    ts,
-                ),
-            )
-            qid = int(cur.lastrowid)
-        return qid, True
+                (source_app, chat_id, turn_index, raw_hash),
+            ).fetchone()
+            if existing:
+                return int(existing["id"]), False
+
+            blob, raw_bytes = compress_text(raw_text)
+            ts = now_iso()
+            with self.palace.storage.write_tx() as conn:
+                cur = conn.execute(
+                    """
+                    INSERT INTO ooc_quarantine(
+                      source_app, chat_id, turn_index, msg_uid, speaker_char_id,
+                      ooc_companion_id, origin_mode, reason, raw_hash,
+                      raw_text_compressed, raw_bytes, status, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                    """,
+                    (
+                        source_app,
+                        chat_id,
+                        turn_index,
+                        msg_uid,
+                        speaker_char_id,
+                        ooc_companion_id,
+                        origin_mode,
+                        reason,
+                        raw_hash,
+                        blob,
+                        raw_bytes,
+                        ts,
+                        ts,
+                    ),
+                )
+                qid = int(cur.lastrowid)
+            return qid, True
 
     def _commit_segment(
         self,
@@ -410,165 +412,186 @@ class SyncLedgerService:
             segment_index=segment_index,
         )
 
-        # 1. Existing identity -> noop if unchanged hash, supersede if edited
-        existing = self.palace.storage.conn.execute(
-            """
-            SELECT id, pre_display_raw_hash, drawer_id, parse_status
-            FROM sync_ledger WHERE identity_key = ?
-            """,
-            (ident,),
-        ).fetchone()
-        if existing is not None:
-            if (
-                str(existing["pre_display_raw_hash"]) == pre_display_raw_hash
-                and str(existing["parse_status"]) != "deleted"
-            ):
+        # Serialize check + drawer write + ledger insert across threads in this process
+        # to eliminate duplicate-drawer races under multi-tab or rapid swipe/reroll bursts.
+        with self.palace.storage._write_lock:
+            # 1. Existing identity -> noop if unchanged hash, supersede if edited
+            existing = self.palace.storage.conn.execute(
+                """
+                SELECT id, pre_display_raw_hash, drawer_id, parse_status
+                FROM sync_ledger WHERE identity_key = ?
+                """,
+                (ident,),
+            ).fetchone()
+            if existing is not None:
+                if (
+                    str(existing["pre_display_raw_hash"]) == pre_display_raw_hash
+                    and str(existing["parse_status"]) != "deleted"
+                ):
+                    return {
+                        "action": "noop",
+                        "segment_index": segment_index,
+                        "identity_key": ident,
+                        "lineage_hash": lineage,
+                        "drawer_id": existing["drawer_id"],
+                        "scope": target_scope,
+                        "wing": wing,
+                        "room": room,
+                    }
+                # Content changed (edited turn) -> supersede existing drawer in place
+                old_drawer_id = existing["drawer_id"]
+                if old_drawer_id is not None:
+                    sup = self.palace.supersede(
+                        old_id=int(old_drawer_id),
+                        persona=ooc_companion_id if target_scope.startswith("persona:") else None,
+                        title=title,
+                        body=body,
+                        tags=tags,
+                        author=author,
+                        source_app=source_app,
+                        allow_cross_scope=target_scope.startswith("app:"),
+                    )
+                    new_drawer_id = int(sup["new_id"])
+                else:
+                    created = self.palace.remember(
+                        scope=target_scope,
+                        wing=wing,
+                        room=room,
+                        hall="episode",
+                        title=title,
+                        body=body,
+                        author=author,
+                        source_app=source_app,
+                        tags=tags,
+                        importance=3,
+                        dedupe=False,
+                    )
+                    new_drawer_id = int(created["id"])
+
+                ts = now_iso()
+                with self.palace.storage.write_tx() as conn:
+                    conn.execute(
+                        """
+                        UPDATE sync_ledger
+                        SET pre_display_raw_hash = ?, parent_raw_hash = ?, lineage_hash = ?,
+                            parse_status = ?, drawer_id = ?, updated_at = ?
+                        WHERE id = ?
+                        """,
+                        (pre_display_raw_hash, parent_raw_hash, lineage, parse_status, new_drawer_id, ts, int(existing["id"])),
+                    )
+                return {
+                    "action": "superseded",
+                    "segment_index": segment_index,
+                    "identity_key": ident,
+                    "lineage_hash": lineage,
+                    "old_drawer_id": old_drawer_id,
+                    "drawer_id": new_drawer_id,
+                    "scope": target_scope,
+                    "wing": wing,
+                    "room": room,
+                }
+
+            # 2. New identity but matching ancestor lineage_hash -> cloned/forked chat dedupe
+            dup_lineage = self.palace.storage.conn.execute(
+                """
+                SELECT id, chat_id, drawer_id
+                FROM sync_ledger
+                WHERE source_app = ? AND lineage_hash = ? AND parse_status IN ('ok', 'fallback_full')
+                LIMIT 1
+                """,
+                (source_app, lineage),
+            ).fetchone()
+            if dup_lineage is not None:
+                return {
+                    "action": "deduped_lineage",
+                    "segment_index": segment_index,
+                    "identity_key": ident,
+                    "lineage_hash": lineage,
+                    "drawer_id": dup_lineage["drawer_id"],
+                    "origin_chat_id": dup_lineage["chat_id"],
+                    "scope": target_scope,
+                    "wing": wing,
+                    "room": room,
+                }
+
+            # 3. Fresh commit into Memory Palace + sync_ledger (with cross-process race cleanup)
+            created = self.palace.remember(
+                scope=target_scope,
+                wing=wing,
+                room=room,
+                hall="episode",
+                title=title,
+                body=body,
+                author=author,
+                source_app=source_app,
+                tags=tags,
+                importance=3,
+                dedupe=False,
+            )
+            drawer_id = int(created["id"])
+            ts = now_iso()
+            try:
+                with self.palace.storage.write_tx() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO sync_ledger(
+                          source_app, chat_id, msg_uid, turn_index, speaker_char_id,
+                          origin_mode, ooc_companion_id, segment_index, identity_key,
+                          pre_display_raw_hash, parent_raw_hash, lineage_hash,
+                          target_scope, wing, room, parse_status, drawer_id,
+                          created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            source_app,
+                            chat_id,
+                            msg_uid,
+                            turn_index,
+                            speaker_char_id,
+                            origin_mode,
+                            ooc_companion_id,
+                            segment_index,
+                            ident,
+                            pre_display_raw_hash,
+                            parent_raw_hash,
+                            lineage,
+                            target_scope,
+                            wing,
+                            room,
+                            parse_status,
+                            drawer_id,
+                            ts,
+                            ts,
+                        ),
+                    )
+            except sqlite3.IntegrityError:
+                # Another OS process won the race for the exact same identity_key: delete orphan drawer & converge
+                self.palace.archive(drawer_id, hard_delete=True, allow_cross_scope=True)
+                winner = self.palace.storage.conn.execute(
+                    "SELECT drawer_id FROM sync_ledger WHERE identity_key = ?",
+                    (ident,),
+                ).fetchone()
                 return {
                     "action": "noop",
                     "segment_index": segment_index,
                     "identity_key": ident,
                     "lineage_hash": lineage,
-                    "drawer_id": existing["drawer_id"],
+                    "drawer_id": winner["drawer_id"] if winner else None,
                     "scope": target_scope,
                     "wing": wing,
                     "room": room,
                 }
-            # Content changed (edited turn) -> supersede existing drawer in place
-            old_drawer_id = existing["drawer_id"]
-            if old_drawer_id is not None:
-                sup = self.palace.supersede(
-                    old_id=int(old_drawer_id),
-                    persona=ooc_companion_id if target_scope.startswith("persona:") else None,
-                    title=title,
-                    body=body,
-                    tags=tags,
-                    author=author,
-                    source_app=source_app,
-                    allow_cross_scope=target_scope.startswith("app:"),
-                )
-                new_drawer_id = int(sup["new_id"])
-            else:
-                created = self.palace.remember(
-                    scope=target_scope,
-                    wing=wing,
-                    room=room,
-                    hall="episode",
-                    title=title,
-                    body=body,
-                    author=author,
-                    source_app=source_app,
-                    tags=tags,
-                    importance=3,
-                    dedupe=False,
-                )
-                new_drawer_id = int(created["id"])
-
-            ts = now_iso()
-            with self.palace.storage.write_tx() as conn:
-                conn.execute(
-                    """
-                    UPDATE sync_ledger
-                    SET pre_display_raw_hash = ?, parent_raw_hash = ?, lineage_hash = ?,
-                        parse_status = ?, drawer_id = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (pre_display_raw_hash, parent_raw_hash, lineage, parse_status, new_drawer_id, ts, int(existing["id"])),
-                )
             return {
-                "action": "superseded",
+                "action": "committed",
                 "segment_index": segment_index,
                 "identity_key": ident,
                 "lineage_hash": lineage,
-                "old_drawer_id": old_drawer_id,
-                "drawer_id": new_drawer_id,
+                "drawer_id": drawer_id,
                 "scope": target_scope,
                 "wing": wing,
                 "room": room,
+                "parse_status": parse_status,
             }
-
-        # 2. New identity but matching ancestor lineage_hash -> cloned/forked chat dedupe
-        dup_lineage = self.palace.storage.conn.execute(
-            """
-            SELECT id, chat_id, drawer_id
-            FROM sync_ledger
-            WHERE source_app = ? AND lineage_hash = ? AND parse_status IN ('ok', 'fallback_full')
-            LIMIT 1
-            """,
-            (source_app, lineage),
-        ).fetchone()
-        if dup_lineage is not None:
-            return {
-                "action": "deduped_lineage",
-                "segment_index": segment_index,
-                "identity_key": ident,
-                "lineage_hash": lineage,
-                "drawer_id": dup_lineage["drawer_id"],
-                "origin_chat_id": dup_lineage["chat_id"],
-                "scope": target_scope,
-                "wing": wing,
-                "room": room,
-            }
-
-        # 3. Fresh commit into Memory Palace + sync_ledger
-        created = self.palace.remember(
-            scope=target_scope,
-            wing=wing,
-            room=room,
-            hall="episode",
-            title=title,
-            body=body,
-            author=author,
-            source_app=source_app,
-            tags=tags,
-            importance=3,
-            dedupe=False,
-        )
-        drawer_id = int(created["id"])
-        ts = now_iso()
-        with self.palace.storage.write_tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO sync_ledger(
-                  source_app, chat_id, msg_uid, turn_index, speaker_char_id,
-                  origin_mode, ooc_companion_id, segment_index, identity_key,
-                  pre_display_raw_hash, parent_raw_hash, lineage_hash,
-                  target_scope, wing, room, parse_status, drawer_id,
-                  created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    source_app,
-                    chat_id,
-                    msg_uid,
-                    turn_index,
-                    speaker_char_id,
-                    origin_mode,
-                    ooc_companion_id,
-                    segment_index,
-                    ident,
-                    pre_display_raw_hash,
-                    parent_raw_hash,
-                    lineage,
-                    target_scope,
-                    wing,
-                    room,
-                    parse_status,
-                    drawer_id,
-                    ts,
-                    ts,
-                ),
-            )
-        return {
-            "action": "committed",
-            "segment_index": segment_index,
-            "identity_key": ident,
-            "lineage_hash": lineage,
-            "drawer_id": drawer_id,
-            "scope": target_scope,
-            "wing": wing,
-            "room": room,
-            "parse_status": parse_status,
-        }
 
     def commit_turn(
         self,

@@ -38,6 +38,7 @@ from .plugin_builder import (
     build_loci_plugin_js,
     export_loci_plugin_js,
 )
+from .version import RISUAI_BUNDLE_VERSION
 
 __all__ = [
     "CCV3_SPEC",
@@ -53,6 +54,7 @@ __all__ = [
     "PLUGIN_NAME",
     "PLUGIN_VERSION",
     "PRESET_AUTHOR_CONTRACT_MD",
+    "RISUAI_BUNDLE_VERSION",
     "RisuAiAddon",
     "TOGGLE_COMPANION",
     "TOGGLE_HIDE_TAGS",

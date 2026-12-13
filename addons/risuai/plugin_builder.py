@@ -30,10 +30,11 @@ from .module_builder import (
     TOGGLE_OOC_MODE,
     collect_companions_from_store,
 )
+from .version import RISUAI_BUNDLE_VERSION
 
 PLUGIN_NAME = "method_of_loci_hub"
 PLUGIN_DISPLAY_NAME = "Method of Loci 기억 궁전 연동"
-PLUGIN_VERSION = "2.0.1"
+PLUGIN_VERSION = RISUAI_BUNDLE_VERSION
 DEFAULT_HUB_URL = "http://127.0.0.1:8765"
 DEFAULT_FAIL_OPEN_TIMEOUT_MS = 1500
 
@@ -77,7 +78,9 @@ def build_loci_plugin_js(
   const MEMORY_OPEN_TAG = "<loci:memory>";
   const MEMORY_CLOSE_TAG = "</loci:memory>";
   const MOOD_TAG_RE = /<loci[_-]mood>\\s*([a-zA-Z0-9_-]{{1,48}})\\s*<\\/loci[_-]mood>/i;
+  const EXPLICIT_OOC_TAG_RE = /<loci[_-]ooc\\b[^>]*>[\\s\\S]*?<\\/loci[_-]ooc>/i;
   const LAST_PERSONA_CACHE_KEY = "loci_last_persona_cache_v2";
+  const OFFLINE_LOOKBACK_MAX_TURNS = 3;
   // RisuAI `beforeRequest` passes ModelModeExtended (`"model"` for main chat, `"submodel"`/`"memory"`/`"translate"` etc. for aux).
   const ALLOWED_MAIN_REQ_TYPES = new Set(["model", "normal", "chat", "continue"]);
 
@@ -306,6 +309,7 @@ def build_loci_plugin_js(
     const committedTurnSignatures = new Map();
     const lastResolvedPersonaByChat = new Map();
     const lastStagedMetaByChat = new Map();
+    const inFlightByChat = new Map();
     const uiIds = [];
     let replacerFn = null;
     let outputListenerFn = null;
@@ -322,11 +326,25 @@ def build_loci_plugin_js(
       lastResolvedPersona: "",
       lastQuery: "",
       lastCommit: "none",
+      lastBackfillCount: 0,
       lastStage: "none",
       lastContext: "none",
       lastError: "",
       updatedAt: "",
     }};
+
+    function runSerializedForChat(chatKey, taskFn) {{
+      const key = String(chatKey || "__global__");
+      const prev = inFlightByChat.get(key) || Promise.resolve();
+      const run = prev.catch(() => {{}}).then(() => taskFn());
+      const tracked = run.finally(() => {{
+        if (inFlightByChat.get(key) === tracked) {{
+          inFlightByChat.delete(key);
+        }}
+      }});
+      inFlightByChat.set(key, tracked);
+      return run;
+    }}
 
     function resolveChatId(ctx) {{
       const chat = ctx && ctx.chat;
@@ -530,9 +548,11 @@ def build_loci_plugin_js(
       }}
     }}
 
-    function findLastCharTurn(chat) {{
+    function findRecentCharTurns(chat, maxCount = OFFLINE_LOOKBACK_MAX_TURNS) {{
       const msgs = chat && Array.isArray(chat.message) ? chat.message : [];
-      for (let i = msgs.length - 1; i >= 0; i--) {{
+      const limit = Math.max(1, Number(maxCount || 1));
+      const found = [];
+      for (let i = msgs.length - 1; i >= 0 && found.length < limit; i--) {{
         const m = msgs[i];
         if (!m || m.disabled || m.role !== "char") continue;
         const rawText = normalizeRawText(m.data);
@@ -550,37 +570,39 @@ def build_loci_plugin_js(
           }}
           if (userText && parentRawText) break;
         }}
-        return {{
+        found.push({{
           turnIndex: i,
           msgUid: String(m.chatId || ""),
           speakerCharId: String(m.saying || m.name || ""),
           rawText,
           userText,
           parentRawHash: parentRawText ? fnv1aHex(parentRawText) : "",
-        }};
+        }});
       }}
-      return null;
+      // Chronological order (oldest -> newest) so backfill preserves natural timeline
+      found.reverse();
+      return found;
     }}
 
-    async function commitLastTurnForContext(ctx, cfg, fallbackRouting, {{ force = false }} = {{}}) {{
+    function findLastCharTurn(chat) {{
+      const recent = findRecentCharTurns(chat, 1);
+      return recent.length > 0 ? recent[recent.length - 1] : null;
+    }}
+
+    async function commitSingleCharTurn(ctx, cfg, fallbackRouting, turnObj, {{ force = false, isBackfill = false }} = {{}}) {{
       const character = ctx && ctx.character;
-      const chat = ctx && ctx.chat;
       const chatId = resolveChatId(ctx);
-      if (!chat || !chatId) {{
-        return {{ ok: false, skipped: true, reason: "no_active_chat" }};
-      }}
-      const lastChar = findLastCharTurn(chat);
-      if (!lastChar) {{
+      if (!chatId || !turnObj) {{
         return {{ ok: false, skipped: true, reason: "no_char_message_yet" }};
       }}
-      const sigKey = `${{chatId}}::${{lastChar.msgUid || lastChar.turnIndex}}`;
-      const sigHash = fnv1aHex(lastChar.rawText);
+      const sigKey = `${{chatId}}::${{turnObj.msgUid || turnObj.turnIndex}}`;
+      const sigHash = fnv1aHex(turnObj.rawText);
       if (!force && committedTurnSignatures.get(sigKey) === sigHash) {{
         return {{ ok: true, skipped: true, reason: "already_committed_in_session" }};
       }}
 
       // Prefer the turn-creation metadata cached when this turn was staged (server DB stamp still wins)
-      const stagedMeta = lastStagedMetaByChat.get(`${{chatId}}::${{lastChar.turnIndex}}`);
+      const stagedMeta = lastStagedMetaByChat.get(`${{chatId}}::${{turnObj.turnIndex}}`);
       const effOrigin = (stagedMeta && stagedMeta.originMode) || fallbackRouting.originMode;
       const effOocComp =
         (stagedMeta && stagedMeta.resolvedPersona) ||
@@ -590,19 +612,30 @@ def build_loci_plugin_js(
         "";
       const effCardComp = (stagedMeta && stagedMeta.cardCompanionId) || fallbackRouting.cardCompanionId || "";
 
+      // Zero RP contamination guard for unstamped offline historical backfill turns:
+      // never retroactively sweep plain RP turns that lack explicit `<loci_ooc>` tags.
+      if (isBackfill && !stagedMeta) {{
+        if (effOrigin === "rp_only") {{
+          return {{ ok: true, skipped: true, reason: "backfill_skip_rp_only" }};
+        }}
+        if ((effOrigin === "rp_guest" || effOrigin === "hybrid_ooc") && !EXPLICIT_OOC_TAG_RE.test(turnObj.rawText)) {{
+          return {{ ok: true, skipped: true, reason: "backfill_skip_untagged_rp" }};
+        }}
+      }}
+
       const commitRes = await hubFetchJson(
         "POST",
         "/api/v1/palace/turn/commit",
         {{
           source_app: "risuai",
           chat_id: chatId,
-          turn_index: lastChar.turnIndex,
-          msg_uid: lastChar.msgUid,
+          turn_index: turnObj.turnIndex,
+          msg_uid: turnObj.msgUid,
           speaker_char_id:
-            lastChar.speakerCharId || (character && (character.chaId || character.name)) || "",
-          raw_text: lastChar.rawText,
-          user_input_text: lastChar.userText,
-          parent_raw_hash: lastChar.parentRawHash,
+            turnObj.speakerCharId || (character && (character.chaId || character.name)) || "",
+          raw_text: turnObj.rawText,
+          user_input_text: turnObj.userText,
+          parent_raw_hash: turnObj.parentRawHash,
           origin_mode: effOrigin,
           ooc_companion_id: effOocComp,
           card_companion_id: effCardComp,
@@ -617,6 +650,38 @@ def build_loci_plugin_js(
         diag.lastCommit = `FAIL (${{commitRes.error || "HTTP " + commitRes.status}})`;
       }}
       return commitRes;
+    }}
+
+    async function commitLastTurnForContext(ctx, cfg, fallbackRouting, {{ force = false, maxLookback = 1 }} = {{}}) {{
+      const chat = ctx && ctx.chat;
+      const chatId = resolveChatId(ctx);
+      if (!chat || !chatId) {{
+        return {{ ok: false, skipped: true, reason: "no_active_chat" }};
+      }}
+      const turns = findRecentCharTurns(chat, force ? 1 : maxLookback);
+      if (!turns.length) {{
+        return {{ ok: false, skipped: true, reason: "no_char_message_yet" }};
+      }}
+      let lastRes = {{ ok: true, skipped: true, reason: "already_committed_in_session" }};
+      let backfilled = 0;
+      const lastIdx = turns.length - 1;
+      for (let i = 0; i < turns.length; i++) {{
+        const isBackfill = i < lastIdx;
+        const res = await commitSingleCharTurn(ctx, cfg, fallbackRouting, turns[i], {{
+          force: force && i === lastIdx,
+          isBackfill,
+        }});
+        lastRes = res;
+        if (isBackfill && res && res.ok && !res.skipped) {{
+          backfilled += 1;
+        }}
+        if (res && !res.skipped && !res.ok && res.status === 0) {{
+          // Hub unreachable: short-circuit remaining lookback turns immediately
+          break;
+        }}
+      }}
+      diag.lastBackfillCount = backfilled;
+      return lastRes;
     }}
 
     async function commitCurrentTurnNow(overrideCfg) {{
@@ -658,24 +723,7 @@ def build_loci_plugin_js(
       );
     }}
 
-    async function handleBeforeRequest(messages, reqType) {{
-      if (!Array.isArray(messages)) return messages;
-      const normType = String(reqType || "").trim();
-      diag.beforeRequestCalls += 1;
-      diag.lastReqType = normType || "(empty)";
-      diag.updatedAt = new Date().toISOString();
-      if (normType && !ALLOWED_MAIN_REQ_TYPES.has(normType)) {{
-        diag.lastSkippedReqType = normType;
-        return messages;
-      }}
-      try {{
-        const cfg = await getConfig();
-        if (!cfg.hubToken) {{
-          diag.lastError = "hub_token_missing";
-          return messages;
-        }}
-
-        const ctx = await readSafeChatContext();
+    async function handleBeforeRequestInner(messages, cfg, ctx) {{
         const character = ctx && ctx.character;
         const chat = ctx && ctx.chat;
         const chatId = resolveChatId(ctx);
@@ -695,7 +743,7 @@ def build_loci_plugin_js(
 
         let hubReachable = true;
 
-        // 1. Delayed N-1 Commit BEFORE resolving Turn N persona so studio switches never misroute Turn N-1
+        // 1. Delayed N-1 Commit (+ safe 3-turn offline reconnect backfill) BEFORE resolving Turn N persona
         if (chat && chatId) {{
           const cRes = await commitLastTurnForContext(
             ctx,
@@ -705,7 +753,7 @@ def build_loci_plugin_js(
               resolvedPersona:
                 routing.oocCompanionId || lastResolvedPersonaByChat.get(chatId) || cfg.defaultCompanion,
             }},
-            {{ force: false }}
+            {{ force: false, maxLookback: OFFLINE_LOOKBACK_MAX_TURNS }}
           );
           if (cRes && !cRes.skipped && !cRes.ok && cRes.status === 0) {{
             hubReachable = false;
@@ -819,6 +867,27 @@ def build_loci_plugin_js(
             ? "tail"
             : "after_system";
         return injectLociMemoryNonInvasive(messages, injectedText, {{ position: injectPos }});
+    }}
+
+    async function handleBeforeRequest(messages, reqType) {{
+      if (!Array.isArray(messages)) return messages;
+      const normType = String(reqType || "").trim();
+      diag.beforeRequestCalls += 1;
+      diag.lastReqType = normType || "(empty)";
+      diag.updatedAt = new Date().toISOString();
+      if (normType && !ALLOWED_MAIN_REQ_TYPES.has(normType)) {{
+        diag.lastSkippedReqType = normType;
+        return messages;
+      }}
+      try {{
+        const cfg = await getConfig();
+        if (!cfg.hubToken) {{
+          diag.lastError = "hub_token_missing";
+          return messages;
+        }}
+        const ctx = await readSafeChatContext();
+        const chatKey = resolveChatId(ctx) || "__global__";
+        return await runSerializedForChat(chatKey, () => handleBeforeRequestInner(messages, cfg, ctx));
       }} catch (err) {{
         diag.lastError = String(err && err.message ? err.message : err);
         // Fail-open invariant: NEVER block chat submission when Hub is offline or degraded
