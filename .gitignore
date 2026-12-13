@@ -7,9 +7,12 @@ data/persona_mood.json
 data/persona_mood.json.lock
 data/council_state.json
 data/council_replays/
+data/casual_sessions.json
 data/.agy_models_cache.json
 data/.loci_persona_hook.json
 data/remote_gateway.json
+data/local_hub.json
+data/risuai_exports/
 
 # Personal persona SSOT & generated compatibility registry (keep personas.example/ tracked)
 personas/
@@ -21,6 +24,8 @@ addons/*
 !addons/README.md
 !addons/antigravity/
 !addons/antigravity/**
+!addons/risuai/
+!addons/risuai/**
 
 # High-res local source artwork & personal reaction GIF (keep optimized icon.png / icon.ico tracked)
 assets/angela.*
