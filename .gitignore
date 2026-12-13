@@ -9,6 +9,7 @@ data/council_state.json
 data/council_replays/
 data/casual_sessions.json
 data/.agy_models_cache.json
+data/model_catalog_cache/
 data/.loci_persona_hook.json
 data/remote_gateway.json
 data/local_hub.json

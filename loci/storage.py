@@ -183,7 +183,7 @@ class PalaceStorage:
               room TEXT NOT NULL,
               hall TEXT NOT NULL DEFAULT 'fact',
               author TEXT NOT NULL DEFAULT 'system',
-              source_app TEXT NOT NULL DEFAULT 'antigravity',
+              source_app TEXT NOT NULL DEFAULT 'unknown',
               title TEXT NOT NULL,
               body_compressed BLOB NOT NULL,
               body_bytes INTEGER NOT NULL DEFAULT 0,

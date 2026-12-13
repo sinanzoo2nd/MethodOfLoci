@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Protocol, runtime_checkable
+from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, runtime_checkable
 
 from .registry import DEFAULT_COUNCIL_EFFORT, DEFAULT_COUNCIL_MODEL
 
@@ -139,7 +139,12 @@ class NullStageHostProvider:
     """App-neutral fail-closed StageHostProvider for standalone or non-Antigravity Stage runs."""
 
     host_id: str = "neutral"
+    host_display_name: str = "Standalone"
+    host_web_url: str = ""
     capabilities: StageHostCapabilities = StageHostCapabilities()
+
+    def resolve_runtime_env(self, env: Mapping[str, str]) -> Dict[str, Any]:
+        return {}
 
     def scan_telemetry(self, conversation_id: Optional[str] = None) -> Dict[str, Any]:
         return {

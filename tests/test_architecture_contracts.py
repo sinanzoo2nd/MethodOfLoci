@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ast
 import asyncio
+import importlib
 import json
 import re
 import sys
@@ -19,6 +20,7 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+import warnings
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -295,6 +297,9 @@ class TestArchitectureContracts(unittest.TestCase):
         self.tmp_dir.cleanup()
 
     def test_core_and_stage_server_have_zero_static_addon_imports(self) -> None:
+        # Ratchet allowlist: ONLY deprecated compatibility shim scheduled for v5.0.0 removal.
+        legacy_addon_import_allowlist = {"sidecars/loci_stage/telemetry.py"}
+
         # 1. Every file in `loci/` MUST NOT statically import `addons` or `sidecars`
         loci_dir = ROOT_DIR / "loci"
         violations: List[str] = []
@@ -305,17 +310,107 @@ class TestArchitectureContracts(unittest.TestCase):
                     violations.append(f"{py_file.relative_to(ROOT_DIR)} -> {mod}")
         self.assertEqual(violations, [], f"Forbidden static imports in loci/: {violations}")
 
-        # 2. Active Stage server modules (excluding deprecated telemetry shim) MUST NOT import `addons` or `telemetry`
-        stage_dir = ROOT_DIR / "sidecars" / "loci_stage"
-        stage_violations: List[str] = []
-        for fname in ("server.py", "hub_router.py", "assets_resolver.py", "puppet_builder.py"):
-            py_file = stage_dir / fname
-            if not py_file.is_file():
+        # 2. Layer 2 (`sidecars/loci_stage/`, `adapters/`, `workflows/`) MUST NOT statically import `addons`
+        #    (except entries explicitly pinned in legacy_addon_import_allowlist).
+        layer2_violations: List[str] = []
+        scan_dirs = (
+            ROOT_DIR / "sidecars" / "loci_stage",
+            ROOT_DIR / "adapters",
+            ROOT_DIR / "workflows",
+        )
+        for scan_dir in scan_dirs:
+            if not scan_dir.is_dir():
                 continue
-            for mod in _collect_static_imports(py_file):
-                if mod.split(".", 1)[0] == "addons" or mod.endswith(".telemetry") or mod == "telemetry":
-                    stage_violations.append(f"{py_file.relative_to(ROOT_DIR)} -> {mod}")
-        self.assertEqual(stage_violations, [], f"Forbidden static imports in loci_stage: {stage_violations}")
+            for py_file in sorted(scan_dir.glob("*.py")):
+                rel = py_file.relative_to(ROOT_DIR).as_posix()
+                if rel in legacy_addon_import_allowlist:
+                    continue
+                for mod in _collect_static_imports(py_file):
+                    top = mod.split(".", 1)[0]
+                    if top == "addons" or mod.endswith(".telemetry") or mod == "telemetry":
+                        layer2_violations.append(f"{rel} -> {mod}")
+        self.assertEqual(layer2_violations, [], f"Forbidden static addon imports in Layer 2: {layer2_violations}")
+
+    def test_phase0_legacy_deprecations_and_golden_contracts(self) -> None:
+        # 1. Deprecated card_exporter functions emit DeprecationWarning (v5.0.0 sunset)
+        from addons.risuai.card_exporter import build_ccv3_card_json
+
+        with warnings.catch_warnings(record=True) as caught_card:
+            warnings.simplefilter("always", DeprecationWarning)
+            card = build_ccv3_card_json(
+                persona_id="alpha",
+                display_name="알파",
+                prompt_text="# Alpha",
+            )
+        self.assertEqual(card["data"]["extensions"]["loci"]["companion_id"], "alpha")
+        self.assertTrue(
+            any(issubclass(w.category, DeprecationWarning) and "v5.0.0" in str(w.message) for w in caught_card),
+            "build_ccv3_card_json must emit DeprecationWarning referencing v5.0.0",
+        )
+
+        # 2. Deprecated telemetry shim emits DeprecationWarning on reload
+        with warnings.catch_warnings(record=True) as caught_tel:
+            warnings.simplefilter("always", DeprecationWarning)
+            mod_name = "sidecars.loci_stage.telemetry"
+            if mod_name in sys.modules:
+                importlib.reload(sys.modules[mod_name])
+            else:
+                importlib.import_module(mod_name)
+        self.assertTrue(
+            any(issubclass(w.category, DeprecationWarning) and "v5.0.0" in str(w.message) for w in caught_tel),
+            "sidecars.loci_stage.telemetry must emit DeprecationWarning referencing v5.0.0",
+        )
+
+        # 3. Golden baseline: Stage snapshot & switch responses retain legacy antigravity_slot shape
+        fake_host = _FakeStageHostProvider()
+        st = SidecarState(
+            personas_dir=self.personas_dir,
+            db_path=self.db_path,
+            addons_dir=self.empty_addons_dir,
+            auth_token="golden-tok",
+            host_provider=fake_host,
+        )
+        snap = st.build_snapshot()
+        self.assertIn("antigravity_slot", snap["runtime"])
+        self.assertEqual(snap["runtime"]["antigravity_slot"]["slot_plugin"], "Fake-Slot")
+        sw = st.switch_persona("beta")
+        self.assertIn("antigravity_slot", sw)
+        self.assertEqual(sw["switched_to"], "beta")
+
+        # 4. Golden baseline: CasualSessionStore reads legacy `agy_conv_ids` cleanly
+        from loci.council import _casual_persona_signature
+
+        participants = resolve_council_participants(self.store, requested=["alpha", "beta"])
+        alpha_p = next(p for p in participants if p["id"] == "alpha")
+        sig = _casual_persona_signature(alpha_p, participants)
+        sess_path = self.root / "data" / "golden_casual_sessions.json"
+        sess_path.parent.mkdir(parents=True, exist_ok=True)
+        sess_path.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "conversations": {
+                        "conv-legacy": {
+                            "turn_index": 2,
+                            "last_spoken_at": {"alpha": 2},
+                            "agy_conv_ids": {
+                                "alpha": {
+                                    "conversation_id": "legacy-cid-123",
+                                    "sig": sig,
+                                    "turns": 1,
+                                    "updated_at": 1000.0,
+                                }
+                            },
+                            "recent_transcript": [],
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        cstore = CasualSessionStore(sess_path)
+        reused = cstore.resolve_resume_id("conv-legacy", alpha_p, participants, now=1010.0)
+        self.assertEqual(reused, "legacy-cid-123")
 
     def test_turn_runner_protocol_contract_and_custom_injection(self) -> None:
         # Protocol runtime conformance for both concrete Antigravity runner and neutral fake runner
@@ -494,11 +589,346 @@ class TestArchitectureContracts(unittest.TestCase):
         self.assertEqual(custom_snap["quota"]["tier"], "Fake Tier")
         self.assertEqual(custom_snap["runtime"]["antigravity_slot"]["slot_plugin"], "Fake-Slot")
 
+    def test_phase1_neutral_source_app_and_mcp_session_attribution(self) -> None:
+        from adapters.mcp_server import LociMCPServer, normalize_mcp_source_app
+        from loci import MemoryPalace
+
+        # 1. Normalization & generic SDK filter matrix
+        self.assertEqual(normalize_mcp_source_app("Antigravity IDE 2.1.0"), "antigravity")
+        self.assertEqual(normalize_mcp_source_app("agy-cli/0.4.2"), "antigravity")
+        self.assertEqual(normalize_mcp_source_app("Claude Desktop v1.3.0"), "claude-desktop")
+        self.assertEqual(normalize_mcp_source_app("claude-code@2.0.1"), "claude-code")
+        self.assertEqual(normalize_mcp_source_app("Cursor 0.48.2"), "cursor")
+        self.assertEqual(normalize_mcp_source_app("CustomApp/3.2"), "customapp")
+        for generic in ("", "python-sdk", "fastmcp", "mcp-client", "modelcontextprotocol", "SDK/1.0.0"):
+            self.assertEqual(normalize_mcp_source_app(generic), "", f"generic name must be ignored: {generic}")
+
+        # 2. Layer 1 MemoryPalace defaults to 'unknown' and preserves pre-existing 'antigravity' rows
+        with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
+            legacy = palace.remember(
+                persona="alpha",
+                title="과거 Antigravity 기록",
+                body="소급 수정 금지 테스트",
+                source_app="antigravity",
+            )
+            neutral = palace.remember(
+                persona="alpha",
+                title="중립 기본 기록",
+                body="source_app 미지정 시 unknown",
+            )
+            self.assertEqual(palace.get_drawer(legacy["id"], persona="alpha")["source_app"], "antigravity")
+            self.assertEqual(palace.get_drawer(neutral["id"], persona="alpha")["source_app"], "unknown")
+            # supersede without explicit source_app preserves old row's source_app
+            sup = palace.supersede(old_id=legacy["id"], persona="alpha", body="갱신 본문")
+            self.assertEqual(palace.get_drawer(sup["new_id"], persona="alpha")["source_app"], "antigravity")
+
+        # 3. MCP 4-tier precedence: CLI > LOCI_SOURCE_APP > clientInfo.name > unknown
+        # 3a. No CLI, no env, generic SDK clientInfo -> 'unknown'
+        srv_default = LociMCPServer(
+            db_path=self.db_path,
+            personas_dir=self.personas_dir,
+            env={},
+        )
+        try:
+            srv_default.handle_request(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "python-sdk/1.2.0"}}}
+            )
+            self.assertEqual(srv_default.effective_source_app, "unknown")
+            self.assertEqual(srv_default.source_app_via, "default")
+            txt, err = srv_default.call_tool("loci_remember", {"persona": "alpha", "title": "MCP 기본 출처", "body": "테스트"})
+            self.assertFalse(err, txt)
+        finally:
+            srv_default.close()
+
+        # 3b. clientInfo.name -> 'cursor', and isolated from a sibling session ('claude-desktop')
+        srv_cursor = LociMCPServer(db_path=self.db_path, personas_dir=self.personas_dir, env={})
+        srv_claude = LociMCPServer(db_path=self.db_path, personas_dir=self.personas_dir, env={})
+        try:
+            srv_cursor.handle_request(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Cursor 0.49.1"}}}
+            )
+            srv_claude.handle_request(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Claude Desktop 1.0.0"}}}
+            )
+            self.assertEqual(srv_cursor.effective_source_app, "cursor")
+            self.assertEqual(srv_claude.effective_source_app, "claude-desktop")
+            # Verify multi-session isolation on a shared server via explicit session_ctx
+            ctx_a: Dict[str, str] = {}
+            ctx_b: Dict[str, str] = {}
+            srv_cursor.handle_request(
+                {"jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {"clientInfo": {"name": "Codex 1.0"}}},
+                session_ctx=ctx_a,
+            )
+            srv_cursor.handle_request(
+                {"jsonrpc": "2.0", "id": 3, "method": "initialize", "params": {"clientInfo": {"name": "Windsurf 2.0"}}},
+                session_ctx=ctx_b,
+            )
+            self.assertEqual(srv_cursor.resolve_effective_source_app(ctx_a), ("codex", "client_info"))
+            self.assertEqual(srv_cursor.resolve_effective_source_app(ctx_b), ("windsurf", "client_info"))
+            self.assertEqual(srv_cursor.effective_source_app, "cursor")
+
+            srv_cursor.call_tool("loci_remember", {"persona": "alpha", "title": "Cursor 출처 기억", "body": "커서에서 저장"})
+        finally:
+            srv_cursor.close()
+            srv_claude.close()
+
+        # 3c. LOCI_SOURCE_APP beats clientInfo.name; CLI --source-app beats LOCI_SOURCE_APP
+        srv_env = LociMCPServer(
+            db_path=self.db_path,
+            personas_dir=self.personas_dir,
+            env={"LOCI_SOURCE_APP": "Antigravity"},
+        )
+        srv_cli = LociMCPServer(
+            db_path=self.db_path,
+            personas_dir=self.personas_dir,
+            source_app="my-custom-cli",
+            env={"LOCI_SOURCE_APP": "Antigravity"},
+        )
+        try:
+            srv_env.handle_request(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Cursor 1.0"}}}
+            )
+            srv_cli.handle_request(
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "Cursor 1.0"}}}
+            )
+            self.assertEqual(srv_env.effective_source_app, "antigravity")
+            self.assertEqual(srv_env.source_app_via, "env")
+            self.assertEqual(srv_cli.effective_source_app, "my-custom-cli")
+            self.assertEqual(srv_cli.source_app_via, "cli")
+        finally:
+            srv_env.close()
+            srv_cli.close()
+
+        # Confirm persisted DB rows have exact expected source_app values
+        with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
+            rows = palace.storage.conn.execute(
+                "SELECT title, source_app FROM drawers WHERE status = 'active'"
+            ).fetchall()
+            by_title = {r["title"]: r["source_app"] for r in rows}
+            self.assertEqual(by_title["MCP 기본 출처"], "unknown")
+            self.assertEqual(by_title["Cursor 출처 기억"], "cursor")
+            self.assertEqual(by_title["과거 Antigravity 기록"], "antigravity")
+
+    def test_phase2_stage_host_neutrality_and_option_b_env_precedence(self) -> None:
+        from sidecars.loci_stage.server import resolve_stage_runtime_config
+
+        # 1. Layer 2 Stage server must not contain any hardcoded ANTIGRAVITY_SIDECAR_* env parsing
+        server_src = (ROOT_DIR / "sidecars" / "loci_stage" / "server.py").read_text(encoding="utf-8")
+        self.assertNotIn("ANTIGRAVITY_SIDECAR_", server_src)
+        self.assertNotIn("_inspect_antigravity_slot", server_src)
+
+        agy_host = AntigravityStageHostProvider(app_data_dir=self.root / "unused_app_data")
+
+        # 2. Option B matrix: CLI > host runtime env > neutral LOCI_STAGE_* > default
+        # 2a. Empty env -> defaults
+        c_def = resolve_stage_runtime_config({}, host_runtime=agy_host.resolve_runtime_env({}))
+        self.assertEqual(c_def["port"], 8765)
+        self.assertEqual(c_def["port_source"], "default")
+        self.assertEqual(c_def["auth_token"], "")
+        self.assertEqual(c_def["token_source"], "default")
+
+        # 2b. Neutral env only (standalone / third-party host)
+        env_neutral = {"LOCI_STAGE_PORT": "9123", "LOCI_STAGE_UI_TOKEN": "neutral_secret_12345"}
+        c_neu = resolve_stage_runtime_config(env_neutral, host_runtime=agy_host.resolve_runtime_env(env_neutral))
+        self.assertEqual(c_neu["port"], 9123)
+        self.assertEqual(c_neu["port_source"], "env:LOCI_STAGE_PORT")
+        self.assertEqual(c_neu["auth_token"], "neutral_secret_12345")
+        self.assertEqual(c_neu["token_source"], "env:LOCI_STAGE_UI_TOKEN")
+        self.assertFalse(c_neu["host_session"])
+        self.assertEqual(c_neu["warnings"], [])
+
+        # 2c. Conflict: host runtime env beats global LOCI_STAGE_* with masked warning
+        env_conflict = {
+            "ANTIGRAVITY_SIDECAR_WEB_PORT": "53210",
+            "ANTIGRAVITY_SIDECAR_AUTH_TOKEN": "host_secret_token_9999",
+            "LOCI_STAGE_PORT": "8765",
+            "LOCI_STAGE_UI_TOKEN": "neutral_secret_token_1111",
+        }
+        c_con = resolve_stage_runtime_config(env_conflict, host_runtime=agy_host.resolve_runtime_env(env_conflict))
+        self.assertEqual(c_con["port"], 53210)
+        self.assertEqual(c_con["port_source"], "host:ANTIGRAVITY_SIDECAR_WEB_PORT")
+        self.assertEqual(c_con["auth_token"], "host_secret_token_9999")
+        self.assertEqual(c_con["token_source"], "host:ANTIGRAVITY_SIDECAR_AUTH_TOKEN")
+        self.assertTrue(c_con["host_session"])
+        joined_warn = "\n".join(c_con["warnings"])
+        self.assertIn("port conflict", joined_warn)
+        self.assertIn("token conflict", joined_warn)
+        self.assertNotIn("host_secret_token_9999", joined_warn)
+        self.assertNotIn("neutral_secret_token_1111", joined_warn)
+
+        # 2d. Split-brain guard: host injects port only -> global LOCI_STAGE_UI_TOKEN MUST NOT mix in
+        env_split = {
+            "ANTIGRAVITY_SIDECAR_WEB_PORT": "54321",
+            "LOCI_STAGE_UI_TOKEN": "stray_global_token_7777",
+        }
+        c_split = resolve_stage_runtime_config(env_split, host_runtime=agy_host.resolve_runtime_env(env_split))
+        self.assertEqual(c_split["port"], 54321)
+        self.assertEqual(c_split["auth_token"], "")
+        self.assertEqual(c_split["token_source"], "host:empty")
+        self.assertTrue(any("split-brain" in w for w in c_split["warnings"]))
+
+        # 2e. Explicit CLI overrides everything; invalid ports / empty strings degrade safely
+        c_cli = resolve_stage_runtime_config(
+            env_conflict,
+            cli_port=9999,
+            cli_token="explicit_cli_tok",
+            host_runtime=agy_host.resolve_runtime_env(env_conflict),
+        )
+        self.assertEqual(c_cli["port"], 9999)
+        self.assertEqual(c_cli["port_source"], "cli")
+        self.assertEqual(c_cli["auth_token"], "explicit_cli_tok")
+        self.assertEqual(c_cli["token_source"], "cli")
+
+        env_bad = {"ANTIGRAVITY_SIDECAR_WEB_PORT": "abc", "LOCI_STAGE_PORT": "0"}
+        c_bad = resolve_stage_runtime_config(env_bad, host_runtime=agy_host.resolve_runtime_env(env_bad))
+        self.assertEqual(c_bad["port"], 8765)
+        self.assertGreaterEqual(len(c_bad["warnings"]), 2)
+
+        # 3. SidecarState dual-key host_slot == antigravity_slot, LOCI_STAGE_HOST=neutral, and /api/health
+        st_neutral = SidecarState(
+            personas_dir=self.personas_dir,
+            db_path=self.db_path,
+            addons_dir=DEFAULT_ADDONS_DIR,
+            env={"LOCI_STAGE_HOST": "neutral", "LOCI_STAGE_PORT": "9222", "LOCI_STAGE_UI_TOKEN": "tok-neu"},
+        )
+        self.assertEqual(st_neutral.host_provider.host_id, "neutral")
+        self.assertEqual(st_neutral.resolved_port, 9222)
+        self.assertEqual(st_neutral.auth_token, "tok-neu")
+        snap = st_neutral.build_snapshot()
+        self.assertEqual(snap["runtime"]["host_slot"], snap["runtime"]["antigravity_slot"])
+        self.assertEqual(snap["runtime"]["host_display_name"], "Standalone")
+        self.assertEqual(snap["runtime"]["host_web_url"], "")
+        self.assertEqual(snap["runtime"]["config_sources"]["port_source"], "env:LOCI_STAGE_PORT")
+
+        srv, _ = create_server(host="127.0.0.1", port=0, state=st_neutral)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        th.start()
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=3) as r:
+                health = json.loads(r.read().decode("utf-8"))
+            self.assertTrue(health["ok"])
+            self.assertEqual(health["host_id"], "neutral")
+            self.assertEqual(health["port_source"], "env:LOCI_STAGE_PORT")
+            self.assertEqual(health["token_source"], "env:LOCI_STAGE_UI_TOKEN")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_phase2_council_runner_neutrality_session_dual_keys_and_cache_migration(self) -> None:
+        from loci import load_cached_model_catalog, resolve_model_catalog_cache_path
+
+        # 1. Negative test: custom TurnRunner prompts must NEVER contain "agy CLI"
+        participants = resolve_council_participants(self.store, requested=["alpha", "beta"])
+        mood_store = PersonaMoodStore(self.root / "data" / "mood_p2.json", personas_dir=self.personas_dir)
+        council_store = CouncilStateStore(self.root / "data" / "council_p2.json")
+        sess_store = CasualSessionStore(self.root / "data" / "casual_p2.json")
+
+        fake_council = _FakeTurnRunner(mode="council")
+        asyncio.run(
+            run_council_async(
+                topic="중립 러너 프롬프트 부정 테스트",
+                participants=participants,
+                chair_id="alpha",
+                mood_store=mood_store,
+                council_store=council_store,
+                rounds=2,
+                turn_runner=fake_council,
+                replays_dir=self.root / "data" / "replays_p2",
+            )
+        )
+        self.assertTrue(fake_council.calls)
+        for call in fake_council.calls:
+            self.assertNotIn("agy CLI", call["prompt"])
+
+        fake_casual = _FakeTurnRunner(mode="casual")
+        asyncio.run(
+            run_casual_async(
+                topic="중립 러너 티타임 테스트",
+                participants=participants,
+                chair_id="alpha",
+                mood_store=mood_store,
+                council_store=council_store,
+                session_store=sess_store,
+                conversation_key="dual-key-conv",
+                rounds=1,
+                turn_runner=fake_casual,
+                replays_dir=self.root / "data" / "replays_p2",
+            )
+        )
+        self.assertTrue(fake_casual.calls)
+        for call in fake_casual.calls:
+            self.assertNotIn("agy CLI", call["prompt"])
+
+        # 2. CasualSessionStore dual-writes both `session_ids` and legacy `agy_conv_ids`
+        raw_sess = json.loads((self.root / "data" / "casual_p2.json").read_text(encoding="utf-8"))
+        conv_entry = raw_sess["conversations"]["dual-key-conv"]
+        self.assertIn("session_ids", conv_entry)
+        self.assertIn("agy_conv_ids", conv_entry)
+        self.assertEqual(conv_entry["session_ids"], conv_entry["agy_conv_ids"])
+        self.assertIn("alpha", conv_entry["session_ids"])
+
+        # 3. Per-backend model catalog cache isolation + 3-case legacy migration matrix
+        cache_data_dir = self.root / "cache_test_data"
+        cache_data_dir.mkdir(parents=True, exist_ok=True)
+        legacy_file = cache_data_dir / ".agy_models_cache.json"
+        ns_agy = resolve_model_catalog_cache_path("antigravity_agy", data_dir=cache_data_dir)
+        ns_other = resolve_model_catalog_cache_path("custom_runner", data_dir=cache_data_dir)
+        self.assertNotEqual(ns_agy, ns_other)
+
+        # 3a. Legacy-only environment -> falls back cleanly for antigravity/default, NOT for custom_runner
+        legacy_file.write_text(
+            json.dumps({"available": True, "exact_models": [{"id": "legacy-m1", "label": "Legacy M1"}]}),
+            encoding="utf-8",
+        )
+        cat_leg = load_cached_model_catalog(runner_id="antigravity_agy", data_dir=cache_data_dir)
+        self.assertIsNotNone(cat_leg)
+        self.assertEqual(cat_leg["exact_models"][0]["id"], "legacy-m1")
+        self.assertIsNone(load_cached_model_catalog(runner_id="custom_runner", data_dir=cache_data_dir))
+
+        # 3b. Both exist -> namespaced cache takes precedence over legacy file
+        ns_agy.parent.mkdir(parents=True, exist_ok=True)
+        ns_agy.write_text(
+            json.dumps({"available": True, "exact_models": [{"id": "ns-m2", "label": "NS M2"}]}),
+            encoding="utf-8",
+        )
+        cat_ns = load_cached_model_catalog(runner_id="antigravity_agy", data_dir=cache_data_dir)
+        self.assertEqual(cat_ns["exact_models"][0]["id"], "ns-m2")
+
+        # 3c. Corrupted namespaced JSON -> safely degrades to valid legacy file without crashing
+        ns_agy.write_text("{corrupt json", encoding="utf-8")
+        cat_fallback = load_cached_model_catalog(runner_id="antigravity_agy", data_dir=cache_data_dir)
+        self.assertIsNotNone(cat_fallback)
+        self.assertEqual(cat_fallback["exact_models"][0]["id"], "legacy-m1")
+
+        # 3d. Corrupted legacy file as well -> returns None cleanly
+        legacy_file.write_text("not json at all", encoding="utf-8")
+        self.assertIsNone(load_cached_model_catalog(runner_id="antigravity_agy", data_dir=cache_data_dir))
+
+        # 4. Stage Web UI neutrality & capability-driven rendering contract
+        html_src = (ROOT_DIR / "sidecars" / "loci_stage" / "web" / "index.html").read_text(encoding="utf-8")
+        js_src = (ROOT_DIR / "sidecars" / "loci_stage" / "web" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("Antigravity", html_src)
+        self.assertNotIn("ANTIGRAVITY", html_src)
+        self.assertIn("host_capabilities", js_src)
+        self.assertIn("host_slot", js_src)
+        self.assertIn("antigravity_slot", js_src)
+
     def test_architecture_doc_exists_and_follows_clean_markdown_rules(self) -> None:
         doc_path = ROOT_DIR / "docs" / "ARCHITECTURE.md"
         self.assertTrue(doc_path.is_file(), "docs/ARCHITECTURE.md must exist")
         text = doc_path.read_text(encoding="utf-8")
-        for needle in ("TurnRunner", "StageHostProvider", "PocketRisu", "sync_ledger", "ooc_quarantine"):
+        for needle in (
+            "TurnRunner",
+            "StageHostProvider",
+            "PocketRisu",
+            "sync_ledger",
+            "ooc_quarantine",
+            "addons/dune_ai",
+            "v5.0.0",
+            "LOCI_STAGE",
+            "unknown",
+        ):
             self.assertIn(needle, text)
         # Clean markdown hygiene: no bold `**` tokens and no numbered `# 1.` headings
         self.assertNotIn("**", text)

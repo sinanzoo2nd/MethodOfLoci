@@ -158,6 +158,14 @@
     switcherCount: $("switcher-count"),
     switcherGrid: $("switcher-grid"),
 
+    metricsDeck: $("metrics-deck"),
+    ctxCard: $("ctx-card"),
+    kvCard: $("kv-card"),
+    quotaCard: $("quota-card"),
+
+    ncHostEyebrow: $("nc-host-eyebrow"),
+    ncOpenWeb: $("nc-open-web"),
+
     ctxPct: $("ctx-pct"),
     ctxMeter: $("ctx-meter"),
     ctxMeterFill: $("ctx-meter-fill"),
@@ -1445,21 +1453,59 @@
     } catch {}
   }
 
+  function getHostCapabilities(runtime) {
+    const rt = runtime || {};
+    if (rt.host_capabilities && typeof rt.host_capabilities === "object") {
+      return {
+        telemetry: Boolean(rt.host_capabilities.telemetry),
+        quota: Boolean(rt.host_capabilities.quota),
+        conversations: Boolean(rt.host_capabilities.conversations),
+        slot_status: Boolean(rt.host_capabilities.slot_status),
+        host_preload: Boolean(rt.host_capabilities.host_preload),
+      };
+    }
+    // Backward compatibility with legacy v4.0.0 servers lacking `host_capabilities`
+    return {
+      telemetry: true,
+      quota: true,
+      conversations: Boolean(rt.conversations_available),
+      slot_status: true,
+      host_preload: true,
+    };
+  }
+
+  function getHostDisplayName(runtime) {
+    const rt = runtime || {};
+    const explicit = String(rt.host_display_name || "").trim();
+    if (explicit) return explicit;
+    const hid = String(rt.host_id || "").trim();
+    if (hid && hid !== "neutral") return hid;
+    return "Host";
+  }
+
+  function getHostSlot(sourceObj) {
+    if (!sourceObj || typeof sourceObj !== "object") return null;
+    return sourceObj.host_slot || sourceObj.antigravity_slot || null;
+  }
+
   function renderSwitcher(personas, slotInfo = null) {
     const list = Array.isArray(personas) ? personas : [];
-    const slot = slotInfo || (state.snap && state.snap.runtime && state.snap.runtime.antigravity_slot) || null;
+    const rt = (state.snap && state.snap.runtime) || {};
+    const caps = getHostCapabilities(rt);
+    const hostName = getHostDisplayName(rt);
+    const slot = caps.slot_status ? (slotInfo || getHostSlot(rt)) : null;
     if (slot && slot.configured) {
       if (slot.synced) {
         els.switcherCount.textContent = `${list.length} · SYNC`;
         els.switcherCount.classList.remove("slot-desync");
         els.switcherCount.classList.add("slot-synced");
-        els.switcherCount.title = `Antigravity 슬롯(${slot.slot_plugin}) AGENTS.md 일치 확인`;
+        els.switcherCount.title = `${hostName} 슬롯(${slot.slot_plugin}) 동기화 일치 확인`;
       } else {
         const actual = slot.detected_persona || "불일치";
         els.switcherCount.textContent = `DESYNC · ${list.length}`;
         els.switcherCount.classList.remove("slot-synced");
         els.switcherCount.classList.add("slot-desync");
-        els.switcherCount.title = `AGENTS.md 슬롯 불일치(현재 파일: ${actual}) — 활성 페르소나를 눌러 재동기화하십시오`;
+        els.switcherCount.title = `${hostName} 슬롯 불일치(현재 파일: ${actual}) — 활성 페르소나를 눌러 재동기화하십시오`;
       }
     } else {
       els.switcherCount.textContent = `${list.length}`;
@@ -1670,15 +1716,15 @@
       if (isResync) {
         state.activeVisualSig = "";
       }
-      const slot = data.antigravity_slot || null;
+      const slot = getHostSlot(data);
       const disp = data.display_name || personaId;
       if (slot && slot.configured && !slot.synced) {
-        showToast(`전환 경고: ${disp} — AGENTS.md 슬롯 불일치 감지`);
+        showToast(`전환 경고: ${disp} — 호스트 슬롯 불일치 감지`);
       } else if (slot && slot.configured && slot.synced) {
         showToast(
           isResync
-            ? `재동기화 완료: ${disp} · AGENTS.md 확인`
-            : `페르소나 전환: ${disp} · AGENTS.md 확인`
+            ? `재동기화 완료: ${disp} · 호스트 슬롯 확인`
+            : `페르소나 전환: ${disp} · 호스트 슬롯 확인`
         );
       } else {
         showToast(
@@ -1732,12 +1778,44 @@
 
   function syncRuntimeControls(runtime) {
     const rt = runtime || {};
+    const caps = getHostCapabilities(rt);
+    const hostName = getHostDisplayName(rt);
     const remoteMode = rt.gateway_mode === "remote" || state.isRemote;
     state.isRemote = remoteMode;
     if (els.remotePill) els.remotePill.classList.toggle("hidden", !remoteMode);
     if (els.btnLogout) els.btnLogout.classList.toggle("hidden", !remoteMode);
-    const canNewChat = Boolean(rt.conversations_available) && (!remoteMode || rt.remote_allow_new_chat !== false);
-    if (els.btnNewChat) els.btnNewChat.classList.toggle("hidden", !canNewChat);
+
+    // Capability-driven telemetry & quota card visibility
+    if (els.ctxCard) els.ctxCard.classList.toggle("hidden", !caps.telemetry);
+    if (els.kvCard) els.kvCard.classList.toggle("hidden", !caps.telemetry);
+    if (els.quotaCard) els.quotaCard.classList.toggle("hidden", !caps.quota);
+    if (els.metricsDeck) {
+      els.metricsDeck.classList.toggle("hidden", !caps.telemetry && !caps.quota);
+    }
+
+    const canNewChat =
+      Boolean(caps.conversations && rt.conversations_available) &&
+      (!remoteMode || rt.remote_allow_new_chat !== false);
+    if (els.btnNewChat) {
+      els.btnNewChat.classList.toggle("hidden", !canNewChat);
+      els.btnNewChat.title = `${hostName} 새 채팅 생성`;
+    }
+    if (els.ncHostEyebrow) {
+      els.ncHostEyebrow.textContent = `${hostName.toUpperCase()} · CONVERSATION SERVICE`;
+    }
+    if (els.ncOpenWeb) {
+      const rawUrl = String(rt.host_web_url || "").trim();
+      const safeUrl = /^https?:\/\//i.test(rawUrl) ? rawUrl : "";
+      if (safeUrl) {
+        els.ncOpenWeb.href = safeUrl;
+        els.ncOpenWeb.textContent = `${hostName} 웹에서 열기 ↗`;
+        els.ncOpenWeb.classList.remove("hidden");
+      } else {
+        els.ncOpenWeb.removeAttribute("href");
+        els.ncOpenWeb.classList.add("hidden");
+      }
+    }
+
     const hubMeta = rt.local_hub || {};
     const qPending = Math.max(0, Number(hubMeta.quarantine_pending || 0));
     if (els.hubQBadge) {
@@ -1981,7 +2059,7 @@
         renderTelemetry(data.telemetry);
         renderQuota(data.quota, data.telemetry);
         renderCouncilRemote(data);
-        renderSwitcher(data.personas, data.runtime && data.runtime.antigravity_slot);
+        renderSwitcher(data.personas, getHostSlot(data.runtime));
         await syncStageAndCouncil(data);
       }
     } catch {
@@ -2360,7 +2438,7 @@
             els.ncCreatedMsg.textContent = `${swText}새 채팅이 생성되었습니다. 웹 리모트 목록을 새로고침하면 바로 이어서 대화할 수 있습니다.`;
           }
         }
-        showToast("새 Antigravity 채팅 생성 완료");
+        showToast(`새 ${getHostDisplayName(state.snap && state.snap.runtime)} 채팅 생성 완료`);
         state.etag = "";
         poll({ force: true });
       } catch (err) {

@@ -12,6 +12,7 @@ from .storage import DEFAULT_DB_PATH, PalaceStorage, compress_text, decompress_t
 
 VALID_HALLS = {"fact", "preference", "decision", "episode", "chat", "emotion", "rule"}
 NON_DEDUPE_HALLS = {"chat", "episode", "emotion"}
+DEFAULT_SOURCE_APP = "unknown"
 
 
 def _normalize_tags(tags: Any) -> str:
@@ -109,7 +110,7 @@ class MemoryPalace:
         room: str = "notes",
         hall: str = "fact",
         author: Optional[str] = None,
-        source_app: str = "antigravity",
+        source_app: str = DEFAULT_SOURCE_APP,
         tags: Any = "",
         importance: int = 3,
         pinned: bool = False,
@@ -157,7 +158,7 @@ class MemoryPalace:
                         (
                             resolved_hall,
                             resolved_author,
-                            str(source_app or "antigravity"),
+                            str(source_app or DEFAULT_SOURCE_APP).strip() or DEFAULT_SOURCE_APP,
                             blob,
                             raw_bytes,
                             norm_tags,
@@ -198,7 +199,7 @@ class MemoryPalace:
                     resolved_room,
                     resolved_hall,
                     resolved_author,
-                    str(source_app or "antigravity"),
+                    str(source_app or DEFAULT_SOURCE_APP).strip() or DEFAULT_SOURCE_APP,
                     clean_title,
                     blob,
                     raw_bytes,
@@ -233,7 +234,7 @@ class MemoryPalace:
         body: str,
         channel: str = "main",
         author: Optional[str] = None,
-        source_app: str = "antigravity",
+        source_app: str = DEFAULT_SOURCE_APP,
         title: Optional[str] = None,
         tags: Any = "",
         importance: int = 2,
@@ -268,7 +269,7 @@ class MemoryPalace:
         importance: Optional[int] = None,
         pinned: Optional[bool] = None,
         author: Optional[str] = None,
-        source_app: str = "antigravity",
+        source_app: Optional[str] = None,
         allow_cross_scope: bool = False,
     ) -> Dict[str, Any]:
         allowed = self.registry.allowed_scopes(persona, "default")
@@ -305,7 +306,7 @@ class MemoryPalace:
                     old_row["room"],
                     old_row["hall"],
                     resolved_author,
-                    str(source_app or old_row["source_app"]),
+                    str(source_app or old_row["source_app"] or DEFAULT_SOURCE_APP).strip() or DEFAULT_SOURCE_APP,
                     resolved_title,
                     blob,
                     raw_bytes,

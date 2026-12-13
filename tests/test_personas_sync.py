@@ -687,7 +687,7 @@ class TestPersonaHubAndDynamicAddons(unittest.TestCase):
             app.var_council_model.set("gemini-4-neon-low")
             app.var_council_effort.set("xhigh")
             self.assertEqual(app.var_council_model.get(), "gemini-4-neon")
-            self.assertIn("agy CLI", app.var_council_route_hint.get())
+            self.assertIn("TurnRunner", app.var_council_route_hint.get())
 
             # Non-blocking model picker opens immediately from disk cache without freezing Tk loop
             app._model_catalog_mem = {

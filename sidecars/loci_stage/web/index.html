@@ -31,7 +31,7 @@
           <span>Hub</span>
           <span class="hub-q-badge hidden" id="hub-q-badge">0</span>
         </button>
-        <button type="button" class="chip-btn new-chat-btn hidden" id="btn-new-chat" aria-label="새 채팅 생성" title="Antigravity 새 채팅 생성">+ 새 채팅</button>
+        <button type="button" class="chip-btn new-chat-btn hidden" id="btn-new-chat" aria-label="새 채팅 생성" title="호스트 새 채팅 생성">+ 새 채팅</button>
         <span class="state-pill" id="activity-pill" data-state="idle">
           <span class="state-dot" aria-hidden="true"></span>
           <span id="activity-label">IDLE</span>
@@ -153,9 +153,9 @@
       </section>
 
       <!-- 3. Telemetry Deck: Context Compaction + KV Cache + Fail-Closed Quota -->
-      <div class="metrics-deck">
+      <div class="metrics-deck" id="metrics-deck">
         <!-- Context Compaction Gauge -->
-        <section class="card metric-card" aria-labelledby="ctx-heading">
+        <section class="card metric-card" id="ctx-card" aria-labelledby="ctx-heading">
           <div class="card-head">
             <h2 id="ctx-heading" class="eyebrow">CONTEXT · COMPACTION</h2>
             <span class="mono-strong" id="ctx-pct">0.0%</span>
@@ -178,7 +178,7 @@
         </section>
 
         <!-- KV Cache Hit Rate -->
-        <section class="card metric-card" aria-labelledby="kv-heading">
+        <section class="card metric-card" id="kv-card" aria-labelledby="kv-heading">
           <div class="card-head">
             <h2 id="kv-heading" class="eyebrow">KV CACHE HIT</h2>
             <span class="mono-strong" id="kv-last-pct">0.0%</span>
@@ -201,7 +201,7 @@
         </section>
 
         <!-- Fail-Closed Quota Bar -->
-        <section class="card metric-card quota-card" aria-labelledby="quota-heading">
+        <section class="card metric-card quota-card" id="quota-card" aria-labelledby="quota-heading">
           <div class="card-head">
             <h2 id="quota-heading" class="eyebrow">QUOTA · FAIL-CLOSED</h2>
             <span class="tier-pill" id="quota-tier">OFFLINE</span>
@@ -240,12 +240,12 @@
     </form>
   </div>
 
-  <!-- Antigravity New Chat Launcher Dialog -->
+  <!-- Host New Chat Launcher Dialog -->
   <dialog id="new-chat-dialog" class="volt-dialog" closedby="any" aria-labelledby="nc-title-heading">
     <form id="new-chat-form" class="dialog-inner">
       <div class="dialog-head">
         <div>
-          <p class="eyebrow">ANTIGRAVITY · CONVERSATION SERVICE</p>
+          <p class="eyebrow" id="nc-host-eyebrow">HOST · CONVERSATION SERVICE</p>
           <h2 id="nc-title-heading" class="dialog-title">새 채팅 시작</h2>
         </div>
         <button type="button" class="icon-btn" id="btn-nc-close" aria-label="닫기" title="닫기">✕</button>
@@ -294,7 +294,7 @@
             <span class="mono-meta" id="nc-created-id"></span>
           </div>
           <p class="field-hint" id="nc-created-msg"></p>
-          <a class="btn outline nc-open-web" href="https://antigravity.google.com" target="_blank" rel="noopener noreferrer">Antigravity 웹에서 열기 ↗</a>
+          <a class="btn outline nc-open-web hidden" id="nc-open-web" href="#" target="_blank" rel="noopener noreferrer">호스트 웹에서 열기 ↗</a>
         </div>
 
         <div class="recent-wrap" id="nc-recent-wrap">

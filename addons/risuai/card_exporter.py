@@ -1,17 +1,15 @@
-"""Character Card V3 (`.charx`) one-way SSOT exporter for Method of Loci companions.
+"""Deprecated Character Card V3 (`.charx`) one-way SSOT exporter for Method of Loci companions.
 
-Follows RisuAI main (`7b2e80b`) CCv3 archive rules:
-- Pure Python standard library (`zipfile`, `json`, `pathlib`) with zero external dependencies.
-- Embeds `data.extensions.loci.companion_id` AND `data.extensions.risuai.defaultVariables`
-  (`loci_card_companion_id=<id>`) so official companion cards are verified fail-closed inside
-  PocketRisu/RisuAI without requiring `dbWrite` or heuristics.
-- Preserves RisuAI's exact asset URI prefix spelling (`embeded://`).
+Superseded in v2.0.0 by the unified Plugin + Module dynamic injection architecture.
+Kept as a DeprecationWarning compatibility stub throughout v4.x and scheduled for
+removal in v5.0.0.
 """
 
 from __future__ import annotations
 
 import json
 import time
+import warnings
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -21,6 +19,15 @@ from loci.registry import PersonaStore, slugify_persona_id
 CCV3_SPEC = "chara_card_v3"
 CCV3_SPEC_VERSION = "3.0"
 LOCI_CARD_SCHEMA = "method-of-loci/v1"
+
+
+def _warn_deprecated(symbol: str) -> None:
+    warnings.warn(
+        f"addons.risuai.card_exporter.{symbol} is deprecated since v2.0.0 and will be removed in v5.0.0; "
+        "use the unified Plugin + Module dynamic injection workflow instead.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
 
 
 def _guess_asset_ext(path: Path) -> str:
@@ -43,6 +50,7 @@ def build_ccv3_card_json(
     avatar_ext: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Builds a standards-compliant Character Card V3 JSON dictionary for one Loci companion."""
+    _warn_deprecated("build_ccv3_card_json")
     pid = slugify_persona_id(persona_id)
     if not pid:
         raise ValueError("persona_id is required")
@@ -123,6 +131,7 @@ def export_persona_charx(
     addon_id: str = "risuai",
 ) -> Dict[str, Any]:
     """Exports one Method of Loci persona as a Character Card V3 `.charx` archive."""
+    _warn_deprecated("export_persona_charx")
     rec = store.get_persona(persona_id)
     if not rec:
         raise ValueError(f"Persona '{persona_id}' not found")

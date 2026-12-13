@@ -11,17 +11,90 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from loci import CANONICAL_MOODS, DEFAULT_DB_PATH, MemoryPalace, PersonaMoodStore
+from loci.palace import DEFAULT_SOURCE_APP
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+
+_VERSION_SUFFIX_RE = re.compile(
+    r"(?:[\s/@_-]+v?\d+(?:\.\d+){1,3}(?:-[0-9a-zA-Z.-]+)?|[\s/@]+v\d+)$",
+    re.IGNORECASE,
+)
+_NON_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
+_MULTI_DASH_RE = re.compile(r"-{2,}")
+
+GENERIC_MCP_CLIENT_NAMES = frozenset(
+    {
+        "",
+        "unknown",
+        "default",
+        "client",
+        "mcp",
+        "mcp-client",
+        "mcp-python",
+        "mcp-sdk",
+        "python-sdk",
+        "typescript-sdk",
+        "node-sdk",
+        "fastmcp",
+        "modelcontextprotocol",
+        "sdk",
+    }
+)
+
+_MCP_CLIENT_ALIAS_RULES: Tuple[Tuple[str, str], ...] = (
+    ("antigravity", "antigravity"),
+    ("google-antigravity", "antigravity"),
+    ("agy", "antigravity"),
+    ("claude-code", "claude-code"),
+    ("claude-desktop", "claude-desktop"),
+    ("claude-ai", "claude-desktop"),
+    ("claude", "claude-desktop"),
+    ("cursor", "cursor"),
+    ("openai-codex", "codex"),
+    ("codex", "codex"),
+    ("windsurf", "windsurf"),
+    ("cline", "cline"),
+    ("pocketrisu", "risuai"),
+    ("risuai", "risuai"),
+    ("risu", "risuai"),
+    ("dune-ai", "dune_ai"),
+    ("dune_ai", "dune_ai"),
+)
+
+
+def normalize_mcp_source_app(raw_name: Any) -> str:
+    """Normalizes an MCP clientInfo.name or operator source_app identifier.
+
+    Strips version suffixes, lowercases, maps known host aliases to canonical IDs,
+    and rejects generic SDK names (returning empty string so caller falls back).
+    """
+    text = str(raw_name or "").strip()
+    if not text:
+        return ""
+    cleaned = text
+    for _ in range(3):
+        stripped = _VERSION_SUFFIX_RE.sub("", cleaned).strip()
+        if stripped == cleaned:
+            break
+        cleaned = stripped
+    slug = _NON_SLUG_RE.sub("-", cleaned.lower())
+    slug = _MULTI_DASH_RE.sub("-", slug).strip("-_")
+    if not slug or slug in GENERIC_MCP_CLIENT_NAMES:
+        return ""
+    for prefix, canonical in _MCP_CLIENT_ALIAS_RULES:
+        if slug == prefix or slug.startswith(prefix + "-") or slug.startswith(prefix + "_"):
+            return canonical
+    return slug[:48]
 
 MCP_TOOLS: List[Dict[str, Any]] = [
     {
@@ -204,13 +277,15 @@ def _format_recall_compact(rows: List[Dict[str, Any]]) -> str:
 
 
 class LociMCPServer:
-    """Stateless-per-call handler backed by a single WAL SQLite MemoryPalace."""
+    """Session-scoped MCP handler backed by a single WAL SQLite MemoryPalace."""
 
     def __init__(
         self,
         db_path: Path | str = DEFAULT_DB_PATH,
         default_persona: Optional[str] = None,
         personas_dir: Optional[Path | str] = None,
+        source_app: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
     ) -> None:
         self.db_path = str(db_path)
         self.default_persona = default_persona
@@ -219,13 +294,55 @@ class LociMCPServer:
             Path(self.db_path).parent / "persona_mood.json",
             personas_dir=personas_dir or getattr(self.palace.registry, "personas_dir", None),
         )
+        env_map = env if env is not None else os.environ
+        self._cli_source_app: str = normalize_mcp_source_app(source_app)
+        self._env_source_app: str = normalize_mcp_source_app(env_map.get("LOCI_SOURCE_APP", ""))
+        self._session_ctx: Dict[str, str] = {
+            "client_source_app": "",
+            "raw_client_name": "",
+        }
+        self._refresh_session_source_app(self._session_ctx)
+
+    def _refresh_session_source_app(self, session_ctx: Dict[str, str]) -> Tuple[str, str]:
+        if self._cli_source_app:
+            src, via = self._cli_source_app, "cli"
+        elif self._env_source_app:
+            src, via = self._env_source_app, "env"
+        elif session_ctx.get("client_source_app"):
+            src, via = session_ctx["client_source_app"], "client_info"
+        else:
+            src, via = DEFAULT_SOURCE_APP, "default"
+        session_ctx["effective_source_app"] = src
+        session_ctx["source_app_via"] = via
+        return src, via
+
+    @property
+    def effective_source_app(self) -> str:
+        src, _via = self._refresh_session_source_app(self._session_ctx)
+        return src
+
+    @property
+    def source_app_via(self) -> str:
+        _src, via = self._refresh_session_source_app(self._session_ctx)
+        return via
+
+    def resolve_effective_source_app(self, session_ctx: Optional[Dict[str, str]] = None) -> Tuple[str, str]:
+        ctx = session_ctx if session_ctx is not None else self._session_ctx
+        return self._refresh_session_source_app(ctx)
 
     def close(self) -> None:
         self.palace.close()
 
-    def call_tool(self, name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
+    def call_tool(
+        self,
+        name: str,
+        args: Dict[str, Any],
+        *,
+        session_ctx: Optional[Dict[str, str]] = None,
+    ) -> Tuple[str, bool]:
         args = args or {}
         persona = args.get("persona") or self.default_persona or self.palace.registry.default_persona
+        active_source_app, _via = self.resolve_effective_source_app(session_ctx)
 
         try:
             if name == "loci_wakeup":
@@ -275,7 +392,7 @@ class LociMCPServer:
                     room=room,
                     hall=str(args.get("hall") or ("chat" if wing == "lounge" else "fact")),
                     author=args.get("author"),
-                    source_app="antigravity",
+                    source_app=active_source_app,
                     title=str(args["title"]),
                     body=str(args.get("body") or ""),
                     tags=args.get("tags") or "",
@@ -295,7 +412,7 @@ class LociMCPServer:
                     body=str(args.get("body") or ""),
                     tags=args.get("tags"),
                     importance=args.get("importance"),
-                    source_app="antigravity",
+                    source_app=active_source_app,
                 )
                 return (
                     f"superseded #{res['old_id']} -> #{res['new_id']} [{res['scope']}|{res['wing']}/{res['room']}] {res['title']}",
@@ -329,16 +446,27 @@ class LociMCPServer:
         except Exception as exc:
             return f"Error in {name}: {exc}", True
 
-    def handle_request(self, msg: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def handle_request(
+        self,
+        msg: Dict[str, Any],
+        *,
+        session_ctx: Optional[Dict[str, str]] = None,
+    ) -> Optional[Dict[str, Any]]:
         method = msg.get("method")
         req_id = msg.get("id")
         params = msg.get("params") or {}
+        ctx = session_ctx if session_ctx is not None else self._session_ctx
 
         # Notifications have no id and expect no response.
         if req_id is None:
             return None
 
         if method == "initialize":
+            client_info = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+            raw_client = str(client_info.get("name") or "").strip()
+            ctx["raw_client_name"] = raw_client
+            ctx["client_source_app"] = normalize_mcp_source_app(raw_client)
+            self._refresh_session_source_app(ctx)
             req_ver = str(params.get("protocolVersion") or SUPPORTED_PROTOCOLS[0])
             ver = req_ver if req_ver in SUPPORTED_PROTOCOLS else SUPPORTED_PROTOCOLS[0]
             return {
@@ -364,7 +492,7 @@ class LociMCPServer:
         if method == "tools/call":
             tool_name = str(params.get("name") or "")
             tool_args = params.get("arguments") or {}
-            text, is_error = self.call_tool(tool_name, tool_args)
+            text, is_error = self.call_tool(tool_name, tool_args, session_ctx=ctx)
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
@@ -416,8 +544,16 @@ def _write_message(stdout_buf, payload: Dict[str, Any], framing: str) -> None:
     stdout_buf.flush()
 
 
-def serve_stdio(db_path: Path | str = DEFAULT_DB_PATH, default_persona: Optional[str] = None) -> None:
-    server = LociMCPServer(db_path=db_path, default_persona=default_persona)
+def serve_stdio(
+    db_path: Path | str = DEFAULT_DB_PATH,
+    default_persona: Optional[str] = None,
+    source_app: Optional[str] = None,
+) -> None:
+    server = LociMCPServer(
+        db_path=db_path,
+        default_persona=default_persona,
+        source_app=source_app,
+    )
     stdin_buf = sys.stdin.buffer
     stdout_buf = sys.stdout.buffer
     try:
@@ -441,8 +577,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Method of Loci stdio MCP server")
     parser.add_argument("--db", default=os.environ.get("LOCI_DB_PATH", str(DEFAULT_DB_PATH)))
     parser.add_argument("--persona", default=os.environ.get("LOCI_DEFAULT_PERSONA") or None)
+    parser.add_argument(
+        "--source-app",
+        default=None,
+        help="Explicit source_app override (precedence: --source-app > LOCI_SOURCE_APP > clientInfo.name > unknown)",
+    )
     args = parser.parse_args()
-    serve_stdio(db_path=args.db, default_persona=args.persona)
+    serve_stdio(db_path=args.db, default_persona=args.persona, source_app=args.source_app)
     return 0
 
 

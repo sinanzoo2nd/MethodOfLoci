@@ -1,9 +1,10 @@
-"""Method of Loci — Zero-Hook Antigravity Native Sidecar HTTP Server (`loci-stage`).
+"""Method of Loci — App-Neutral Persona Stage & Local HTTP Hub Server (`loci-stage`).
 
 Pure Python 3 standard library (`http.server`, `urllib`, `json`, `pathlib`).
-Implements Antigravity's native sidecar runtime contract:
-- Binds `127.0.0.1:${ANTIGRAVITY_SIDECAR_WEB_PORT}`
-- Serves `/preload.js` from `<appData>/lib/node_modules/sidecar_sdk/preload.js` (with fallback stub)
+Delegates host-specific telemetry, quota, conversations, slot inspection, preload script,
+and host runtime environment resolution to an injected `StageHostProvider`.
+- Option B precedence: explicit CLI args > host runtime env > neutral `LOCI_STAGE_*` env > defaults
+- Serves `/preload.js` from host provider (with standalone fallback stub)
 - Rewrites relative HTML `href`/`src` links with `?token=&conversationId=` when present
 - Validates `X-Sidecar-Token` / `?token=` on mutating POST endpoints
 - Strictly never reads or returns model reasoning (`thinking`) text
@@ -28,7 +29,7 @@ from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Deque, Dict, Optional, Sequence, Tuple
+from typing import Any, Deque, Dict, List, Mapping, Optional, Sequence, Tuple
 
 SIDECAR_DIR = Path(__file__).resolve().parent
 WEB_DIR = SIDECAR_DIR / "web"
@@ -68,7 +69,7 @@ from sidecars.loci_stage.hub_router import ADGUARD_WFP_HINT, HUB_API_VERSION, Hu
 MAX_POST_BYTES = 1024 * 1024  # 1 MiB
 HTML_ATTR_RE = re.compile(r'\b(href|src)=(["\'])(/[^"\'\s>]*)\2')
 
-PRELOAD_STUB_JS = """// Standalone fallback stub when Antigravity sidecar_sdk/preload.js is absent.
+PRELOAD_STUB_JS = """// Standalone fallback stub when host preload.js is absent.
 (function () {
   if (!window.sidecar) {
     const p = new URLSearchParams(window.location.search);
@@ -115,7 +116,7 @@ REMOTE_PRELOAD_JS = """// Method of Loci Remote PWA preload (cookie-session + CS
 PWA_MANIFEST_JSON: Dict[str, Any] = {
     "name": "Persona Stage · Method of Loci",
     "short_name": "Persona Stage",
-    "description": "Mobile remote stage, 2.5D puppet, persona switcher, and Antigravity new chat launcher.",
+    "description": "Mobile remote stage, 2.5D puppet, persona switcher, and host conversation launcher.",
     "start_url": "/",
     "scope": "/",
     "display": "standalone",
@@ -131,6 +132,126 @@ PWA_MANIFEST_JSON: Dict[str, Any] = {
         }
     ],
 }
+
+
+def _parse_valid_port(raw: Any) -> Optional[int]:
+    if raw is None or isinstance(raw, bool):
+        return None
+    text = str(raw).strip()
+    if not text or not text.isdigit():
+        return None
+    val = int(text)
+    if 1 <= val <= 65535:
+        return val
+    return None
+
+
+def resolve_stage_runtime_config(
+    env: Optional[Mapping[str, str]] = None,
+    *,
+    cli_port: Optional[int] = None,
+    cli_token: Optional[str] = None,
+    host_runtime: Optional[Mapping[str, Any]] = None,
+    default_port: int = DEFAULT_LOCAL_HUB_PORT,
+) -> Dict[str, Any]:
+    """Resolves Stage port and UI auth token using Option B precedence.
+
+    Precedence:
+      1. Explicit CLI arguments (`--port`, `--ui-token`)
+      2. Host runtime-injected environment variables (resolved by `StageHostProvider`)
+      3. Neutral environment variables (`LOCI_STAGE_PORT`, `LOCI_STAGE_UI_TOKEN`)
+      4. Built-in defaults (`default_port`, `""`)
+
+    Prevents host/neutral split-brain: when a host runtime session is active (either
+    host port or host token is injected), neutral env vars are not mixed across the
+    sibling key unless explicitly overridden via CLI flags.
+    """
+    env_map: Mapping[str, str] = env if env is not None else os.environ
+    hmap: Mapping[str, Any] = host_runtime if isinstance(host_runtime, Mapping) else {}
+    warnings_out: List[str] = []
+
+    raw_host_port = str(hmap.get("port") or "").strip()
+    host_port_key = str(hmap.get("port_env_key") or "host_env:port").strip()
+    host_port = _parse_valid_port(raw_host_port)
+    if raw_host_port and host_port is None:
+        warnings_out.append(f"invalid host port value in {host_port_key}; ignoring")
+
+    host_token = str(hmap.get("auth_token") or "").strip()
+    host_token_key = str(hmap.get("token_env_key") or "host_env:token").strip()
+    host_session = bool(hmap.get("host_session")) or (host_port is not None) or bool(host_token)
+
+    raw_neutral_port = str(env_map.get("LOCI_STAGE_PORT") or "").strip()
+    neutral_port = _parse_valid_port(raw_neutral_port)
+    if raw_neutral_port and neutral_port is None:
+        warnings_out.append("invalid port value in LOCI_STAGE_PORT; ignoring")
+
+    neutral_token = str(env_map.get("LOCI_STAGE_UI_TOKEN") or "").strip()
+
+    # 1. Port resolution
+    cli_port_valid = _parse_valid_port(cli_port)
+    if cli_port is not None and cli_port_valid is None:
+        warnings_out.append("invalid CLI --port value; ignoring")
+
+    if cli_port_valid is not None:
+        final_port = cli_port_valid
+        port_source = "cli"
+    elif host_port is not None:
+        final_port = host_port
+        port_source = f"host:{host_port_key}"
+        if neutral_port is not None and neutral_port != host_port:
+            warnings_out.append(
+                f"port conflict: using {host_port_key}={host_port} over LOCI_STAGE_PORT={neutral_port}"
+            )
+    elif host_session:
+        final_port = int(default_port)
+        port_source = "default"
+        if neutral_port is not None:
+            warnings_out.append(
+                f"host session active: ignoring LOCI_STAGE_PORT={neutral_port} to prevent split-brain"
+            )
+    elif neutral_port is not None:
+        final_port = neutral_port
+        port_source = "env:LOCI_STAGE_PORT"
+    else:
+        final_port = int(default_port)
+        port_source = "default"
+
+    # 2. UI auth token resolution
+    cli_tok_clean = str(cli_token or "").strip() if cli_token is not None else ""
+    if cli_token is not None:
+        final_token = cli_tok_clean
+        token_source = "cli"
+    elif host_token:
+        final_token = host_token
+        token_source = f"host:{host_token_key}"
+        if neutral_token and neutral_token != host_token:
+            warnings_out.append(
+                f"token conflict: using {host_token_key} ({mask_hub_token(host_token)}) "
+                f"over LOCI_STAGE_UI_TOKEN ({mask_hub_token(neutral_token)})"
+            )
+    elif host_session:
+        final_token = ""
+        token_source = "host:empty"
+        if neutral_token:
+            warnings_out.append(
+                f"host session active: ignoring LOCI_STAGE_UI_TOKEN ({mask_hub_token(neutral_token)}) "
+                "to prevent split-brain"
+            )
+    elif neutral_token:
+        final_token = neutral_token
+        token_source = "env:LOCI_STAGE_UI_TOKEN"
+    else:
+        final_token = ""
+        token_source = "default"
+
+    return {
+        "port": final_port,
+        "port_source": port_source,
+        "auth_token": final_token,
+        "token_source": token_source,
+        "host_session": host_session,
+        "warnings": warnings_out,
+    }
 
 
 class _AuthRateLimiter:
@@ -408,6 +529,9 @@ class SidecarState:
         remote_store: Optional[RemoteGatewayStore] = None,
         hub_auth_store: Optional[LocalHubConfigStore] = None,
         hub_router: Optional[HubRouter] = None,
+        host_id: Optional[str] = None,
+        env: Optional[Mapping[str, str]] = None,
+        cli_port: Optional[int] = None,
     ) -> None:
         self.personas_dir = Path(personas_dir)
         self.db_path = Path(db_path)
@@ -415,14 +539,7 @@ class SidecarState:
         self.web_dir = Path(web_dir)
         self.vendor_dir = Path(vendor_dir)
 
-        if auth_token is None:
-            auth_token = (
-                os.environ.get("ANTIGRAVITY_SIDECAR_UI_TOKEN")
-                or os.environ.get("ANTIGRAVITY_SIDECAR_AUTH_TOKEN")
-                or os.environ.get("ANTIGRAVITY_SIDECAR_WEB_TOKEN")
-                or ""
-            ).strip()
-        self.auth_token = auth_token
+        env_map: Mapping[str, str] = env if env is not None else os.environ
 
         self.store = PersonaStore(self.personas_dir)
         self.store.ensure_initialized()
@@ -455,25 +572,64 @@ class SidecarState:
         if host_provider is not None:
             self.host_provider: StageHostProvider = host_provider
         else:
-            host_kwargs: Dict[str, Any] = {
-                "app_data_dir": app_data_dir,
-                "scanner": scanner,
-                "quota_client": quota_client,
-                "conversations_client": conversations_client,
-                "slot_inspector": self._inspect_antigravity_slot,
-            }
-            resolved_host = resolve_addon_stage_host(
-                self.addons_dir,
-                preferred_id="antigravity",
-                **host_kwargs,
+            requested_host = (
+                str(host_id).strip().lower()
+                if host_id is not None and str(host_id).strip()
+                else str(env_map.get("LOCI_STAGE_HOST") or "").strip().lower()
             )
-            if resolved_host is None and self.addons_dir.resolve() != DEFAULT_ADDONS_DIR.resolve():
+            if requested_host in ("neutral", "none", "standalone"):
+                self.host_provider = NullStageHostProvider()
+            else:
+                host_kwargs: Dict[str, Any] = {
+                    "app_data_dir": app_data_dir,
+                    "scanner": scanner,
+                    "quota_client": quota_client,
+                    "conversations_client": conversations_client,
+                    "store": self.store,
+                }
+                preferred_host: Optional[str] = requested_host or None
                 resolved_host = resolve_addon_stage_host(
-                    DEFAULT_ADDONS_DIR,
-                    preferred_id="antigravity",
+                    self.addons_dir,
+                    preferred_id=preferred_host,
                     **host_kwargs,
                 )
-            self.host_provider = resolved_host if resolved_host is not None else NullStageHostProvider()
+                if resolved_host is None and self.addons_dir.resolve() != DEFAULT_ADDONS_DIR.resolve():
+                    resolved_host = resolve_addon_stage_host(
+                        DEFAULT_ADDONS_DIR,
+                        preferred_id=preferred_host,
+                        **host_kwargs,
+                    )
+                self.host_provider = resolved_host if resolved_host is not None else NullStageHostProvider()
+
+        host_runtime: Dict[str, Any] = {}
+        env_resolver = getattr(self.host_provider, "resolve_runtime_env", None)
+        if callable(env_resolver):
+            try:
+                res_env = env_resolver(env_map)
+                if isinstance(res_env, Mapping):
+                    host_runtime = dict(res_env)
+            except Exception:
+                host_runtime = {}
+
+        resolved_cfg = resolve_stage_runtime_config(
+            env_map,
+            cli_port=cli_port,
+            cli_token=auth_token,
+            host_runtime=host_runtime,
+            default_port=DEFAULT_LOCAL_HUB_PORT,
+        )
+        self.auth_token: str = str(resolved_cfg["auth_token"])
+        self.resolved_port: int = int(resolved_cfg["port"])
+        self.port_source: str = str(resolved_cfg["port_source"])
+        self.token_source: str = str(resolved_cfg["token_source"])
+        self.host_session_active: bool = bool(resolved_cfg["host_session"])
+        self.config_warnings: List[str] = list(resolved_cfg["warnings"])
+        for warn_msg in self.config_warnings:
+            try:
+                sys.stderr.write(f"[loci-stage] warning: {warn_msg}\n")
+                sys.stderr.flush()
+            except Exception:
+                pass
 
         self.app_data_dir = getattr(self.host_provider, "app_data_dir", None) or (
             Path(app_data_dir) if app_data_dir else None
@@ -610,12 +766,22 @@ class SidecarState:
                 "visual_management": "studio",
                 "gateway_mode": gateway_mode,
                 "host_id": self.host_provider.host_id,
+                "host_display_name": str(getattr(self.host_provider, "host_display_name", "") or self.host_provider.host_id),
+                "host_web_url": str(getattr(self.host_provider, "host_web_url", "") or ""),
                 "host_capabilities": self.host_provider.capabilities.to_dict(),
                 "conversations_available": self.host_provider.conversations_available(),
                 "remote_allow_new_chat": bool(rcfg.get("allow_new_chat", True)),
                 "default_model": str(rcfg.get("default_model") or "pro"),
                 "default_project_id": str(rcfg.get("default_project_id") or ""),
+                "host_slot": slot_status,
+                # Legacy alias mirrored throughout v4.x; scheduled for removal in v5.0.0
                 "antigravity_slot": slot_status,
+                "config_sources": {
+                    "port_source": self.port_source,
+                    "token_source": self.token_source,
+                    "host_session": self.host_session_active,
+                    "warnings": list(self.config_warnings),
+                },
                 "local_hub": {
                     "api_version": HUB_API_VERSION,
                     "api_base": "/api/v1",
@@ -637,36 +803,13 @@ class SidecarState:
             },
         }
 
-    def _inspect_antigravity_slot(self) -> Dict[str, Any]:
-        """Inspects whether the on-disk Antigravity `AGENTS.md` slot matches `default_persona`."""
-        try:
-            addon = self.engine.get_addon("antigravity")
-            if addon is not None and hasattr(addon, "inspect_slot_status"):
-                addon_cfg = dict(self.store.get_addon_config("antigravity"))
-                st = addon.inspect_slot_status(self.store, addon_cfg)
-                return {
-                    "configured": bool(st.get("configured")),
-                    "synced": bool(st.get("synced")),
-                    "active_persona": str(st.get("active_persona") or ""),
-                    "detected_persona": str(st.get("detected_persona") or ""),
-                    "slot_plugin": str(st.get("slot_plugin") or "Persona-Studio"),
-                    "mtime_ns": int(st.get("mtime_ns") or 0),
-                }
-        except Exception:
-            pass
-        return {
-            "configured": False,
-            "synced": False,
-            "active_persona": "",
-            "detected_persona": "",
-            "slot_plugin": "Persona-Studio",
-            "mtime_ns": 0,
-        }
-
     def switch_persona(self, persona_id: str) -> Dict[str, Any]:
         with self._switch_lock:
             res = self.engine.switch_persona(persona_id)
-            res["antigravity_slot"] = self.host_provider.inspect_slot_status()
+            slot_st = self.host_provider.inspect_slot_status()
+            res["host_slot"] = slot_st
+            # Legacy alias mirrored throughout v4.x; scheduled for removal in v5.0.0
+            res["antigravity_slot"] = slot_st
             return res
 
     def update_council_prefs(
@@ -939,6 +1082,21 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                     self._send_json({"error": "asset_not_found"}, status=404)
                     return
                 self._send_bytes(fpath.read_bytes(), content_type=ctype, cache_control="no-cache")
+                return
+
+            if pathname == "/api/health":
+                self._send_json(
+                    {
+                        "ok": True,
+                        "host_id": state.host_provider.host_id,
+                        "gateway_mode": gateway_mode,
+                        "port_source": state.port_source,
+                        "token_source": state.token_source,
+                        "host_session": state.host_session_active,
+                        "warnings": list(state.config_warnings),
+                    },
+                    status=200,
+                )
                 return
 
             if pathname == "/api/auth/status":
@@ -1666,12 +1824,24 @@ class RemoteGatewayManager:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    env_port_raw = os.environ.get("ANTIGRAVITY_SIDECAR_WEB_PORT", "").strip()
-    default_port = int(env_port_raw) if env_port_raw.isdigit() else 8765
-
     parser = argparse.ArgumentParser(prog="loci-stage-sidecar")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=default_port)
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Explicit bind port (precedence: --port > host runtime env > LOCI_STAGE_PORT > 8765)",
+    )
+    parser.add_argument(
+        "--ui-token",
+        default=None,
+        help="Explicit Stage UI token override (precedence: --ui-token > host runtime env > LOCI_STAGE_UI_TOKEN)",
+    )
+    parser.add_argument(
+        "--host-provider",
+        default=None,
+        help="Explicit StageHostProvider addon id or 'neutral' (overrides LOCI_STAGE_HOST)",
+    )
     parser.add_argument("--personas-dir", default=str(DEFAULT_PERSONAS_DIR))
     parser.add_argument("--db", default=str(DEFAULT_DB_PATH))
     parser.add_argument("--addons-dir", default=str(DEFAULT_ADDONS_DIR))
@@ -1681,8 +1851,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         personas_dir=args.personas_dir,
         db_path=args.db,
         addons_dir=args.addons_dir,
+        auth_token=args.ui_token,
+        host_id=args.host_provider,
+        cli_port=args.port,
     )
-    server, _ = create_server(host=args.host, port=args.port, state=state, gateway_mode="sidecar")
+    listen_port = state.resolved_port
+    server, _ = create_server(host=args.host, port=listen_port, state=state, gateway_mode="sidecar")
     bound_port = int(server.server_address[1])
     hub_mgr = LocalHubServerManager(state, primary_port=bound_port)
     hub_mgr.start()

@@ -85,8 +85,8 @@ from loci.council import (  # noqa: E402
     requires_agy_backend,
     resolve_chair_id,
     resolve_council_participants,
-    run_agy_casual_async,
-    run_agy_council_async,
+    run_casual_async,
+    run_council_async,
     safe_sync_persona_mood,
     sanitize_casual_turn_output,
     sanitize_council_turn_output,
@@ -123,8 +123,9 @@ include_consensus = bool(raw_args.get("include_consensus", True))
 save_state = bool(raw_args.get("save_state", True))
 mood_ttl = float(raw_args.get("mood_ttl") or 180.0)
 backend_pref = str(raw_args.get("backend") or "auto").strip().lower()
-if backend_pref not in ("auto", "workflow", "agy"):
-    raise ValueError(f"Unsupported Args['backend']='{backend_pref}'. Use 'auto', 'workflow', or 'agy'.")
+preferred_runner = str(raw_args.get("runner") or "").strip() or None
+if backend_pref not in ("auto", "workflow", "agy", "runner") and preferred_runner is None:
+    preferred_runner = backend_pref
 turn_timeout = int(raw_args.get("turn_timeout") or DEFAULT_AGY_TURN_TIMEOUT_SEC)
 
 store = PersonaStore(personas_dir)
@@ -169,11 +170,15 @@ participants = resolve_council_participants(
 chair_id = resolve_chair_id(participants, store, requested_chair=raw_args.get("chair"))
 chair_member = next(p for p in participants if p["id"] == chair_id)
 
-use_agy = backend_pref == "agy" or (backend_pref == "auto" and requires_agy_backend(participants))
-active_backend = "agy" if use_agy else "workflow"
+use_runner = (
+    backend_pref not in ("auto", "workflow")
+    or preferred_runner is not None
+    or (backend_pref == "auto" and requires_agy_backend(participants))
+)
+active_backend = (preferred_runner or ("agy" if backend_pref == "agy" else "runner")) if use_runner else "workflow"
 
-if is_casual and use_agy:
-    cached_catalog = load_cached_model_catalog(data_dir / ".agy_models_cache.json")
+if is_casual and use_runner:
+    cached_catalog = load_cached_model_catalog(runner_id=preferred_runner, data_dir=data_dir)
     participants = apply_casual_efforts(
         participants,
         explicit_efforts=raw_args.get("efforts"),
@@ -196,10 +201,10 @@ session_id = f"{globals().get('CONVERSATION_ID', 'local')}:{globals().get('STEP_
 casual_conv_key = str(raw_args.get("session_key") or globals().get("CONVERSATION_ID") or "local").strip() or "local"
 reuse_session = bool(raw_args.get("reuse_session", True))
 
-if is_casual and use_agy:
+if is_casual and use_runner:
     casual_timeout = int(raw_args.get("turn_timeout") or DEFAULT_CASUAL_TIMEOUT_SEC)
     casual_session_store = CasualSessionStore(data_dir / "casual_sessions.json")
-    agy_res = await run_agy_casual_async(
+    runner_res = await run_casual_async(
         topic=topic,
         participants=participants,
         chair_id=chair_id,
@@ -218,10 +223,11 @@ if is_casual and use_agy:
         turn_timeout=casual_timeout,
         cwd=Path.cwd(),
         agy_bin=raw_args.get("agy_bin"),
+        preferred_runner=preferred_runner,
         log_fn=log,
         phase_fn=phase,
     )
-    print(agy_res["report"])
+    print(runner_res["report"])
 elif is_casual:
     import time as _t
 
@@ -446,8 +452,8 @@ elif is_casual:
     finally:
         for pid in list(member_agents.keys()):
             del member_agents[pid]
-elif use_agy:
-    agy_res = await run_agy_council_async(
+elif use_runner:
+    runner_res = await run_council_async(
         topic=topic,
         participants=participants,
         chair_id=chair_id,
@@ -464,10 +470,11 @@ elif use_agy:
         turn_timeout=turn_timeout,
         cwd=Path.cwd(),
         agy_bin=raw_args.get("agy_bin"),
+        preferred_runner=preferred_runner,
         log_fn=log,
         phase_fn=phase,
     )
-    print(agy_res["report"])
+    print(runner_res["report"])
 else:
     replay_logger = CouncilReplayLogger(data_dir / "council_replays", session_id=session_id) if save_state else None
     if save_state:

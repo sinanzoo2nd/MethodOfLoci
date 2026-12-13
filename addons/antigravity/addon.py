@@ -75,6 +75,7 @@ def build_plugin_mcp_config(
                 "args": [str(mcp_script)],
                 "env": {
                     "PYTHONUTF8": "1",
+                    "LOCI_SOURCE_APP": "antigravity",
                 },
             }
         }
@@ -626,6 +627,8 @@ class AntigravityAddon(AddonPlugin):
             quota_client=kwargs.get("quota_client"),
             conversations_client=kwargs.get("conversations_client"),
             slot_inspector=kwargs.get("slot_inspector"),
+            store=kwargs.get("store"),
+            addon=self,
         )
 
 

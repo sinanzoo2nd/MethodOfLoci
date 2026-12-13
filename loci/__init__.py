@@ -38,6 +38,7 @@ from .council import (
     DEFAULT_CASUAL_TIMEOUT_SEC,
     DEFAULT_COUNCIL_REPLAYS_DIR,
     DEFAULT_COUNCIL_STATE_PATH,
+    DEFAULT_MODEL_CATALOG_CACHE_DIR,
     DEFAULT_MODEL_CATALOG_CACHE_PATH,
     PERSONA_SPEECH_PROFILES,
     ROUND1_SCHEMA,
@@ -70,6 +71,7 @@ from .council import (
     resolve_chair_id,
     resolve_council_participants,
     resolve_member_timeout_seconds,
+    resolve_model_catalog_cache_path,
     run_agy_casual_async,
     run_agy_council_async,
     run_agy_turn_async,
@@ -101,7 +103,7 @@ from .mood import (
     normalize_mood,
     normalize_pose,
 )
-from .palace import MemoryPalace, VALID_HALLS
+from .palace import DEFAULT_SOURCE_APP, MemoryPalace, VALID_HALLS
 from .remote import (
     DEFAULT_REMOTE_HOST,
     DEFAULT_REMOTE_PATH,
@@ -196,6 +198,7 @@ __all__ = [
     "DEFAULT_LOCAL_HUB_HOST",
     "DEFAULT_LOCAL_HUB_PATH",
     "DEFAULT_LOCAL_HUB_PORT",
+    "DEFAULT_MODEL_CATALOG_CACHE_DIR",
     "DEFAULT_MODEL_CATALOG_CACHE_PATH",
     "DEFAULT_MOOD_PATH",
     "DEFAULT_PERSONAS_DIR",
@@ -203,6 +206,7 @@ __all__ = [
     "DEFAULT_REMOTE_HOST",
     "DEFAULT_REMOTE_PATH",
     "DEFAULT_REMOTE_PORT",
+    "DEFAULT_SOURCE_APP",
     "FieldSpec",
     "LIVE2D_ALLOWED_EXTS",
     "LocalHubConfigStore",
@@ -294,6 +298,7 @@ __all__ = [
     "resolve_chair_id",
     "resolve_council_participants",
     "resolve_member_timeout_seconds",
+    "resolve_model_catalog_cache_path",
     "run_agy_casual_async",
     "run_agy_council_async",
     "run_agy_turn_async",

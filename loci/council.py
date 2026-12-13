@@ -45,8 +45,24 @@ from .storage import DEFAULT_DB_PATH
 DEFAULT_COUNCIL_STATE_PATH = DEFAULT_DB_PATH.parent / "council_state.json"
 DEFAULT_COUNCIL_REPLAYS_DIR = DEFAULT_DB_PATH.parent / "council_replays"
 DEFAULT_CASUAL_SESSIONS_PATH = DEFAULT_DB_PATH.parent / "casual_sessions.json"
+DEFAULT_MODEL_CATALOG_CACHE_DIR = DEFAULT_DB_PATH.parent / "model_catalog_cache"
+# Legacy single-file cache path kept as read fallback throughout v4.x (v5.0.0 sunset)
 DEFAULT_MODEL_CATALOG_CACHE_PATH = DEFAULT_DB_PATH.parent / ".agy_models_cache.json"
 PERSONA_OVERRIDE_MARKER = "[LOCI_PERSONA_OVERRIDE]"
+
+_RUNNER_SLUG_RE = re.compile(r"[^a-z0-9_-]+")
+
+
+def resolve_model_catalog_cache_path(
+    runner_id: Optional[str] = None,
+    *,
+    data_dir: Optional[Path | str] = None,
+) -> Path:
+    """Returns per-backend namespaced model catalog cache path so runners never overwrite each other."""
+    base = Path(data_dir) if data_dir is not None else DEFAULT_DB_PATH.parent
+    raw = str(runner_id or "default").strip().lower()
+    slug = _RUNNER_SLUG_RE.sub("_", raw).strip("_") or "default"
+    return base / "model_catalog_cache" / f"{slug}.json"
 
 DEFAULT_SPECIALTY_FALLBACK = "종합 분석·실무 검토"
 DEFAULT_PROMPT_MAX_CHARS = 6500
@@ -841,6 +857,38 @@ class CasualSessionStore:
             pass
         return {"version": 1, "conversations": {}}
 
+    @staticmethod
+    def _merge_session_id_maps(entry: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+        """Dual-reads neutral `session_ids` and legacy `agy_conv_ids` safely.
+
+        Normal writes mirror identical records to both keys. When only one key exists,
+        that map is used. When both exist for a persona and diverge, `session_ids` wins
+        only if its `updated_at` is strictly newer; otherwise `agy_conv_ids` wins so
+        legacy tools editing `agy_conv_ids` in-place remain respected throughout v4.x.
+        """
+        new_map = entry.get("session_ids") if isinstance(entry.get("session_ids"), dict) else {}
+        old_map = entry.get("agy_conv_ids") if isinstance(entry.get("agy_conv_ids"), dict) else {}
+        merged: Dict[str, Dict[str, Any]] = {}
+        all_keys = set(old_map.keys()) | set(new_map.keys())
+        for raw_k in all_keys:
+            k = str(raw_k)
+            nv = new_map.get(raw_k)
+            ov = old_map.get(raw_k)
+            n_ok = isinstance(nv, dict)
+            o_ok = isinstance(ov, dict)
+            if n_ok and o_ok:
+                if nv == ov:
+                    merged[k] = dict(nv)
+                else:
+                    n_ts = float(nv.get("updated_at") or 0.0)
+                    o_ts = float(ov.get("updated_at") or 0.0)
+                    merged[k] = dict(nv) if n_ts > o_ts else dict(ov)
+            elif n_ok:
+                merged[k] = dict(nv)
+            elif o_ok:
+                merged[k] = dict(ov)
+        return merged
+
     def get_session(self, conv_key: str) -> Dict[str, Any]:
         key = self.normalize_conv_key(conv_key)
         with self._lock:
@@ -850,14 +898,17 @@ class CasualSessionStore:
                 return {
                     "turn_index": 0,
                     "last_spoken_at": {},
+                    "session_ids": {},
                     "agy_conv_ids": {},
                     "recent_transcript": [],
                     "updated_at": 0.0,
                 }
+            merged_sessions = self._merge_session_id_maps(entry)
             return {
                 "turn_index": int(entry.get("turn_index") or 0),
                 "last_spoken_at": dict(entry.get("last_spoken_at") or {}),
-                "agy_conv_ids": dict(entry.get("agy_conv_ids") or {}),
+                "session_ids": {k: dict(v) for k, v in merged_sessions.items()},
+                "agy_conv_ids": {k: dict(v) for k, v in merged_sessions.items()},
                 "recent_transcript": list(entry.get("recent_transcript") or []),
                 "updated_at": float(entry.get("updated_at") or 0.0),
             }
@@ -870,12 +921,13 @@ class CasualSessionStore:
         *,
         now: Optional[float] = None,
     ) -> Optional[str]:
-        """Returns a reusable `agy` conversation_id only if TTL, turn cap, model, effort, prompt, and roster match."""
+        """Returns a reusable runner conversation_id only if TTL, turn cap, model, effort, prompt, and roster match."""
         sess = self.get_session(conv_key)
         pid = str(participant.get("id") or "").strip()
         if not pid:
             return None
-        rec = (sess.get("agy_conv_ids") or {}).get(pid)
+        sess_map = sess.get("session_ids") or sess.get("agy_conv_ids") or {}
+        rec = sess_map.get(pid)
         if not isinstance(rec, dict):
             return None
         cid = str(rec.get("conversation_id") or "").strip()
@@ -919,17 +971,13 @@ class CasualSessionStore:
                 for k, v in (prev.get("last_spoken_at") or {}).items()
                 if str(k)
             }
-            agy_map: Dict[str, Dict[str, Any]] = {
-                str(k): dict(v)
-                for k, v in (prev.get("agy_conv_ids") or {}).items()
-                if isinstance(v, dict)
-            }
+            sess_map: Dict[str, Dict[str, Any]] = self._merge_session_id_maps(prev)
             recent: List[Dict[str, str]] = [
                 dict(x) for x in (prev.get("recent_transcript") or []) if isinstance(x, dict)
             ]
 
             for pid in invalid_set:
-                agy_map.pop(pid, None)
+                sess_map.pop(pid, None)
 
             called_this_turn: set[str] = set()
             for rinfo in rounds_data:
@@ -959,11 +1007,11 @@ class CasualSessionStore:
                 if not clean_cid or p_obj is None:
                     continue
                 sig = _casual_persona_signature(p_obj, participants)
-                old_rec = agy_map.get(pid) or {}
+                old_rec = sess_map.get(pid) or {}
                 same_cid = str(old_rec.get("conversation_id") or "") == clean_cid and str(old_rec.get("sig") or "") == sig
                 prev_turns = int(old_rec.get("turns") or 0) if same_cid else 0
                 inc = 1 if pid in called_this_turn else 0
-                agy_map[pid] = {
+                sess_map[pid] = {
                     "conversation_id": clean_cid,
                     "sig": sig,
                     "turns": prev_turns + inc,
@@ -973,7 +1021,9 @@ class CasualSessionStore:
             new_entry = {
                 "turn_index": turn_index,
                 "last_spoken_at": last_spoken,
-                "agy_conv_ids": agy_map,
+                "session_ids": sess_map,
+                # Legacy alias mirrored throughout v4.x; scheduled for removal in v5.0.0
+                "agy_conv_ids": dict(sess_map),
                 "recent_transcript": recent[-6:],
                 "updated_at": cur_now,
             }
@@ -1213,13 +1263,19 @@ def _get_agy_runner_module() -> Any:
 
 def _resolve_default_turn_runner(
     *,
+    preferred_id: Optional[str] = None,
     agy_bin: Optional[str] = None,
     addons_dir: Path | str = DEFAULT_ADDONS_DIR,
 ) -> TurnRunner:
     """Resolves a TurnRunner from discovered addons without static coupling to any specific app."""
-    runner = resolve_addon_turn_runner(addons_dir, preferred_id="antigravity", agy_bin=agy_bin)
+    pref = str(preferred_id or "").strip() or os.environ.get("LOCI_TURN_RUNNER", "").strip() or None
+    if pref and pref.lower() in ("agy", "antigravity_agy"):
+        pref = "antigravity"
+    elif pref is None and agy_bin:
+        pref = "antigravity"
+    runner = resolve_addon_turn_runner(addons_dir, preferred_id=pref, agy_bin=agy_bin)
     if runner is None and Path(addons_dir).resolve() != DEFAULT_ADDONS_DIR.resolve():
-        runner = resolve_addon_turn_runner(DEFAULT_ADDONS_DIR, preferred_id="antigravity", agy_bin=agy_bin)
+        runner = resolve_addon_turn_runner(DEFAULT_ADDONS_DIR, preferred_id=pref, agy_bin=agy_bin)
     if runner is None:
         raise TurnExecutionError(
             "No TurnRunner addon is installed. Provide `turn_runner` explicitly or install an addon.",
@@ -1244,11 +1300,7 @@ def parse_agy_models_output(raw_text: str) -> Dict[str, Any]:
     return dict(_get_agy_runner_module().parse_agy_models_output(raw_text))
 
 
-def load_cached_model_catalog(
-    cache_path: Path | str = DEFAULT_MODEL_CATALOG_CACHE_PATH,
-) -> Optional[Dict[str, Any]]:
-    """Loads the last persisted model catalog from disk with zero blocking."""
-    path = Path(cache_path)
+def _read_catalog_json_file(path: Path) -> Optional[Dict[str, Any]]:
     if not path.is_file():
         return None
     try:
@@ -1265,21 +1317,78 @@ def load_cached_model_catalog(
     return None
 
 
+def load_cached_model_catalog(
+    cache_path: Optional[Path | str] = None,
+    *,
+    runner_id: Optional[str] = None,
+    data_dir: Optional[Path | str] = None,
+    legacy_cache_path: Optional[Path | str] = None,
+) -> Optional[Dict[str, Any]]:
+    """Loads the last persisted model catalog with per-backend namespace and legacy fallback.
+
+    Lookup order:
+      1. Explicit `cache_path` (or namespaced `model_catalog_cache/<runner_id>.json`)
+      2. Legacy `.agy_models_cache.json` fallback when runner_id is unset or Antigravity/agy
+    Corrupted JSON files are safely skipped without crashing.
+    """
+    candidates: List[Path] = []
+    if cache_path is not None:
+        candidates.append(Path(cache_path))
+    if runner_id:
+        ns_path = resolve_model_catalog_cache_path(runner_id, data_dir=data_dir)
+        if ns_path not in candidates:
+            candidates.append(ns_path)
+    elif cache_path is None:
+        candidates.append(resolve_model_catalog_cache_path("antigravity_agy", data_dir=data_dir))
+
+    allow_legacy = (runner_id is None) or str(runner_id).strip().lower() in (
+        "",
+        "default",
+        "agy",
+        "antigravity",
+        "antigravity_agy",
+    )
+    if allow_legacy:
+        if legacy_cache_path is not None:
+            leg = Path(legacy_cache_path)
+        elif data_dir is not None:
+            leg = Path(data_dir) / ".agy_models_cache.json"
+        elif cache_path is not None:
+            p = Path(cache_path)
+            leg = (p.parent.parent / ".agy_models_cache.json") if p.parent.name == "model_catalog_cache" else (p.parent / ".agy_models_cache.json")
+        else:
+            leg = DEFAULT_MODEL_CATALOG_CACHE_PATH
+        if leg not in candidates:
+            candidates.append(leg)
+
+    for cand in candidates:
+        loaded = _read_catalog_json_file(cand)
+        if loaded is not None:
+            loaded.setdefault("cache_path", str(cand))
+            return loaded
+    return None
+
+
 def discover_available_models(
     *,
     force: bool = False,
     timeout: float = 8.0,
-    cache_path: Optional[Path | str] = DEFAULT_MODEL_CATALOG_CACHE_PATH,
+    cache_path: Optional[Path | str] = None,
+    data_dir: Optional[Path | str] = None,
+    preferred_runner: Optional[str] = None,
     turn_runner: Optional[TurnRunner] = None,
 ) -> Dict[str, Any]:
-    """Queries the active TurnRunner for available models (falls back cleanly when no runner exists)."""
+    """Queries the active TurnRunner for available models using per-backend namespaced cache."""
     runner = turn_runner
     if runner is None:
         try:
-            runner = _resolve_default_turn_runner()
+            runner = _resolve_default_turn_runner(preferred_id=preferred_runner)
         except TurnExecutionError as exc:
-            cpath = Path(cache_path) if cache_path is not None else None
-            disk_cached = load_cached_model_catalog(cpath) if cpath is not None else None
+            disk_cached = load_cached_model_catalog(
+                cache_path,
+                runner_id=preferred_runner,
+                data_dir=data_dir,
+            )
             if disk_cached and disk_cached.get("exact_models"):
                 res = dict(disk_cached)
                 res["source"] = "disk_cache"
@@ -1288,6 +1397,7 @@ def discover_available_models(
             return {
                 "available": False,
                 "source": "fallback",
+                "runner_id": str(preferred_runner or ""),
                 "agy_bin": "",
                 "error": str(exc),
                 "tiers": list(VALID_COUNCIL_TIERS),
@@ -1295,7 +1405,30 @@ def discover_available_models(
                 "base_models": [],
                 "exact_models": [],
             }
-    return dict(runner.discover_models(force=force, timeout=timeout, cache_path=cache_path))
+
+    effective_runner_id = str(getattr(runner, "runner_id", "") or preferred_runner or "default")
+    if cache_path is not None:
+        effective_cache = Path(cache_path)
+    else:
+        effective_cache = resolve_model_catalog_cache_path(effective_runner_id, data_dir=data_dir)
+    res = dict(runner.discover_models(force=force, timeout=timeout, cache_path=effective_cache))
+    res.setdefault("runner_id", effective_runner_id)
+    res.setdefault("cache_path", str(effective_cache))
+    if not res.get("available"):
+        fallback_cached = load_cached_model_catalog(
+            effective_cache,
+            runner_id=effective_runner_id,
+            data_dir=data_dir,
+        )
+        if fallback_cached and fallback_cached.get("exact_models"):
+            merged = dict(fallback_cached)
+            merged["available"] = True
+            merged["source"] = "disk_cache"
+            merged["runner_id"] = effective_runner_id
+            if res.get("error"):
+                merged["error"] = res["error"]
+            return merged
+    return res
 
 
 def _extract_balanced_json_objects(raw: str) -> List[Dict[str, Any]]:
@@ -1470,12 +1603,13 @@ async def run_agy_council_async(
     replays_dir: Optional[Path | str] = None,
     cwd: Optional[Path | str] = None,
     agy_bin: Optional[str] = None,
+    preferred_runner: Optional[str] = None,
     turn_runner: Optional[TurnRunner] = None,
     log_fn: Optional[Callable[[str], None]] = None,
     phase_fn: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
     """Runs a 1~3 round parallel Persona Council via a TurnRunner with partial-failure isolation and replay logging."""
-    active_runner = turn_runner or _resolve_default_turn_runner(agy_bin=agy_bin)
+    active_runner = turn_runner or _resolve_default_turn_runner(preferred_id=preferred_runner, agy_bin=agy_bin)
     backend_label = "agy" if active_runner.runner_id == "antigravity_agy" else active_runner.runner_id
     rounds = max(1, min(3, int(rounds)))
     chair_member = next(p for p in participants if p["id"] == chair_id)
@@ -1547,7 +1681,7 @@ async def run_agy_council_async(
                     context=context,
                     readonly=readonly,
                     include_memory_hint=include_memory,
-                    backend="agy",
+                    backend=backend_label,
                 )
                 full_prompt = f"{standing}\n\n{turn_prompt}"
 
@@ -1695,7 +1829,7 @@ async def run_agy_council_async(
                         _execute_member_turn(
                             p,
                             round_num=1,
-                            turn_prompt=build_round1_turn_prompt(p, total_rounds=rounds, backend="agy"),
+                            turn_prompt=build_round1_turn_prompt(p, total_rounds=rounds, backend=backend_label),
                             schema_path=s_r1,
                         )
                         for p in participants
@@ -1745,7 +1879,7 @@ async def run_agy_council_async(
                             _execute_member_turn(
                                 p,
                                 round_num=2,
-                                turn_prompt=build_round2_turn_prompt(p, r1_pairs, total_rounds=rounds, backend="agy"),
+                                turn_prompt=build_round2_turn_prompt(p, r1_pairs, total_rounds=rounds, backend=backend_label),
                                 schema_path=s_r2,
                             )
                             for p in participants
@@ -1791,7 +1925,7 @@ async def run_agy_council_async(
                             _execute_member_turn(
                                 p,
                                 round_num=3,
-                                turn_prompt=build_round3_turn_prompt(p, final_pairs, total_rounds=rounds, backend="agy"),
+                                turn_prompt=build_round3_turn_prompt(p, final_pairs, total_rounds=rounds, backend=backend_label),
                                 schema_path=s_r3,
                             )
                             for p in participants
@@ -1836,7 +1970,7 @@ async def run_agy_council_async(
                     effective_chair = present_members[0]
                     _log(f"[Consensus] 의장 {chair_member['display_name']} 불참으로 {effective_chair['display_name']} 대행")
                 _phase(f"최종 종합 · 의장 {effective_chair['display_name']}")
-                cons_prompt = build_consensus_prompt(effective_chair, final_pairs, topic=topic, backend="agy")
+                cons_prompt = build_consensus_prompt(effective_chair, final_pairs, topic=topic, backend=backend_label)
                 if not conv_ids.get(effective_chair["id"]):
                     cons_prompt = (
                         build_standing_prompt(
@@ -1846,7 +1980,7 @@ async def run_agy_council_async(
                             context=context,
                             readonly=readonly,
                             include_memory_hint=include_memory,
-                            backend="agy",
+                            backend=backend_label,
                         )
                         + "\n\n"
                         + cons_prompt
@@ -1944,6 +2078,7 @@ async def run_agy_casual_async(
     replays_dir: Optional[Path | str] = None,
     cwd: Optional[Path | str] = None,
     agy_bin: Optional[str] = None,
+    preferred_runner: Optional[str] = None,
     turn_runner: Optional[TurnRunner] = None,
     log_fn: Optional[Callable[[str], None]] = None,
     phase_fn: Optional[Callable[[str], None]] = None,
@@ -1958,7 +2093,7 @@ async def run_agy_casual_async(
     - Over-limit speeches are preserved intact and logged as metrics (no truncation/retry).
     - Broken JSON falls back cleanly to raw plain-text speech without burning another turn.
     """
-    active_runner = turn_runner or _resolve_default_turn_runner(agy_bin=agy_bin)
+    active_runner = turn_runner or _resolve_default_turn_runner(preferred_id=preferred_runner, agy_bin=agy_bin)
     backend_label = "agy" if active_runner.runner_id == "antigravity_agy" else active_runner.runner_id
     rounds = max(1, min(3, int(rounds)))
     member_list = list(participants)
@@ -2103,7 +2238,7 @@ async def run_agy_casual_async(
                         recent_prior=recent_prior if not resumed_attempt else (),
                         context=context if resumed_attempt else "",
                         must_speak=must_speak,
-                        backend="agy",
+                        backend=backend_label,
                     )
                     standing_prompt_cache = ""
 
@@ -2115,7 +2250,7 @@ async def run_agy_casual_async(
                                 member_list,
                                 topic=topic,
                                 context=context,
-                                backend="agy",
+                                backend=backend_label,
                             )
                         fresh_turn = build_casual_turn_prompt(
                             p,
@@ -2125,7 +2260,7 @@ async def run_agy_casual_async(
                             transcript_so_far=transcript_so_far,
                             recent_prior=recent_prior,
                             must_speak=must_speak,
-                            backend="agy",
+                            backend=backend_label,
                         )
                         return f"{standing_prompt_cache}\n\n{fresh_turn}"
 
@@ -2456,7 +2591,7 @@ def build_standing_prompt(
     if len(core_prompt) > max_prompt_chars:
         core_prompt = core_prompt[:max_prompt_chars].rstrip() + "\n...(truncated)"
     mood_list = ", ".join(participant.get("available_moods") or CANONICAL_MOODS)
-    is_agy = str(backend or "workflow").strip().lower() == "agy"
+    is_runner = str(backend or "workflow").strip().lower() != "workflow"
 
     rules: List[str] = [
         f"{PERSONA_OVERRIDE_MARKER} persona={pid} role=council_member",
@@ -2474,10 +2609,10 @@ def build_standing_prompt(
         "- 일반 지문에서 불필요한 메타 설명(예: '저는 AI 페르소나로서')은 배제하고 실제 회의 테이블에서 대화하듯 발언하십시오.",
         f"- 응답 스키마의 mood 필드에는 현재 발언 감정에 어울리는 표정 ID 하나를 고르십시오: {mood_list}",
     ]
-    if is_agy:
+    if is_runner:
         rules.extend(
             [
-                "- 이 세션은 비대화형 agy CLI 구조화 JSON 출력 모드입니다. `finish` 도구, 쉘 명령(Bash/PowerShell), 파일 수정 도구, 불필요한 MCP 도구(`loci_wakeup`, `loci_mood`, `loci_identity` 등)를 절대 호출하지 마십시오.",
+                "- 이 세션은 비대화형 구조화 JSON 출력 모드입니다. `finish` 도구, 쉘 명령(Bash/PowerShell), 파일 수정 도구, 불필요한 MCP 도구(`loci_wakeup`, `loci_mood`, `loci_identity` 등)를 절대 호출하지 마십시오.",
                 "- 표정 동기화는 오케스트레이터가 JSON 응답의 `mood` 필드로 자동 처리합니다. 주어진 안건과 맥락만으로 즉시 지정된 JSON 스키마 객체만 출력하십시오.",
             ]
         )
@@ -2508,7 +2643,7 @@ def build_round1_turn_prompt(
     specialty = participant["specialty"]
     submit_tail = (
         "도구 호출 없이 지정된 JSON 스키마 객체로 즉시 출력하십시오."
-        if str(backend or "workflow").strip().lower() == "agy"
+        if str(backend or "workflow").strip().lower() != "workflow"
         else "`finish`로 제출하십시오."
     )
     return (
@@ -2529,7 +2664,7 @@ def build_round2_turn_prompt(
     name = participant["display_name"]
     submit_tail = (
         "도구 호출 없이 지정된 JSON 스키마 객체로 즉시 출력하십시오."
-        if str(backend or "workflow").strip().lower() == "agy"
+        if str(backend or "workflow").strip().lower() != "workflow"
         else "`finish`로 제출하십시오."
     )
     lines = [f"[Round 2 / {total_rounds} · 교차 토론]", "Round 1 전체 참여자 발제 요약:"]
@@ -2567,7 +2702,7 @@ def build_round3_turn_prompt(
     specialty = participant["specialty"]
     submit_tail = (
         "도구 호출 없이 지정된 JSON 스키마 객체로 즉시 출력하십시오."
-        if str(backend or "workflow").strip().lower() == "agy"
+        if str(backend or "workflow").strip().lower() != "workflow"
         else "`finish`로 제출하십시오."
     )
     lines = [f"[Round 3 / {total_rounds} · 최종 입장 정리]", "Round 2 교차 토론 요약:"]
@@ -2600,7 +2735,7 @@ def build_consensus_prompt(
 ) -> str:
     submit_tail = (
         "도구 호출 없이 지정된 JSON 스키마 객체로 즉시 출력하십시오."
-        if str(backend or "workflow").strip().lower() == "agy"
+        if str(backend or "workflow").strip().lower() != "workflow"
         else "`finish`로 제출하십시오."
     )
     lines = [
@@ -2645,7 +2780,7 @@ def build_casual_standing_prompt(
     if len(core_prompt) > max_prompt_chars:
         core_prompt = core_prompt[:max_prompt_chars].rstrip() + "\n...(truncated)"
     mood_list = ", ".join(participant.get("available_moods") or CANONICAL_MOODS)
-    is_agy = str(backend or "workflow").strip().lower() == "agy"
+    is_runner = str(backend or "workflow").strip().lower() != "workflow"
 
     peers_text = ", ".join(
         f"{p['display_name']}({p['id']})" + (" [본인]" if p["id"] == pid else "")
@@ -2669,9 +2804,9 @@ def build_casual_standing_prompt(
         "- 주인님이 갑자기 깊은 아키텍처 설계나 코드 디버깅 등 무거운 작업을 요청했을 때만 `escalate: true`를 켜고, 평소 잡담에서는 `false`로 두십시오.",
         f"- `mood`에는 현재 표정 ID 하나를 고르십시오: {mood_list}",
     ]
-    if is_agy:
+    if is_runner:
         rules.append(
-            "- 비대화형 agy CLI 모드입니다. 어떤 도구(Bash, 파일, MCP, `finish`)도 호출하지 말고 순수 JSON 객체만 즉시 출력하십시오."
+            "- 비대화형 구조화 JSON 출력 모드입니다. 어떤 도구(Bash, 파일, MCP, `finish`)도 호출하지 말고 순수 JSON 객체만 즉시 출력하십시오."
         )
     else:
         rules.append("- 불필요한 도구 호출 없이 `finish` 도구로 지정된 JSON 스키마만 즉시 제출하십시오.")
@@ -2699,7 +2834,7 @@ def build_casual_turn_prompt(
     pid = participant["id"]
     submit_tail = (
         "도구 호출 없이 순수 JSON 객체만 즉시 출력하십시오."
-        if str(backend or "workflow").strip().lower() == "agy"
+        if str(backend or "workflow").strip().lower() != "workflow"
         else "`finish`로 제출하십시오."
     )
     lines: List[str] = [f"[{CASUAL_MODE_LABEL} · 차례 {round_num}/{total_rounds}]"]
