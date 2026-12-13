@@ -54,31 +54,46 @@ if str(loci_root) not in sys.path:
     sys.path.insert(0, str(loci_root))
 
 from loci.council import (  # noqa: E402
+    CASUAL_DEFAULT_MAX_SPEAKERS,
+    CASUAL_MODE,
+    CASUAL_MODE_LABEL,
+    CASUAL_TURN_SCHEMA,
     CONSENSUS_SCHEMA,
+    CasualSessionStore,
     CouncilReplayLogger,
     DEFAULT_AGY_TURN_TIMEOUT_SEC,
+    DEFAULT_CASUAL_TIMEOUT_SEC,
     ROUND1_SCHEMA,
     ROUND2_SCHEMA,
     ROUND3_SCHEMA,
     CouncilStateStore,
     _build_absent_member_result,
+    apply_casual_efforts,
+    build_casual_standing_prompt,
+    build_casual_turn_prompt,
     build_consensus_prompt,
     build_round1_turn_prompt,
     build_round2_turn_prompt,
     build_round3_turn_prompt,
     build_standing_prompt,
+    format_casual_transcript,
     format_council_report,
     format_model_spec_label,
+    load_cached_model_catalog,
     mask_sensitive_text,
+    order_casual_speakers,
     requires_agy_backend,
     resolve_chair_id,
     resolve_council_participants,
+    run_agy_casual_async,
     run_agy_council_async,
     safe_sync_persona_mood,
+    sanitize_casual_turn_output,
     sanitize_council_turn_output,
+    summarize_casual_metrics,
 )
 from loci.mood import PersonaMoodStore  # noqa: E402
-from loci.registry import PersonaStore, is_council_tier  # noqa: E402
+from loci.registry import PersonaStore, is_council_tier, normalize_council_mode  # noqa: E402
 
 personas_dir = Path(str(raw_args.get("personas_dir") or (loci_root / "personas")))
 data_dir = Path(str(raw_args.get("data_dir") or (loci_root / "data")))
@@ -119,11 +134,25 @@ if requested_personas is None and not explicit_all_personas:
     if pref_members:
         requested_personas = list(pref_members)
 
+raw_mode = raw_args.get("mode")
+mode = normalize_council_mode(
+    raw_mode if (raw_mode is not None and str(raw_mode).strip()) else stage_council_prefs.get("mode"),
+    strict=False,
+)
+is_casual = mode == CASUAL_MODE
+
 raw_rounds = raw_args.get("rounds")
 if raw_rounds is None or str(raw_rounds).strip() == "":
-    rounds = max(1, min(3, int(stage_council_prefs.get("rounds") or 3)))
+    default_r = 1 if is_casual else 3
+    rounds = max(1, min(3, int(stage_council_prefs.get("rounds") or default_r)))
 else:
     rounds = max(1, min(3, int(raw_rounds)))
+
+raw_max_speakers = raw_args.get("max_speakers")
+if raw_max_speakers is None or str(raw_max_speakers).strip() == "":
+    max_speakers = CASUAL_DEFAULT_MAX_SPEAKERS
+else:
+    max_speakers = max(1, int(raw_max_speakers))
 
 mood_store = PersonaMoodStore(data_dir / "persona_mood.json", personas_dir=personas_dir)
 council_store = CouncilStateStore(data_dir / "council_state.json")
@@ -143,16 +172,281 @@ chair_member = next(p for p in participants if p["id"] == chair_id)
 use_agy = backend_pref == "agy" or (backend_pref == "auto" and requires_agy_backend(participants))
 active_backend = "agy" if use_agy else "workflow"
 
+if is_casual and use_agy:
+    cached_catalog = load_cached_model_catalog(data_dir / ".agy_models_cache.json")
+    participants = apply_casual_efforts(
+        participants,
+        explicit_efforts=raw_args.get("efforts"),
+        catalog=cached_catalog,
+    )
+    chair_member = next(p for p in participants if p["id"] == chair_id)
+
 roster_line = ", ".join(
     f"{p['display_name']}({format_model_spec_label(p['model'], p.get('effort', 'auto'))})"
     for p in participants
 )
-log(f"[Persona Council | {active_backend}] 안건: {topic}")
-log(f"[Persona Council] 참여({len(participants)}명 · {rounds}R · 의장={chair_member['display_name']}): {roster_line}")
+if is_casual:
+    log(f"[{CASUAL_MODE_LABEL} | {active_backend}] 대화: {topic}")
+    log(f"[{CASUAL_MODE_LABEL}] 참여({len(participants)}명 · {rounds}R · 최대발화={min(len(participants), max_speakers)}명): {roster_line}")
+else:
+    log(f"[Persona Council | {active_backend}] 안건: {topic}")
+    log(f"[Persona Council] 참여({len(participants)}명 · {rounds}R · 의장={chair_member['display_name']}): {roster_line}")
 
 session_id = f"{globals().get('CONVERSATION_ID', 'local')}:{globals().get('STEP_INDEX', 0)}"
+casual_conv_key = str(raw_args.get("session_key") or globals().get("CONVERSATION_ID") or "local").strip() or "local"
+reuse_session = bool(raw_args.get("reuse_session", True))
 
-if use_agy:
+if is_casual and use_agy:
+    casual_timeout = int(raw_args.get("turn_timeout") or DEFAULT_CASUAL_TIMEOUT_SEC)
+    casual_session_store = CasualSessionStore(data_dir / "casual_sessions.json")
+    agy_res = await run_agy_casual_async(
+        topic=topic,
+        participants=participants,
+        chair_id=chair_id,
+        mood_store=mood_store,
+        council_store=council_store,
+        session_store=casual_session_store,
+        conversation_key=casual_conv_key,
+        reuse_session=reuse_session,
+        session_id=session_id,
+        rounds=rounds,
+        max_speakers=max_speakers,
+        context=context_text,
+        readonly=readonly,
+        save_state=save_state,
+        mood_ttl=mood_ttl,
+        turn_timeout=casual_timeout,
+        cwd=Path.cwd(),
+        agy_bin=raw_args.get("agy_bin"),
+        log_fn=log,
+        phase_fn=phase,
+    )
+    print(agy_res["report"])
+elif is_casual:
+    import time as _t
+
+    replay_logger = CouncilReplayLogger(data_dir / "council_replays", session_id=session_id) if save_state else None
+    casual_session_store = CasualSessionStore(data_dir / "casual_sessions.json")
+    prior_sess = casual_session_store.get_session(casual_conv_key) if reuse_session else {}
+    turn_index = int(prior_sess.get("turn_index") or 0)
+    last_spoken_at = dict(prior_sess.get("last_spoken_at") or {})
+    recent_prior = list(prior_sess.get("recent_transcript") or [])
+    speaker_cap = max(1, min(len(participants), max_speakers))
+    participant_ids = [p["id"] for p in participants]
+    if save_state:
+        st0 = council_store.start_session(
+            session_id=session_id,
+            topic=topic,
+            participants=participants,
+            chair_id=chair_id,
+            total_rounds=rounds,
+            backend="workflow",
+            replay_file=str(replay_logger.log_path) if replay_logger else "",
+            mode=CASUAL_MODE,
+        )
+        if replay_logger is not None:
+            replay_logger.record(
+                "session_start",
+                round_id=1,
+                seq=st0.get("seq"),
+                extra={"mode": CASUAL_MODE, "topic": topic, "rounds": rounds, "max_speakers": speaker_cap, "turn_index": turn_index + 1},
+            )
+
+    member_agents = {}
+    rounds_data = []
+    transcript_so_far = []
+    try:
+        for rnum in range(1, rounds + 1):
+            phase_label = CASUAL_MODE_LABEL if rounds == 1 else f"{CASUAL_MODE_LABEL} · {rnum}/{rounds}"
+            phase(phase_label)
+            ordered = order_casual_speakers(
+                participants,
+                topic=topic,
+                default_persona_id=chair_id,
+                round_num=rnum,
+                rotation_offset=turn_index,
+                last_spoken_at=last_spoken_at,
+            )
+            round_entries = []
+            spoken_in_round = 0
+
+            for idx, p in enumerate(ordered):
+                pid = p["id"]
+                if spoken_in_round >= speaker_cap:
+                    listening_item = {
+                        "speak": False,
+                        "speech": "",
+                        "mood": "default",
+                        "reply_to": "user",
+                        "escalate": False,
+                        "_synced_mood": "default",
+                        "_state": "listening",
+                        "_duration_ms": 0,
+                        "_char_count": 0,
+                        "_sentence_count": 0,
+                        "_over_limit": False,
+                    }
+                    if save_state:
+                        council_store.update_participant(
+                            pid,
+                            round_id=rnum,
+                            state="listening",
+                            error_reason="",
+                            speaking=False,
+                            spoke=False,
+                            reply_to="user",
+                            clear_speech=True,
+                            duration_ms=0,
+                        )
+                    round_entries.append({"member": p, "result": listening_item})
+                    continue
+
+                if pid not in member_agents:
+                    tier_model = p["model"] if is_council_tier(p["model"]) else "inherit"
+                    member_agents[pid] = agent(
+                        build_casual_standing_prompt(
+                            p,
+                            participants,
+                            topic=topic,
+                            context=context_text,
+                            backend="workflow",
+                        ),
+                        role=f"{p['display_name']} · 티타임",
+                        type_name="self",
+                        workspace="inherit",
+                        model=tier_model,
+                    )
+
+                must_speak = spoken_in_round == 0 and (idx == 0 or idx == len(ordered) - 1)
+                if save_state:
+                    council_store.update_participant(pid, round_id=rnum, state="thinking", error_reason="", speaking=True)
+
+                turn_prompt = build_casual_turn_prompt(
+                    p,
+                    topic=topic,
+                    round_num=rnum,
+                    total_rounds=rounds,
+                    transcript_so_far=transcript_so_far,
+                    recent_prior=recent_prior,
+                    must_speak=must_speak,
+                    backend="workflow",
+                )
+                t0 = _t.monotonic()
+                try:
+                    res = await member_agents[pid](turn_prompt, CASUAL_TURN_SCHEMA)
+                    dur_ms = int(round((_t.monotonic() - t0) * 1000))
+                    raw_dict = dict(res) if isinstance(res, dict) else {"speak": True, "speech": str(res), "mood": "default", "reply_to": "user"}
+                    item = sanitize_casual_turn_output(raw_dict, self_id=pid, participant_ids=participant_ids)
+                    synced = safe_sync_persona_mood(mood_store, pid, item.get("mood"), ttl_seconds=mood_ttl, source="casual", fallback="default")
+                    item["_synced_mood"] = synced
+                    spoke_now = bool(item.get("speak") and item.get("speech"))
+                    item["_state"] = "done" if spoke_now else "passed"
+                    item["_duration_ms"] = dur_ms
+
+                    if spoke_now:
+                        spoken_in_round += 1
+                        last_spoken_at[pid] = turn_index + rnum
+                        transcript_so_far.append((p, item))
+                        log(f"[티타임 R{rnum}] {p['display_name']} -> {item['reply_to']} ({synced} · {item['_char_count']}자): {item['speech'][:80]}")
+                    else:
+                        log(f"[티타임 R{rnum}] {p['display_name']} 표정 반응 ({synced})")
+
+                    if save_state:
+                        st_u = council_store.update_participant(
+                            pid,
+                            round_id=rnum,
+                            mood=synced,
+                            state=item["_state"],
+                            error_reason="",
+                            latest_speech=item["speech"] if spoke_now else None,
+                            clear_speech=(not spoke_now),
+                            speaking=False,
+                            spoke=spoke_now,
+                            reply_to=item["reply_to"],
+                            escalate=bool(item.get("escalate")),
+                            char_count=int(item.get("_char_count") or 0),
+                            over_limit=bool(item.get("_over_limit")),
+                            duration_ms=dur_ms,
+                        )
+                        if replay_logger is not None:
+                            replay_logger.record(
+                                "casual_turn" if spoke_now else "casual_pass",
+                                round_id=rnum,
+                                seq=st_u.get("seq"),
+                                persona_id=pid,
+                                model=p["model"],
+                                effort=p.get("effort", "auto"),
+                                prompt_text=turn_prompt,
+                                duration_ms=dur_ms,
+                                schema_ok=True,
+                                state=item["_state"],
+                                structured_output=item,
+                            )
+                    round_entries.append({"member": p, "result": item})
+                except Exception as exc:
+                    dur_ms = int(round((_t.monotonic() - t0) * 1000))
+                    err_msg = str(exc)
+                    cat = "timeout" if "timeout" in err_msg.lower() else "error"
+                    safe_sync_persona_mood(mood_store, pid, "default", ttl_seconds=mood_ttl, source="casual", fallback="default")
+                    absent = _build_absent_member_result(p, category=cat, error_text=err_msg, round_num=rnum)
+                    absent["speak"] = False
+                    absent["reply_to"] = "user"
+                    absent["escalate"] = False
+                    absent["_duration_ms"] = dur_ms
+                    if save_state:
+                        council_store.update_participant(
+                            pid,
+                            round_id=rnum,
+                            mood="default",
+                            state=absent["_state"],
+                            error_reason=absent["_error"],
+                            speaking=False,
+                            spoke=False,
+                            duration_ms=dur_ms,
+                        )
+                    log(f"[티타임 R{rnum}] {p['display_name']} 불참 ({absent['_state']})")
+                    round_entries.append({"member": p, "result": absent})
+
+            rounds_data.append({"round": rnum, "title": CASUAL_MODE_LABEL, "entries": round_entries})
+            if not any(not e["result"].get("_absent") for e in round_entries):
+                raise RuntimeError(f"All casual participants failed in Round {rnum}.")
+
+        metrics = summarize_casual_metrics(rounds_data)
+        metrics["turn_index"] = turn_index + 1
+        if save_state:
+            if reuse_session:
+                casual_session_store.record_turn(
+                    casual_conv_key,
+                    participants=participants,
+                    rounds_data=rounds_data,
+                )
+            st_fin = council_store.finish_session(
+                status="completed",
+                metrics=metrics,
+                escalate_suggested=bool(metrics.get("escalate_suggested")),
+            )
+            if replay_logger is not None:
+                replay_logger.record("session_finish", round_id=rounds, seq=st_fin.get("seq"), state="completed", extra={"mode": CASUAL_MODE, "metrics": metrics})
+
+        print(
+            format_casual_transcript(
+                topic=topic,
+                participants=participants,
+                rounds_data=rounds_data,
+                backend="workflow",
+                metrics=metrics,
+            )
+        )
+    except Exception as exc:
+        if save_state:
+            st_err = council_store.finish_session(status="error", error=str(exc))
+            if replay_logger is not None:
+                replay_logger.record("session_finish", round_id=rounds, seq=st_err.get("seq"), state="error", error=str(exc))
+        raise
+    finally:
+        for pid in list(member_agents.keys()):
+            del member_agents[pid]
+elif use_agy:
     agy_res = await run_agy_council_async(
         topic=topic,
         participants=participants,

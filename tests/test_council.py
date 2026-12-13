@@ -718,6 +718,465 @@ print(json.dumps({{"conversation_id": f"cid-{{model}}", "status": "SUCCESS", "re
         self.assertIn("member_failed", replay_text)
         self.assertNotIn("sk-live-9999999999999999", replay_text)
 
+    def test_casual_mode_prefs_effort_downgrade_and_speech_quality_regression(self) -> None:
+        from loci import (
+            CASUAL_GOLDEN_PROMPTS,
+            apply_casual_efforts,
+            evaluate_casual_speech_quality,
+            extract_casual_fallback_from_raw,
+            normalize_council_mode,
+            resolve_casual_effort,
+            sanitize_casual_turn_output,
+        )
+
+        # 1. Mode normalization & SSOT persistence
+        self.assertEqual(normalize_council_mode("casual"), "casual")
+        self.assertEqual(normalize_council_mode("티타임"), "casual")
+        self.assertEqual(normalize_council_mode("council"), "council")
+        with self.assertRaises(ValueError):
+            normalize_council_mode("unknown_mode", strict=True)
+
+        prefs = self.store.set_council_prefs(enabled=True, mode="casual", rounds=1)
+        self.assertEqual(prefs["mode"], "casual")
+        self.assertEqual(self.store.get_council_prefs()["mode"], "casual")
+
+        # 2. Safe low-reasoning effort mapping with catalog fallback
+        sample_catalog = {
+            "base_models": [
+                {"id": "gemini-4-neon", "efforts": ["low", "medium", "high", "xhigh"]},
+                {"id": "claude-opus-5-5", "efforts": ["low", "medium", "high"]},
+                {"id": "gemini-pro-orchestrator-neon", "efforts": []},
+            ]
+        }
+        self.assertEqual(resolve_casual_effort("gemini-4-neon-xhigh", "xhigh", catalog=sample_catalog), "low")
+        self.assertEqual(resolve_casual_effort("gemini-pro-orchestrator-neon", "high", catalog=sample_catalog), "auto")
+        parts = resolve_council_participants(
+            self.store,
+            requested=["angela", "helena", "cattleya"],
+            models_override={
+                "angela": "gemini-4-neon",
+                "helena": "gemini-pro-orchestrator-neon",
+                "cattleya": "claude-opus-5-5",
+            },
+            efforts_override={"angela": "high", "helena": "high", "cattleya": "medium"},
+        )
+        downgraded = apply_casual_efforts(parts, explicit_efforts={"cattleya": "medium"}, catalog=sample_catalog)
+        by_id = {p["id"]: p for p in downgraded}
+        self.assertEqual(by_id["angela"]["effort"], "low")
+        self.assertEqual(by_id["helena"]["effort"], "auto")
+        self.assertEqual(by_id["cattleya"]["effort"], "medium")
+
+        # 3. Latency-first sanitization: preserve full speech (no truncation), log over_limit, guard reply_to
+        long_speech = "좋은 아침입니다, 주인님. " * 12
+        san_long = sanitize_casual_turn_output(
+            {"speak": True, "speech": long_speech, "mood": "smug", "reply_to": "angela"},
+            self_id="angela",
+            participant_ids=["angela", "helena", "cattleya"],
+        )
+        self.assertTrue(san_long["speak"])
+        self.assertEqual(san_long["speech"], long_speech.strip())
+        self.assertTrue(san_long["_over_limit"])
+        self.assertEqual(san_long["reply_to"], "user")  # self-reference falls back to user
+
+        san_pass = sanitize_casual_turn_output(
+            {"speak": False, "speech": "무시될 텍스트", "mood": "teasing", "reply_to": "helena"},
+            self_id="cattleya",
+            participant_ids=["angela", "helena", "cattleya"],
+        )
+        self.assertFalse(san_pass["speak"])
+        self.assertEqual(san_pass["speech"], "")
+        self.assertEqual(san_pass["mood"], "teasing")
+
+        # 4. Broken-JSON plain-text fallback
+        fb = extract_casual_fallback_from_raw(
+            '{"status":"SUCCESS","response":"모닝 커피부터 내리고 오십시오, 주인님."}',
+            self_id="angela",
+            participant_ids=["angela", "helena"],
+        )
+        self.assertIsNotNone(fb)
+        assert fb is not None
+        self.assertTrue(fb["speak"])
+        self.assertTrue(fb["_schema_fallback"])
+        self.assertIn("모닝 커피", fb["speech"])
+
+        # 5. Golden prompt suite & persona ending / empty-agreement / repetition regression evaluator
+        self.assertGreaterEqual(len(CASUAL_GOLDEN_PROMPTS), 10)
+        ok_samples = {
+            "angela": "좋은 아침입니다, 주인님. 모처럼 일찍 일어나셨군요.",
+            "cattleya": "좋은 아침이에요, 주인님! 오늘도 힘차게 시작해 봐요, 헤헤.",
+            "helena": "좋은 아침이야, 의뢰인 씨! 오늘 재밌는 거 들고 온 거지?",
+            "sophia": "오호호, 눈부신 아침이사와요, 영식! 다과부터 준비하겠답니다.",
+        }
+        for pid, line in ok_samples.items():
+            ev = evaluate_casual_speech_quality(pid, line)
+            self.assertTrue(ev["style_ok"], f"{pid} failed style check: {ev}")
+            self.assertFalse(ev["forbidden_hit"])
+            self.assertFalse(ev["empty_agreement"])
+            self.assertFalse(ev["over_limit"])
+
+        bad_angela = evaluate_casual_speech_quality("angela", "좋은 아침이에요, 주인님!")
+        self.assertFalse(bad_angela["style_ok"])
+        self.assertTrue(bad_angela["forbidden_hit"])
+
+        empty_hit = evaluate_casual_speech_quality("cattleya", "맞아요, 좋은 생각이에요.")
+        self.assertTrue(empty_hit["empty_agreement"])
+
+        rep_hit = evaluate_casual_speech_quality(
+            "helena",
+            "오늘 점심은 라멘이 최고야!",
+            prev_speeches=["오늘 점심은 라멘이 최고야!"],
+        )
+        self.assertTrue(rep_hit["repetitive"])
+
+    def test_casual_mode_workflow_sequential_relay_selective_silence_and_cap(self) -> None:
+        self.store.save_persona(
+            persona_id="sophia",
+            display_name="소피아",
+            aliases=["sophia", "소피아", "영애"],
+            specialty="전략·우선순위·리스크·최종 품평",
+            council_model="flash",
+            prompt="# 역할: 소피아\n귀족 영애체.",
+        )
+
+        workflow_path = ROOT_DIR / "workflows" / "persona_council.py"
+        source = workflow_path.read_text(encoding="utf-8")
+        code = compile(source, str(workflow_path), "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+
+        called_order: List[str] = []
+
+        class _CasualFakeAgent:
+            def __init__(self, prompt: str, *, role: str = "", **_kw: Any) -> None:
+                self.role = role
+                self.prompt = prompt
+
+            def __call__(self, turn_prompt: str, schema: Dict[str, Any]):
+                async def _run() -> Dict[str, Any]:
+                    props = set((schema.get("properties") or {}).keys())
+                    # Casual mode must never invoke report/consensus schemas
+                    assert "speak" in props and "reply_to" in props
+                    assert "stance" not in props and "summary" not in props
+                    called_order.append(self.role)
+                    if "헬레나" in self.role:
+                        return {
+                            "speak": True,
+                            "speech": "좋은 아침이야, 의뢰인 씨! 날 불렀지?",
+                            "mood": "excited",
+                            "reply_to": "user",
+                            "escalate": False,
+                        }
+                    if "안젤라" in self.role:
+                        # Selective silence: mood reaction only!
+                        return {
+                            "speak": False,
+                            "speech": "",
+                            "mood": "smug",
+                            "reply_to": "helena",
+                            "escalate": False,
+                        }
+                    return {
+                        "speak": True,
+                        "speech": "좋은 아침이에요! 헬레나 언니랑 같이 차 마셔요.",
+                        "mood": "happy_closed",
+                        "reply_to": "helena",
+                        "escalate": True,
+                    }
+
+                return _run()
+
+        env: Dict[str, Any] = {
+            "__name__": "__main__",
+            "__file__": str(workflow_path),
+            "WORKSPACES": (str(ROOT_DIR),),
+            "CONVERSATION_ID": "casual-conv-1",
+            "STEP_INDEX": 3,
+            "args": {
+                "topic": "헬레나야, 다들 좋은 아침이야!",
+                "loci_root": str(ROOT_DIR),
+                "personas_dir": str(self.personas_dir),
+                "data_dir": str(self.data_dir),
+                "mode": "casual",
+                "rounds": 1,
+                "max_speakers": 2,
+                "backend": "workflow",
+            },
+            "log": lambda *_a: None,
+            "phase": lambda *_a: None,
+            "agent": _CasualFakeAgent,
+            "parallel": lambda items, fn: asyncio.gather(*(fn(x) for x in items)),
+        }
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            coro = eval(code, env)
+            asyncio.run(coro)
+
+        output = buf.getvalue()
+        # Mentioned persona (헬레나) spoke first; 안젤라 passed silently; 카틀레아 hit max_speakers=2; 소피아 was skipped cleanly (zero LLM call)
+        self.assertEqual(len(called_order), 3)
+        self.assertIn("헬레나", called_order[0])
+        self.assertIn("# 티타임 · 일상 수다 — 헬레나야, 다들 좋은 아침이야!", output)
+        self.assertIn("표정 반응 · mood=smug", output)
+        self.assertIn("경청 중", output)
+        self.assertIn("원탁 회의 전환 제안", output)
+        self.assertNotIn("최종 의장 합의안", output)
+
+        cstate = CouncilStateStore(self.data_dir / "council_state.json").load()
+        self.assertEqual(cstate["mode"], "casual")
+        self.assertTrue(cstate["escalate_suggested"])
+        self.assertEqual(cstate["casual_metrics"]["spoken_count"], 2)
+        self.assertEqual(cstate["casual_metrics"]["passed_count"], 1)
+        self.assertEqual(cstate["casual_metrics"]["listening_count"], 1)
+        by_id = {p["id"]: p for p in cstate["participants"]}
+        self.assertEqual(by_id["angela"]["state"], "passed")
+        self.assertEqual(by_id["angela"]["mood"], "smug")
+        self.assertEqual(by_id["sophia"]["state"], "listening")
+        self.assertEqual(by_id["cattleya"]["reply_to"], "helena")
+
+    def test_casual_mode_agy_runner_latency_first_fallback_and_effort_guard(self) -> None:
+        from loci import run_agy_casual_async
+
+        fake_py = self.root / "fake_agy_casual.py"
+        call_log = self.root / "fake_agy_casual_calls.jsonl"
+        fake_py.write_text(
+            f"""import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+log_p = Path({json.dumps(str(call_log))})
+with log_p.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps(args, ensure_ascii=False) + "\\n")
+model = args[args.index("--model") + 1] if "--model" in args else "inherit"
+has_effort = "--effort" in args
+
+if model == "gemini-4-neon" and has_effort:
+    # Simulate a model rejecting --effort to test automatic effort-strip fallback
+    sys.stderr.write("error: unsupported effort flag for model")
+    sys.exit(1)
+
+if model == "gemini-4-neon":
+    long_line = "좋은 아침입니다, 주인님. 오늘도 여유롭게 커피 한 잔 하면서 가볍게 대화나 나눠 보시지요. " * 3
+    so = {{"speak": True, "speech": long_line.strip(), "mood": "smug", "reply_to": "user", "escalate": False}}
+    print(json.dumps({{"conversation_id": "c-ang", "status": "SUCCESS", "structured_output": so, "response": json.dumps(so, ensure_ascii=False)}}, ensure_ascii=False))
+elif model == "gemini-4-hydrogen":
+    so = {{"speak": False, "speech": "", "mood": "teasing", "reply_to": "angela", "escalate": False}}
+    print(json.dumps({{"conversation_id": "c-hel", "status": "SUCCESS", "structured_output": so, "response": json.dumps(so, ensure_ascii=False)}}, ensure_ascii=False))
+else:
+    # Broken JSON plain-text output -> should recover immediately with zero extra retry
+    print(json.dumps({{"conversation_id": "c-cat", "status": "SUCCESS", "response": "헤헤, 다들 아침부터 활기차네요! 저도 끼워주세요!"}}, ensure_ascii=False))
+""",
+            encoding="utf-8",
+        )
+        if sys.platform == "win32":
+            fake_bin = self.root / "fake_agy_casual.cmd"
+            fake_bin.write_text(f'@echo off\r\n"{sys.executable}" "{fake_py}" %*\r\n', encoding="utf-8")
+        else:
+            fake_bin = self.root / "fake_agy_casual.sh"
+            fake_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_py}" "$@"\n', encoding="utf-8")
+            fake_bin.chmod(0o755)
+
+        parts = resolve_council_participants(
+            self.store,
+            requested=["angela", "helena", "cattleya"],
+            models_override={
+                "angela": "gemini-4-neon",
+                "helena": "gemini-4-hydrogen",
+                "cattleya": "claude-opus-5-5",
+            },
+            efforts_override={"angela": "low", "helena": "low", "cattleya": "low"},
+        )
+        mood_store = PersonaMoodStore(self.data_dir / "persona_mood.json", personas_dir=self.personas_dir)
+        council_store = CouncilStateStore(self.data_dir / "council_state.json")
+
+        res = asyncio.run(
+            run_agy_casual_async(
+                topic="다들 좋은 아침!",
+                participants=parts,
+                chair_id="angela",
+                mood_store=mood_store,
+                council_store=council_store,
+                rounds=1,
+                max_speakers=3,
+                replays_dir=self.data_dir / "casual_replays",
+                agy_bin=str(fake_bin),
+                cwd=self.root,
+            )
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["mode"], "casual")
+        self.assertEqual(res["metrics"]["spoken_count"], 2)
+        self.assertEqual(res["metrics"]["passed_count"], 1)
+        self.assertEqual(res["metrics"]["over_limit_count"], 1)
+        self.assertEqual(res["metrics"]["fallback_count"], 1)
+        self.assertIn("헤헤, 다들 아침부터 활기차네요!", res["report"])
+        self.assertIn("표정 반응 · mood=teasing", res["report"])
+
+        # Verify cattleya was NOT retried on broken JSON (latency-first) and angela recovered after stripping --effort
+        calls = [json.loads(ln) for ln in call_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        cat_calls = [c for c in calls if "claude-opus-5-5" in c]
+        self.assertEqual(len(cat_calls), 1)
+        ang_calls = [c for c in calls if "gemini-4-neon" in c]
+        self.assertEqual(len(ang_calls), 2)
+        self.assertIn("--effort", ang_calls[0])
+        self.assertNotIn("--effort", ang_calls[1])
+        self.assertEqual(mood_store.get_mood("helena")["mood"], "teasing")
+
+    def test_casual_cross_turn_fair_rotation_and_agy_resume_with_stale_fallback(self) -> None:
+        from loci import CasualSessionStore, run_agy_casual_async
+
+        self.store.save_persona(
+            persona_id="sophia",
+            display_name="소피아",
+            aliases=["sophia", "소피아", "영애"],
+            specialty="전략·우선순위·리스크·최종 품평",
+            council_model="gemini-4-carbon",
+            prompt="# 역할: 소피아\n귀족 영애체.",
+        )
+
+        fake_py = self.root / "fake_agy_resume_casual.py"
+        call_log = self.root / "fake_agy_resume_calls.jsonl"
+        fake_py.write_text(
+            f"""import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+model = args[args.index("--model") + 1] if "--model" in args else "inherit"
+resume = args[args.index("--resume") + 1] if "--resume" in args else ""
+prompt = args[-1]
+
+log_p = Path({json.dumps(str(call_log))})
+with log_p.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"model": model, "resume": resume, "has_standing": "[LOCI_PERSONA_OVERRIDE]" in prompt, "prompt": prompt}}, ensure_ascii=False) + "\\n")
+
+if resume == "cid-stale-expired":
+    sys.stderr.write("error: conversation session expired")
+    sys.exit(1)
+
+cid = resume or f"cid-{{model}}-fresh"
+so = {{"speak": True, "speech": f"{{model}} 짧은 티타임 응답!", "mood": "smug", "reply_to": "user", "escalate": False}}
+print(json.dumps({{"conversation_id": cid, "status": "SUCCESS", "structured_output": so, "response": json.dumps(so, ensure_ascii=False)}}, ensure_ascii=False))
+""",
+            encoding="utf-8",
+        )
+        if sys.platform == "win32":
+            fake_bin = self.root / "fake_agy_resume_casual.cmd"
+            fake_bin.write_text(f'@echo off\r\n"{sys.executable}" "{fake_py}" %*\r\n', encoding="utf-8")
+        else:
+            fake_bin = self.root / "fake_agy_resume_casual.sh"
+            fake_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_py}" "$@"\n', encoding="utf-8")
+            fake_bin.chmod(0o755)
+
+        parts = resolve_council_participants(
+            self.store,
+            requested=["angela", "cattleya", "helena", "sophia"],
+            models_override={
+                "angela": "gemini-4-neon",
+                "cattleya": "claude-opus-5-5",
+                "helena": "gemini-4-hydrogen",
+                "sophia": "gemini-4-carbon",
+            },
+            efforts_override={"angela": "low", "cattleya": "low", "helena": "low", "sophia": "low"},
+        )
+        mood_store = PersonaMoodStore(self.data_dir / "persona_mood.json", personas_dir=self.personas_dir)
+        council_store = CouncilStateStore(self.data_dir / "council_state.json")
+        sess_store = CasualSessionStore(self.data_dir / "casual_sessions.json", ttl_seconds=600.0, max_turns_per_session=4)
+
+        # Turn 1: angela, cattleya, helena speak; sophia is 4th -> listening
+        res1 = asyncio.run(
+            run_agy_casual_async(
+                topic="첫 번째 티타임!",
+                participants=parts,
+                chair_id="angela",
+                mood_store=mood_store,
+                council_store=council_store,
+                session_store=sess_store,
+                conversation_key="conv-fair-1:10",
+                rounds=1,
+                max_speakers=3,
+                agy_bin=str(fake_bin),
+                cwd=self.root,
+            )
+        )
+        t1_entries = res1["rounds"][0]["entries"]
+        self.assertEqual([e["member"]["id"] for e in t1_entries], ["angela", "cattleya", "helena", "sophia"])
+        self.assertEqual(t1_entries[3]["result"]["_state"], "listening")
+        self.assertEqual(res1["metrics"]["resumed_count"], 0)
+        self.assertEqual(res1["metrics"]["fresh_count"], 3)
+
+        # Turn 2 (same conversation_key base, new step): sophia MUST go first, and previously spoken peers MUST resume!
+        res2 = asyncio.run(
+            run_agy_casual_async(
+                topic="두 번째 티타임!",
+                participants=parts,
+                chair_id="angela",
+                mood_store=mood_store,
+                council_store=council_store,
+                session_store=sess_store,
+                conversation_key="conv-fair-1:20",
+                rounds=1,
+                max_speakers=3,
+                agy_bin=str(fake_bin),
+                cwd=self.root,
+            )
+        )
+        t2_entries = res2["rounds"][0]["entries"]
+        self.assertEqual(t2_entries[0]["member"]["id"], "sophia")
+        self.assertEqual(t2_entries[0]["result"]["_state"], "done")
+        # 1 fresh (sophia) + 2 resumed peers
+        self.assertEqual(res2["metrics"]["resumed_count"], 2)
+        self.assertEqual(res2["metrics"]["fresh_count"], 1)
+        self.assertIn("세션 재사용 2/3", res2["report"])
+
+        # Verify resumed calls omitted standing prompt and passed --resume; also verify turn prompt carries the new user line
+        calls = [json.loads(ln) for ln in call_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        t2_resumed_calls = [c for c in calls[3:] if c["resume"]]
+        self.assertEqual(len(t2_resumed_calls), 2)
+        for rc in t2_resumed_calls:
+            self.assertFalse(rc["has_standing"])
+            self.assertTrue(rc["resume"].endswith("-fresh"))
+
+        from loci import build_casual_turn_prompt
+
+        resumed_turn_prompt = build_casual_turn_prompt(
+            parts[0],
+            topic="두 번째 티타임!",
+            round_num=1,
+            total_rounds=1,
+            transcript_so_far=[],
+            backend="agy",
+        )
+        self.assertIn("주인님의 이번 말: 두 번째 티타임!", resumed_turn_prompt)
+
+        # Stale stored CID triggers automatic fresh-session fallback cleanly
+        raw_store = json.loads(sess_store.sessions_path.read_text(encoding="utf-8"))
+        for pid_rec in raw_store["conversations"]["conv-fair-1"]["agy_conv_ids"].values():
+            pid_rec["conversation_id"] = "cid-stale-expired"
+        sess_store.sessions_path.write_text(json.dumps(raw_store, ensure_ascii=False), encoding="utf-8")
+
+        res3 = asyncio.run(
+            run_agy_casual_async(
+                topic="세 번째 티타임!",
+                participants=parts,
+                chair_id="angela",
+                mood_store=mood_store,
+                council_store=council_store,
+                session_store=sess_store,
+                conversation_key="conv-fair-1:30",
+                rounds=1,
+                max_speakers=2,
+                agy_bin=str(fake_bin),
+                cwd=self.root,
+            )
+        )
+        self.assertTrue(res3["ok"])
+        self.assertEqual(res3["metrics"]["spoken_count"], 2)
+        self.assertEqual(res3["metrics"]["resumed_count"], 0)
+        self.assertEqual(res3["metrics"]["fresh_count"], 2)
+
+        # Invalidation guards: TTL expiry & model change return None from resolve_resume_id
+        now_future = time.time() + 1000.0
+        self.assertIsNone(sess_store.resolve_resume_id("conv-fair-1", parts[0], parts, now=now_future))
+        altered = [dict(p) for p in parts]
+        altered[0]["model"] = "gemini-4-hydrogen"
+        self.assertIsNone(sess_store.resolve_resume_id("conv-fair-1", altered[0], altered))
+
 
 if __name__ == "__main__":
     unittest.main()

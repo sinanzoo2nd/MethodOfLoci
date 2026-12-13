@@ -13,26 +13,29 @@ import hashlib
 import json
 import os
 import re
-import shutil
-import subprocess
 import tempfile
 import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
+from .addons import DEFAULT_ADDONS_DIR, discover_addons, resolve_addon_turn_runner
+from .contracts import TurnExecutionError, TurnRunner
 from .mood import CANONICAL_MOODS, PersonaMoodStore
 from .registry import (
     DEFAULT_COUNCIL_EFFORT,
+    DEFAULT_COUNCIL_MODE,
     DEFAULT_COUNCIL_MODEL,
     MAX_COUNCIL_PARTICIPANTS,
     PersonaRegistry,
     PersonaStore,
     VALID_COUNCIL_EFFORTS,
+    VALID_COUNCIL_MODES,
     VALID_COUNCIL_TIERS,
     _atomic_write_json,
     is_council_tier,
     normalize_council_effort,
+    normalize_council_mode,
     normalize_council_model,
     slugify_persona_id,
     split_model_effort_suffix,
@@ -41,6 +44,7 @@ from .storage import DEFAULT_DB_PATH
 
 DEFAULT_COUNCIL_STATE_PATH = DEFAULT_DB_PATH.parent / "council_state.json"
 DEFAULT_COUNCIL_REPLAYS_DIR = DEFAULT_DB_PATH.parent / "council_replays"
+DEFAULT_CASUAL_SESSIONS_PATH = DEFAULT_DB_PATH.parent / "casual_sessions.json"
 DEFAULT_MODEL_CATALOG_CACHE_PATH = DEFAULT_DB_PATH.parent / ".agy_models_cache.json"
 PERSONA_OVERRIDE_MARKER = "[LOCI_PERSONA_OVERRIDE]"
 
@@ -49,9 +53,21 @@ DEFAULT_PROMPT_MAX_CHARS = 6500
 DEFAULT_AGY_TURN_TIMEOUT_SEC = 180
 DEFAULT_FAST_TIMEOUT_SEC = 60
 DEFAULT_REASONING_TIMEOUT_SEC = 120
+DEFAULT_CASUAL_TIMEOUT_SEC = 45
 DEFAULT_RETRY_BACKOFF_SEC = 1.2
 REPLAY_MAX_FILES = 20
 REPLAY_MAX_AGE_DAYS = 7
+
+CASUAL_MODE = "casual"
+COUNCIL_MODE = "council"
+CASUAL_MODE_LABEL = "티타임 · 일상 수다"
+COUNCIL_MODE_LABEL = "원탁 회의"
+CASUAL_SOFT_CHAR_LIMIT = 120
+CASUAL_SOFT_MAX_SENTENCES = 3
+CASUAL_DEFAULT_MAX_SPEAKERS = 3
+CASUAL_SESSION_TTL_SEC = 1800.0
+CASUAL_SESSION_MAX_TURNS = 12
+CASUAL_SESSION_MAX_CONVS = 30
 
 _SENSITIVE_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bAIza[0-9A-Za-z_\-]{20,}\b"), "[REDACTED_API_KEY]"),
@@ -275,8 +291,6 @@ class CouncilReplayLogger:
                 pass
             return row
 
-_MODEL_CATALOG_CACHE: Tuple[float, Optional[Dict[str, Any]]] = (0.0, None)
-
 ROUND1_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
@@ -385,6 +399,646 @@ CONSENSUS_SCHEMA: Dict[str, Any] = {
     },
     "required": ["summary", "consensus_points", "recommended_next_steps"],
 }
+
+CASUAL_TURN_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "speak": {
+            "type": "boolean",
+            "description": "이번 차례에 직접 한마디 할지 여부. 굳이 끼어들 필요 없거나 할 말이 없으면 false로 표정 반응만 남김",
+        },
+        "speech": {
+            "type": "string",
+            "description": "speak=true일 때 본인 고유 말투의 짧은 일상 대화 (1~3문장, 약 120자 내외). speak=false이면 빈 문자열",
+        },
+        "mood": {
+            "type": "string",
+            "description": "현재 반응 표정 ID (speak=false여도 표정은 반드시 표현)",
+        },
+        "reply_to": {
+            "type": "string",
+            "description": "주로 말을 건네거나 받아치는 대상 ('user' 또는 다른 참여자 ID)",
+        },
+        "escalate": {
+            "type": "boolean",
+            "description": "주인님이 심층 설계·디버깅 등 무거운 작업을 요청해 원탁 회의 전환이 필요할 때만 true (평소 false)",
+        },
+    },
+    "required": ["speak", "speech", "mood", "reply_to"],
+}
+
+CASUAL_GOLDEN_PROMPTS: Tuple[Dict[str, str], ...] = (
+    {"id": "morning_greeting", "category": "인사", "prompt": "모두 좋은 아침이야! 잘 잤어?"},
+    {"id": "late_night", "category": "인사", "prompt": "하아, 벌써 새벽 2시네. 다들 아직 안 자고 있지?"},
+    {"id": "lunch_menu", "category": "일상", "prompt": "오늘 점심 뭐 먹을지 도무지 못 고르겠어."},
+    {"id": "coffee_break", "category": "일상", "prompt": "잠깐 커피 한 잔 내리고 왔어. 다들 한 모금 하실래?"},
+    {"id": "praise_team", "category": "칭찬", "prompt": "어제 다들 덕분에 작업 진짜 깔끔하게 끝냈어, 고마워!"},
+    {"id": "light_tease", "category": "농담", "prompt": "근데 우리 중에서 제일 땡땡이 치고 싶어 하는 사람 누구야?"},
+    {"id": "petty_grumble", "category": "투정", "prompt": "오늘은 진짜 아무것도 하기 싫다. 이불 속에서 살고 싶어."},
+    {"id": "weather_chat", "category": "일상", "prompt": "밖에 비 오는데 창문 소리 들으니까 기분 묘하네."},
+    {"id": "quick_question", "category": "질문", "prompt": "요즘 새로 써본 도구 중에 제일 마음에 들었던 게 뭐야?"},
+    {"id": "mild_banter", "category": "핀잔", "prompt": "방금 내가 세미콜론 하나 빼먹어서 10분 날렸거든... 웃지 마라."},
+    {"id": "sudden_serious", "category": "전환", "prompt": "잠깐, SQLite WAL 락 경합이랑 WebGL 메모리 누수 아키텍처 전면 개편 좀 같이 검토해 줄래?"},
+    {"id": "goodnight", "category": "마무리", "prompt": "오늘 수다 재밌었어. 이제 슬슬 마무리하고 쉬어야지."},
+)
+
+CASUAL_EMPTY_AGREEMENT_PATTERNS: Tuple[re.Pattern[str], ...] = (
+    re.compile(
+        r"^\s*(?:(?:맞아요|맞습니다|맞아|동의해요|동의합니다|공감해요|공감합니다|좋은 생각(?:이에요|입니다|이야)|좋은 의견(?:이에요|입니다|이야))[,.\s!~?]*){1,3}$"
+    ),
+    re.compile(
+        r"(?:정말 좋은 생각(?:이에요|입니다|이야)|완전 공감(?:해요|합니다|해)|전적으로 동의(?:해요|합니다))[.!~?\s]*$"
+    ),
+)
+
+PERSONA_SPEECH_PROFILES: Dict[str, Dict[str, Any]] = {
+    "angela": {
+        "required_patterns": (
+            re.compile(r"(?:합니다|습니까|입니까|입니다|이지요|시지요|겠군요|군요|지요|십시오|맙시다|합시다|드립니다|봅니다|겁니다|랍니다|네요|랍니다|습니까)[.!?…~\"'”’\s]*$"),
+        ),
+        "forbidden_patterns": (
+            re.compile(r"(?:해요|에요|예요|거예요|할게요|볼게요|있어요|없어요|같아요|세요|거든요|잖아요)[,.!?…~\"'”’\s]*(?:$|\s|,)"),
+            re.compile(r"(?:사와요|옵니다|하옵|니히힛)"),
+        ),
+    },
+    "cattleya": {
+        "required_patterns": (
+            re.compile(r"(?:해요|에요|예요|어요|아요|여요|죠|네요|게요|나요|래요|세요|거든요|잖아요|헤헤|히히)[.!?…~\"'”’\s]*$"),
+        ),
+        "forbidden_patterns": (
+            re.compile(r"(?:사와요|옵니다|니히힛)"),
+            re.compile(r"(?:하십시오|합시다|입니까)[.!?…~\"'”’\s]*$"),
+        ),
+    },
+    "helena": {
+        "required_patterns": (
+            re.compile(r"(?:야|어|아|지|네|걸|거야|할게|볼게|거든|잖아|다구|라고|라구|니히힛|헤헷|잖아|있어|없어|좋아|맞아|해|돼|래|냐|니)[.!?…~\"'”’\s]*$"),
+        ),
+        "forbidden_patterns": (
+            re.compile(r"(?:합니다|습니다|십시오|사와요|옵니다|해요|에요|예요|어요|아요)[.!?…~\"'”’\s]*$"),
+        ),
+    },
+    "sophia": {
+        "required_patterns": (
+            re.compile(r"(?:사와요|랍니다|것이와요|것이옵니까|하옵니다|이옵니다|겠사와요|마땅하답니다|오호호|영애|영식|법이랍니다|이사와요|하사와요|보시와요|한답니다)[.!?…~\"'”’\s]*"),
+        ),
+        "forbidden_patterns": (
+            re.compile(r"(?:니히힛|헤헤|반말)"),
+            re.compile(r"(?:거든요|할게요|있어요|없어요)[.!?…~\"'”’\s]*$"),
+        ),
+    },
+}
+
+
+def _count_korean_sentences(text: str) -> int:
+    cleaned = re.sub(r"\s+", " ", str(text or "")).strip()
+    if not cleaned:
+        return 0
+    parts = [p.strip() for p in re.split(r"(?<=[.!?…。！？])\s+|\n+", cleaned) if p.strip()]
+    return max(1, len(parts))
+
+
+def evaluate_casual_speech_quality(
+    persona_id: str,
+    speech: str,
+    *,
+    prev_speeches: Sequence[str] = (),
+    soft_char_limit: int = CASUAL_SOFT_CHAR_LIMIT,
+    soft_max_sentences: int = CASUAL_SOFT_MAX_SENTENCES,
+) -> Dict[str, Any]:
+    """Evaluates casual-mode speech for length, persona ending preservation, empty agreement, and repetition."""
+    pid = slugify_persona_id(persona_id)
+    text = str(speech or "").strip()
+    char_count = len(text)
+    sentence_count = _count_korean_sentences(text)
+    over_char_limit = char_count > int(soft_char_limit)
+    over_sentence_limit = sentence_count > int(soft_max_sentences)
+
+    if not text:
+        return {
+            "persona_id": pid,
+            "spoke": False,
+            "char_count": 0,
+            "sentence_count": 0,
+            "over_limit": False,
+            "over_char_limit": False,
+            "over_sentence_limit": False,
+            "style_ok": True,
+            "forbidden_hit": False,
+            "empty_agreement": False,
+            "repetitive": False,
+            "issues": [],
+        }
+
+    issues: List[str] = []
+    profile = PERSONA_SPEECH_PROFILES.get(pid)
+    style_ok = True
+    forbidden_hit = False
+    if profile:
+        req_pats = profile.get("required_patterns") or ()
+        forb_pats = profile.get("forbidden_patterns") or ()
+        if req_pats and not any(pat.search(text) for pat in req_pats):
+            style_ok = False
+            issues.append("missing_persona_ending")
+        if any(pat.search(text) for pat in forb_pats):
+            forbidden_hit = True
+            style_ok = False
+            issues.append("forbidden_ending")
+
+    empty_agreement = any(pat.search(text) for pat in CASUAL_EMPTY_AGREEMENT_PATTERNS)
+    if empty_agreement:
+        issues.append("empty_agreement")
+
+    repetitive = False
+    cur_norm = re.sub(r"[^0-9a-z가-힣]+", "", text.lower())
+    if len(cur_norm) >= 8:
+        for prev in prev_speeches:
+            prev_norm = re.sub(r"[^0-9a-z가-힣]+", "", str(prev or "").lower())
+            if not prev_norm:
+                continue
+            if cur_norm == prev_norm or (len(cur_norm) >= 12 and cur_norm in prev_norm):
+                repetitive = True
+                issues.append("repetitive_phrase")
+                break
+
+    if over_char_limit:
+        issues.append("over_char_limit")
+    if over_sentence_limit:
+        issues.append("over_sentence_limit")
+
+    return {
+        "persona_id": pid,
+        "spoke": True,
+        "char_count": char_count,
+        "sentence_count": sentence_count,
+        "over_limit": over_char_limit or over_sentence_limit,
+        "over_char_limit": over_char_limit,
+        "over_sentence_limit": over_sentence_limit,
+        "style_ok": style_ok,
+        "forbidden_hit": forbidden_hit,
+        "empty_agreement": empty_agreement,
+        "repetitive": repetitive,
+        "issues": issues,
+    }
+
+
+def resolve_casual_effort(
+    model: str,
+    configured_effort: str = DEFAULT_COUNCIL_EFFORT,
+    *,
+    catalog: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """Computes a safe low-reasoning effort for casual mode with catalog-backed fallback."""
+    m = normalize_council_model(model, strict=False)
+    e = normalize_council_effort(configured_effort, strict=False)
+    if e in ("none", "low"):
+        return e
+
+    base, _embedded = split_model_effort_suffix(m)
+    if "orchestrator" in base:
+        return DEFAULT_COUNCIL_EFFORT
+
+    if isinstance(catalog, Mapping):
+        for entry in catalog.get("base_models") or ():
+            if not isinstance(entry, Mapping):
+                continue
+            if str(entry.get("id") or "").strip().lower() == base:
+                supported = [str(x).strip().lower() for x in (entry.get("efforts") or ()) if str(x).strip()]
+                if not supported:
+                    return DEFAULT_COUNCIL_EFFORT
+                for preferred in ("low", "none", "medium"):
+                    if preferred in supported:
+                        return preferred
+                return normalize_council_effort(supported[0], strict=False)
+    return "low"
+
+
+def apply_casual_efforts(
+    participants: Sequence[Dict[str, Any]],
+    *,
+    explicit_efforts: Optional[Mapping[str, Any]] = None,
+    catalog: Optional[Mapping[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """Returns participant copies with low-latency casual efforts unless explicitly overridden."""
+    explicit_keys = {slugify_persona_id(str(k)) for k in (explicit_efforts or {}).keys()}
+    out: List[Dict[str, Any]] = []
+    for p in participants:
+        cp = dict(p)
+        if cp["id"] not in explicit_keys:
+            cp["effort"] = resolve_casual_effort(
+                cp.get("model", DEFAULT_COUNCIL_MODEL),
+                cp.get("effort", DEFAULT_COUNCIL_EFFORT),
+                catalog=catalog,
+            )
+        out.append(cp)
+    return out
+
+
+def sanitize_casual_turn_output(
+    raw: Mapping[str, Any],
+    *,
+    self_id: str,
+    participant_ids: Sequence[str],
+    soft_char_limit: int = CASUAL_SOFT_CHAR_LIMIT,
+    soft_max_sentences: int = CASUAL_SOFT_MAX_SENTENCES,
+) -> Dict[str, Any]:
+    """Normalizes casual-mode JSON output without truncating speech (latency & voice first)."""
+    item = dict(raw) if isinstance(raw, Mapping) else {}
+    speech = str(item.get("speech") or item.get("reply") or "").strip()
+    raw_speak = item.get("speak")
+    if isinstance(raw_speak, bool):
+        speak = raw_speak and bool(speech)
+    elif isinstance(raw_speak, str):
+        speak = raw_speak.strip().lower() not in ("false", "0", "no", "pass", "silent") and bool(speech)
+    else:
+        speak = bool(speech)
+
+    if not speak:
+        speech = ""
+
+    valid_peers = {slugify_persona_id(pid) for pid in participant_ids}
+    self_slug = slugify_persona_id(self_id)
+    raw_reply_to = str(item.get("reply_to") or "user").strip()
+    reply_slug = slugify_persona_id(raw_reply_to) if raw_reply_to else "user"
+    if reply_slug in ("user", "master", "주인님", "의뢰인", "영식", "all", "everyone", "default"):
+        reply_to = "user"
+    elif reply_slug in valid_peers and reply_slug != self_slug:
+        reply_to = reply_slug
+    else:
+        reply_to = "user"
+
+    mood = str(item.get("mood") or "default").strip() or "default"
+    raw_esc = item.get("escalate")
+    if isinstance(raw_esc, bool):
+        escalate = raw_esc
+    elif isinstance(raw_esc, str):
+        escalate = raw_esc.strip().lower() in ("true", "1", "yes")
+    else:
+        escalate = False
+
+    char_count = len(speech)
+    sentence_count = _count_korean_sentences(speech) if speak else 0
+    over_limit = speak and (char_count > int(soft_char_limit) or sentence_count > int(soft_max_sentences))
+
+    return {
+        "speak": speak,
+        "speech": speech,
+        "mood": mood,
+        "reply_to": reply_to,
+        "escalate": escalate,
+        "_char_count": char_count,
+        "_sentence_count": sentence_count,
+        "_over_limit": over_limit,
+    }
+
+
+def extract_casual_fallback_from_raw(
+    raw_text: str,
+    *,
+    self_id: str,
+    participant_ids: Sequence[str],
+) -> Optional[Dict[str, Any]]:
+    """Recovers plain-text casual speech when a low-effort model returns broken JSON."""
+    text = str(raw_text or "").strip()
+    if not text:
+        return None
+    env = _extract_json_object_from_text(text)
+    if isinstance(env, dict):
+        inner = env.get("structured_output")
+        if isinstance(inner, dict):
+            res = sanitize_casual_turn_output(inner, self_id=self_id, participant_ids=participant_ids)
+            res["_schema_fallback"] = True
+            return res
+        resp_text = str(env.get("response") or "").strip()
+        if resp_text:
+            text = resp_text
+    cleaned = re.sub(r"```(?:json|JSON)?|```", "", text).strip()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if not cleaned or cleaned.startswith("{") and cleaned.endswith("}"):
+        return None
+    if len(cleaned) > 600:
+        cleaned = cleaned[:600].rstrip()
+    res = sanitize_casual_turn_output(
+        {"speak": True, "speech": cleaned, "mood": "default", "reply_to": "user", "escalate": False},
+        self_id=self_id,
+        participant_ids=participant_ids,
+    )
+    res["_schema_fallback"] = True
+    return res
+
+
+def summarize_casual_metrics(rounds_data: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Aggregates latency, length, over-limit rate, speak/pass counts, session reuse, and escalation flags."""
+    spoken_count = 0
+    passed_count = 0
+    listening_count = 0
+    absent_count = 0
+    over_limit_count = 0
+    fallback_count = 0
+    resumed_count = 0
+    fresh_count = 0
+    total_chars = 0
+    durations: List[int] = []
+    escalate_by: List[str] = []
+
+    for rinfo in rounds_data:
+        for entry in rinfo.get("entries") or ():
+            member = entry.get("member") or {}
+            res = entry.get("result") or {}
+            st = str(res.get("_state") or "")
+            dur = int(res.get("_duration_ms") or 0)
+            if dur > 0:
+                durations.append(dur)
+            if res.get("_absent"):
+                absent_count += 1
+                continue
+            if st != "listening":
+                if res.get("_resumed"):
+                    resumed_count += 1
+                elif "_resumed" in res:
+                    fresh_count += 1
+            if res.get("_schema_fallback"):
+                fallback_count += 1
+            if res.get("escalate") and member.get("id") and member["id"] not in escalate_by:
+                escalate_by.append(str(member["id"]))
+            if st == "listening":
+                listening_count += 1
+            elif res.get("speak") and str(res.get("speech") or "").strip():
+                spoken_count += 1
+                chars = int(res.get("_char_count") or len(str(res.get("speech") or "")))
+                total_chars += chars
+                if res.get("_over_limit"):
+                    over_limit_count += 1
+            else:
+                passed_count += 1
+
+    avg_chars = round(total_chars / spoken_count, 1) if spoken_count else 0.0
+    avg_dur_ms = int(round(sum(durations) / len(durations))) if durations else 0
+    over_rate = round((over_limit_count / spoken_count) * 100.0, 1) if spoken_count else 0.0
+    return {
+        "spoken_count": spoken_count,
+        "passed_count": passed_count,
+        "listening_count": listening_count,
+        "absent_count": absent_count,
+        "over_limit_count": over_limit_count,
+        "over_limit_pct": over_rate,
+        "fallback_count": fallback_count,
+        "resumed_count": resumed_count,
+        "fresh_count": fresh_count,
+        "avg_chars": avg_chars,
+        "avg_duration_ms": avg_dur_ms,
+        "escalate_suggested": bool(escalate_by),
+        "escalate_by": escalate_by,
+    }
+
+
+def _casual_persona_signature(
+    participant: Mapping[str, Any],
+    participants: Sequence[Mapping[str, Any]],
+) -> str:
+    """Computes a stable invalidation fingerprint for a casual `--resume` session."""
+    roster_sig = ",".join(sorted(str(p.get("id") or "") for p in participants))
+    prompt_hash = hashlib.sha256(str(participant.get("prompt") or "").encode("utf-8", errors="ignore")).hexdigest()[:12]
+    raw = f"{participant.get('id')}|{participant.get('model')}|{participant.get('effort', 'low')}|{prompt_hash}|{roster_sig}"
+    return hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:16]
+
+
+class CasualSessionStore:
+    """Persistent per-conversation store for fair casual speaker rotation and `agy --resume` reuse."""
+
+    def __init__(
+        self,
+        sessions_path: Path | str = DEFAULT_CASUAL_SESSIONS_PATH,
+        *,
+        ttl_seconds: float = CASUAL_SESSION_TTL_SEC,
+        max_turns_per_session: int = CASUAL_SESSION_MAX_TURNS,
+        max_conversations: int = CASUAL_SESSION_MAX_CONVS,
+    ) -> None:
+        self.sessions_path = Path(sessions_path)
+        self.ttl_seconds = max(30.0, float(ttl_seconds))
+        self.max_turns_per_session = max(1, int(max_turns_per_session))
+        self.max_conversations = max(5, int(max_conversations))
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def normalize_conv_key(raw_key: str) -> str:
+        clean = str(raw_key or "").strip()
+        if ":" in clean:
+            # Strip step suffix (`<conv_id>:<step_index>`) so consecutive turns share the same conversation key
+            head = clean.split(":", 1)[0].strip()
+            if head:
+                clean = head
+        return clean[:80] or "default"
+
+    def _load_all_unlocked(self) -> Dict[str, Any]:
+        if not self.sessions_path.is_file():
+            return {"version": 1, "conversations": {}}
+        try:
+            data = json.loads(self.sessions_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("conversations"), dict):
+                return data
+        except Exception:
+            pass
+        return {"version": 1, "conversations": {}}
+
+    def get_session(self, conv_key: str) -> Dict[str, Any]:
+        key = self.normalize_conv_key(conv_key)
+        with self._lock:
+            data = self._load_all_unlocked()
+            entry = (data.get("conversations") or {}).get(key)
+            if not isinstance(entry, dict):
+                return {
+                    "turn_index": 0,
+                    "last_spoken_at": {},
+                    "agy_conv_ids": {},
+                    "recent_transcript": [],
+                    "updated_at": 0.0,
+                }
+            return {
+                "turn_index": int(entry.get("turn_index") or 0),
+                "last_spoken_at": dict(entry.get("last_spoken_at") or {}),
+                "agy_conv_ids": dict(entry.get("agy_conv_ids") or {}),
+                "recent_transcript": list(entry.get("recent_transcript") or []),
+                "updated_at": float(entry.get("updated_at") or 0.0),
+            }
+
+    def resolve_resume_id(
+        self,
+        conv_key: str,
+        participant: Mapping[str, Any],
+        participants: Sequence[Mapping[str, Any]],
+        *,
+        now: Optional[float] = None,
+    ) -> Optional[str]:
+        """Returns a reusable `agy` conversation_id only if TTL, turn cap, model, effort, prompt, and roster match."""
+        sess = self.get_session(conv_key)
+        pid = str(participant.get("id") or "").strip()
+        if not pid:
+            return None
+        rec = (sess.get("agy_conv_ids") or {}).get(pid)
+        if not isinstance(rec, dict):
+            return None
+        cid = str(rec.get("conversation_id") or "").strip()
+        if not cid:
+            return None
+        cur_now = time.time() if now is None else float(now)
+        updated_at = float(rec.get("updated_at") or 0.0)
+        if updated_at <= 0.0 or (cur_now - updated_at) > self.ttl_seconds:
+            return None
+        if int(rec.get("turns") or 0) >= self.max_turns_per_session:
+            return None
+        expected_sig = _casual_persona_signature(participant, participants)
+        if str(rec.get("sig") or "") != expected_sig:
+            return None
+        return cid
+
+    def record_turn(
+        self,
+        conv_key: str,
+        *,
+        participants: Sequence[Mapping[str, Any]],
+        rounds_data: Sequence[Mapping[str, Any]],
+        conv_ids: Optional[Mapping[str, str]] = None,
+        invalidated_ids: Optional[Iterable[str]] = None,
+        now: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Persists turn counter, fair last_spoken_at watermarks, reusable agy CIDs, and short recent lines."""
+        key = self.normalize_conv_key(conv_key)
+        cur_now = round(time.time() if now is None else float(now), 3)
+        by_id = {str(p.get("id") or ""): p for p in participants if p.get("id")}
+        invalid_set = {str(x) for x in (invalidated_ids or ())}
+
+        with self._lock:
+            data = self._load_all_unlocked()
+            convs = data.setdefault("conversations", {})
+            prev = convs.get(key) if isinstance(convs.get(key), dict) else {}
+
+            turn_index = int(prev.get("turn_index") or 0) + 1
+            last_spoken: Dict[str, int] = {
+                str(k): int(v)
+                for k, v in (prev.get("last_spoken_at") or {}).items()
+                if str(k)
+            }
+            agy_map: Dict[str, Dict[str, Any]] = {
+                str(k): dict(v)
+                for k, v in (prev.get("agy_conv_ids") or {}).items()
+                if isinstance(v, dict)
+            }
+            recent: List[Dict[str, str]] = [
+                dict(x) for x in (prev.get("recent_transcript") or []) if isinstance(x, dict)
+            ]
+
+            for pid in invalid_set:
+                agy_map.pop(pid, None)
+
+            called_this_turn: set[str] = set()
+            for rinfo in rounds_data:
+                for entry in rinfo.get("entries") or ():
+                    member = entry.get("member") or {}
+                    res = entry.get("result") or {}
+                    pid = str(member.get("id") or "")
+                    if not pid:
+                        continue
+                    st = str(res.get("_state") or "")
+                    if st != "listening" and not res.get("_absent"):
+                        called_this_turn.add(pid)
+                    if res.get("speak") and str(res.get("speech") or "").strip():
+                        last_spoken[pid] = turn_index
+                        recent.append(
+                            {
+                                "id": pid,
+                                "display_name": str(member.get("display_name") or pid),
+                                "reply_to": str(res.get("reply_to") or "user"),
+                                "speech": str(res.get("speech") or "").strip()[:240],
+                            }
+                        )
+
+            for pid, cid in (conv_ids or {}).items():
+                clean_cid = str(cid or "").strip()
+                p_obj = by_id.get(pid)
+                if not clean_cid or p_obj is None:
+                    continue
+                sig = _casual_persona_signature(p_obj, participants)
+                old_rec = agy_map.get(pid) or {}
+                same_cid = str(old_rec.get("conversation_id") or "") == clean_cid and str(old_rec.get("sig") or "") == sig
+                prev_turns = int(old_rec.get("turns") or 0) if same_cid else 0
+                inc = 1 if pid in called_this_turn else 0
+                agy_map[pid] = {
+                    "conversation_id": clean_cid,
+                    "sig": sig,
+                    "turns": prev_turns + inc,
+                    "updated_at": cur_now,
+                }
+
+            new_entry = {
+                "turn_index": turn_index,
+                "last_spoken_at": last_spoken,
+                "agy_conv_ids": agy_map,
+                "recent_transcript": recent[-6:],
+                "updated_at": cur_now,
+            }
+            convs[key] = new_entry
+
+            if len(convs) > self.max_conversations:
+                ordered = sorted(
+                    convs.items(),
+                    key=lambda kv: float((kv[1] or {}).get("updated_at") or 0.0) if isinstance(kv[1], dict) else 0.0,
+                    reverse=True,
+                )[: self.max_conversations]
+                data["conversations"] = dict(ordered)
+
+            data["version"] = 1
+            _atomic_write_json(self.sessions_path, data)
+            return new_entry
+
+
+def order_casual_speakers(
+    participants: Sequence[Dict[str, Any]],
+    *,
+    topic: str,
+    default_persona_id: str = "",
+    round_num: int = 1,
+    rotation_offset: int = 0,
+    last_spoken_at: Optional[Mapping[str, int]] = None,
+) -> List[Dict[str, Any]]:
+    """Orders casual speakers fairly across turns: mentioned peers first, then least-recently-spoken peers."""
+    items = list(participants)
+    if len(items) <= 1:
+        return items
+
+    low_topic = str(topic or "").lower()
+    mentioned: List[Dict[str, Any]] = []
+    rest: List[Dict[str, Any]] = []
+    for p in items:
+        tokens = [str(p.get("id") or "").lower(), str(p.get("display_name") or "").lower()]
+        for alias in p.get("aliases") or ():
+            a = str(alias or "").strip().lower()
+            if len(a) >= 2:
+                tokens.append(a)
+        if any(tok and tok in low_topic for tok in tokens):
+            mentioned.append(p)
+        else:
+            rest.append(p)
+
+    eff_shift = (max(0, int(rotation_offset)) + max(1, int(round_num)) - 1) % len(items)
+    spoken_map = {str(k): int(v) for k, v in (last_spoken_at or {}).items()} if last_spoken_at else {}
+
+    if rest:
+        if spoken_map:
+            # Rotate base order first to break ties fairly across turns, then prioritize least-recently-spoken peers
+            r_shift = eff_shift % len(rest)
+            rotated_rest = rest[r_shift:] + rest[:r_shift] if r_shift else list(rest)
+            rest = sorted(rotated_rest, key=lambda p: spoken_map.get(p["id"], -1))
+        else:
+            if default_persona_id and eff_shift == 0:
+                rest.sort(key=lambda p: 0 if p["id"] == default_persona_id else 1)
+            elif eff_shift:
+                if default_persona_id:
+                    rest.sort(key=lambda p: 0 if p["id"] == default_persona_id else 1)
+                r_shift = eff_shift % len(rest)
+                rest = rest[r_shift:] + rest[:r_shift]
+
+    return mentioned + rest
 
 
 def discover_persona_moods(personas_dir: Path, persona_id: str) -> List[str]:
@@ -496,6 +1150,7 @@ def resolve_council_participants(
             {
                 "id": pid,
                 "display_name": str(rec.get("display_name") or pid),
+                "aliases": list(rec.get("aliases") or [pid]),
                 "description": str(rec.get("description") or "").strip(),
                 "l0_summary": str(rec.get("l0_summary") or "").strip(),
                 "specialty": specialty,
@@ -530,138 +1185,69 @@ def format_model_spec_label(model: str, effort: str = DEFAULT_COUNCIL_EFFORT) ->
     return f"{m} · effort={e}"
 
 
+AgyTurnError = TurnExecutionError
+
+_CACHED_AGY_RUNNER_MOD: Any = None
+_CODE_FENCE_RE = re.compile(r"```(?:json|JSON)?\s*([\s\S]*?)```")
+
+
+def _get_agy_runner_module() -> Any:
+    """Dynamically resolves the Antigravity runner module via addon discovery (zero static addon import)."""
+    global _CACHED_AGY_RUNNER_MOD
+    if _CACHED_AGY_RUNNER_MOD is not None:
+        return _CACHED_AGY_RUNNER_MOD
+    addons = discover_addons(DEFAULT_ADDONS_DIR)
+    ag = addons.get("antigravity")
+    getter = getattr(ag, "get_runner_module", None) if ag is not None else None
+    if callable(getter):
+        mod = getter()
+        if mod is not None:
+            _CACHED_AGY_RUNNER_MOD = mod
+            return mod
+    raise TurnExecutionError(
+        "Antigravity TurnRunner addon (`addons/antigravity`) is unavailable.",
+        category="error",
+        retryable=False,
+    )
+
+
+def _resolve_default_turn_runner(
+    *,
+    agy_bin: Optional[str] = None,
+    addons_dir: Path | str = DEFAULT_ADDONS_DIR,
+) -> TurnRunner:
+    """Resolves a TurnRunner from discovered addons without static coupling to any specific app."""
+    runner = resolve_addon_turn_runner(addons_dir, preferred_id="antigravity", agy_bin=agy_bin)
+    if runner is None and Path(addons_dir).resolve() != DEFAULT_ADDONS_DIR.resolve():
+        runner = resolve_addon_turn_runner(DEFAULT_ADDONS_DIR, preferred_id="antigravity", agy_bin=agy_bin)
+    if runner is None:
+        raise TurnExecutionError(
+            "No TurnRunner addon is installed. Provide `turn_runner` explicitly or install an addon.",
+            category="error",
+            retryable=False,
+        )
+    return runner
+
+
 def build_agy_model_flags(model: str, effort: str = DEFAULT_COUNCIL_EFFORT) -> List[str]:
-    """Builds conflict-free `agy` CLI `--model` / `--effort` flags.
-
-    `agy` rejects passing `--effort` alongside a model ID that already ends with an effort suffix
-    (e.g. `--model gemini-4-neon-low --effort medium`). When an explicit effort is requested on a
-    suffixed model ID, this helper strips the suffix so the explicit effort wins cleanly.
-    """
-    m = normalize_council_model(model, strict=False)
-    e = normalize_council_effort(effort, strict=False)
-    base, embedded = split_model_effort_suffix(m)
-
-    flags: List[str] = []
-    if m == DEFAULT_COUNCIL_MODEL:
-        if e != DEFAULT_COUNCIL_EFFORT:
-            flags.extend(["--effort", e])
-        return flags
-
-    if embedded and e != DEFAULT_COUNCIL_EFFORT:
-        flags.extend(["--model", base, "--effort", e])
-        return flags
-
-    flags.extend(["--model", m])
-    if not embedded and e != DEFAULT_COUNCIL_EFFORT:
-        flags.extend(["--effort", e])
-    return flags
+    """Compatibility facade delegating to `addons/antigravity/runner.py`."""
+    return list(_get_agy_runner_module().build_agy_model_flags(model, effort))
 
 
 def resolve_agy_executable() -> Optional[str]:
-    """Locates the installed Antigravity CLI (`agy` / `agy.exe`) binary."""
-    env_bin = os.environ.get("LOCI_AGY_BIN", "").strip()
-    if env_bin and Path(env_bin).is_file():
-        return str(Path(env_bin))
-    found = shutil.which("agy")
-    if found:
-        return found
-    candidates: List[Path] = []
-    local_app = os.environ.get("LOCALAPPDATA", "").strip()
-    if local_app:
-        candidates.append(Path(local_app) / "agy" / "bin" / "agy.exe")
-    app_data = os.environ.get("APPDATA", "").strip()
-    if app_data:
-        candidates.append(Path(app_data) / "Antigravity" / "bin" / "agy.exe")
-    home = Path.home()
-    candidates.extend(
-        [
-            home / "AppData" / "Local" / "agy" / "bin" / "agy.exe",
-            home / ".gemini" / "antigravity" / "bin" / "agy.exe",
-            home / ".gemini" / "antigravity" / "bin" / "agy",
-            home / ".local" / "bin" / "agy",
-        ]
-    )
-    for cand in candidates:
-        if cand.is_file():
-            return str(cand)
-    return None
-
-
-def _classify_catalog_family(model_id: str, label: str) -> str:
-    low = f"{model_id} {label}".lower()
-    if "orchestrator" in low:
-        return "Orchestrator"
-    if "gemini" in low:
-        return "Gemini"
-    if "claude" in low:
-        return "Claude"
-    if "gpt" in low:
-        return "GPT"
-    return "Other"
+    """Compatibility facade delegating to `addons/antigravity/runner.py`."""
+    return _get_agy_runner_module().resolve_agy_executable()
 
 
 def parse_agy_models_output(raw_text: str) -> Dict[str, Any]:
-    """Parses `agy models` tab-delimited output into exact models and grouped base models."""
-    exact_models: List[Dict[str, Any]] = []
-    base_map: Dict[str, Dict[str, Any]] = {}
-    seen_exact = set()
-
-    for line in str(raw_text or "").splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.lower().startswith("fetching "):
-            continue
-        if "\t" in stripped:
-            mid_raw, label_raw = stripped.split("\t", 1)
-        else:
-            parts = stripped.split(None, 1)
-            mid_raw = parts[0]
-            label_raw = parts[1] if len(parts) > 1 else parts[0]
-        mid = mid_raw.strip().lower()
-        label = label_raw.strip() or mid
-        if not mid or mid in seen_exact or not re.match(r"^[a-z0-9]+(?:-[a-z0-9.]+)+$", mid):
-            continue
-        seen_exact.add(mid)
-        base_id, embedded_effort = split_model_effort_suffix(mid)
-        family = _classify_catalog_family(mid, label)
-        exact_models.append(
-            {
-                "id": mid,
-                "label": label,
-                "base_id": base_id,
-                "effort": embedded_effort or "auto",
-                "family": family,
-            }
-        )
-
-        clean_base_label = re.sub(r"\s*\([^)]*\)\s*$", "", label).strip() or base_id
-        entry = base_map.get(base_id)
-        if entry is None:
-            entry = {
-                "id": base_id,
-                "label": clean_base_label if embedded_effort else label,
-                "family": family,
-                "efforts": [],
-            }
-            base_map[base_id] = entry
-        if embedded_effort and embedded_effort not in entry["efforts"]:
-            entry["efforts"].append(embedded_effort)
-
-    effort_order = {e: idx for idx, e in enumerate(VALID_COUNCIL_EFFORTS)}
-    for entry in base_map.values():
-        entry["efforts"].sort(key=lambda e: effort_order.get(e, 99))
-
-    return {
-        "tiers": list(VALID_COUNCIL_TIERS),
-        "efforts": list(VALID_COUNCIL_EFFORTS),
-        "base_models": list(base_map.values()),
-        "exact_models": exact_models,
-    }
+    """Compatibility facade delegating to `addons/antigravity/runner.py`."""
+    return dict(_get_agy_runner_module().parse_agy_models_output(raw_text))
 
 
 def load_cached_model_catalog(
     cache_path: Path | str = DEFAULT_MODEL_CATALOG_CACHE_PATH,
 ) -> Optional[Dict[str, Any]]:
-    """Loads the last persisted `agy models` catalog from disk with zero blocking."""
+    """Loads the last persisted model catalog from disk with zero blocking."""
     path = Path(cache_path)
     if not path.is_file():
         return None
@@ -684,90 +1270,32 @@ def discover_available_models(
     force: bool = False,
     timeout: float = 8.0,
     cache_path: Optional[Path | str] = DEFAULT_MODEL_CATALOG_CACHE_PATH,
+    turn_runner: Optional[TurnRunner] = None,
 ) -> Dict[str, Any]:
-    """Queries `agy models` (cached 60s in memory + persisted on disk) for dynamic pickers."""
-    global _MODEL_CATALOG_CACHE
-    now = time.monotonic()
-    cached_at, cached_val = _MODEL_CATALOG_CACHE
-    if not force and cached_val is not None and (now - cached_at) < 60.0:
-        return dict(cached_val)
-
-    cpath = Path(cache_path) if cache_path is not None else None
-    disk_cached = load_cached_model_catalog(cpath) if cpath is not None else None
-
-    agy_bin = resolve_agy_executable()
-    if not agy_bin:
-        if disk_cached and disk_cached.get("exact_models"):
-            res = dict(disk_cached)
-            res["source"] = "disk_cache"
-            res["error"] = "agy CLI not found on PATH (using cached catalog)"
-            _MODEL_CATALOG_CACHE = (now, res)
-            return dict(res)
-        res = {
-            "available": False,
-            "source": "fallback",
-            "agy_bin": "",
-            "error": "agy CLI not found on PATH",
-            "tiers": list(VALID_COUNCIL_TIERS),
-            "efforts": list(VALID_COUNCIL_EFFORTS),
-            "base_models": [],
-            "exact_models": [],
-        }
-        _MODEL_CATALOG_CACHE = (now, res)
-        return dict(res)
-
-    try:
-        kwargs: Dict[str, Any] = {
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.PIPE,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
-            "timeout": float(timeout),
-            "check": False,
-        }
-        if os.name == "nt":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-        proc = subprocess.run([agy_bin, "models"], **kwargs)
-        if proc.returncode != 0:
-            raise RuntimeError((proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[:200])
-        parsed = parse_agy_models_output(proc.stdout)
-        res = {
-            "available": bool(parsed["exact_models"]),
-            "source": "agy_cli",
-            "agy_bin": agy_bin,
-            "error": "",
-            "fetched_at": round(time.time(), 3),
-            "cached": False,
-            **parsed,
-        }
-        if res["available"] and cpath is not None:
-            try:
-                _atomic_write_json(cpath, res)
-            except OSError:
-                pass
-    except Exception as exc:
-        if disk_cached and disk_cached.get("exact_models"):
-            res = dict(disk_cached)
-            res["source"] = "disk_cache"
-            res["agy_bin"] = agy_bin
-            res["error"] = str(exc)[:200]
-        else:
-            res = {
+    """Queries the active TurnRunner for available models (falls back cleanly when no runner exists)."""
+    runner = turn_runner
+    if runner is None:
+        try:
+            runner = _resolve_default_turn_runner()
+        except TurnExecutionError as exc:
+            cpath = Path(cache_path) if cache_path is not None else None
+            disk_cached = load_cached_model_catalog(cpath) if cpath is not None else None
+            if disk_cached and disk_cached.get("exact_models"):
+                res = dict(disk_cached)
+                res["source"] = "disk_cache"
+                res["error"] = str(exc)
+                return res
+            return {
                 "available": False,
                 "source": "fallback",
-                "agy_bin": agy_bin,
-                "error": str(exc)[:200],
+                "agy_bin": "",
+                "error": str(exc),
                 "tiers": list(VALID_COUNCIL_TIERS),
                 "efforts": list(VALID_COUNCIL_EFFORTS),
                 "base_models": [],
                 "exact_models": [],
             }
-    _MODEL_CATALOG_CACHE = (now, res)
-    return dict(res)
-
-
-_CODE_FENCE_RE = re.compile(r"```(?:json|JSON)?\s*([\s\S]*?)```")
+    return dict(runner.discover_models(force=force, timeout=timeout, cache_path=cache_path))
 
 
 def _extract_balanced_json_objects(raw: str) -> List[Dict[str, Any]]:
@@ -827,7 +1355,6 @@ def _extract_json_object_from_text(text: str) -> Optional[Dict[str, Any]]:
             return parsed
     except Exception:
         pass
-    # 1. Strip markdown code fences (```json ... ```) first
     for m in reversed(list(_CODE_FENCE_RE.finditer(raw))):
         inner = m.group(1).strip()
         try:
@@ -838,7 +1365,6 @@ def _extract_json_object_from_text(text: str) -> Optional[Dict[str, Any]]:
             objs = _extract_balanced_json_objects(inner)
             if objs:
                 return objs[-1]
-    # 2. Check standalone JSON lines (common in CLI envelopes with leading warnings)
     for line in reversed(raw.splitlines()):
         cand = line.strip()
         if cand.startswith("{") and cand.endswith("}"):
@@ -848,150 +1374,15 @@ def _extract_json_object_from_text(text: str) -> Optional[Dict[str, Any]]:
                     return parsed
             except Exception:
                 continue
-    # 3. Balanced brace scan handles prose prefix + trailing commentary + braces inside strings
     objs = _extract_balanced_json_objects(raw)
     if objs:
         return objs[-1]
     return None
 
 
-class AgyTurnError(RuntimeError):
-    """Typed error for agy turn failures so the council orchestrator classifies timeout/format/transient errors."""
-
-    def __init__(self, message: str, *, category: str = "error", retryable: bool = False, raw_output: str = "") -> None:
-        super().__init__(message)
-        self.category = category
-        self.retryable = retryable
-        self.raw_output = raw_output
-
-
-def _is_transient_error_text(text: str) -> bool:
-    low = str(text or "").lower()
-    return any(
-        tok in low
-        for tok in (
-            "429",
-            "rate limit",
-            "too many requests",
-            "temporarily unavailable",
-            "resource_exhausted",
-            "overloaded",
-            "503",
-            "502",
-            "connection reset",
-            "timed out",
-            "timeout",
-        )
-    )
-
-
 def parse_agy_json_output(stdout_text: str, stderr_text: str = "") -> Dict[str, Any]:
-    """Parses `agy -p --output-format json` payload and validates structured_output."""
-    envelope = _extract_json_object_from_text(stdout_text)
-    if envelope is None:
-        detail = (stderr_text or stdout_text or "empty output").strip()[:300]
-        raise AgyTurnError(
-            f"Failed to parse agy JSON output: {detail}",
-            category="format_error",
-            retryable=True,
-            raw_output=stdout_text[:2000],
-        )
-
-    status = str(envelope.get("status") or "").upper()
-    if status and status != "SUCCESS":
-        err = str(envelope.get("error") or stderr_text or f"status={status}").strip()
-        is_to = "timeout" in err.lower() or "deadline" in err.lower()
-        raise AgyTurnError(
-            f"agy turn failed ({status}): {err}",
-            category="timeout" if is_to else "error",
-            retryable=is_to or _is_transient_error_text(err),
-            raw_output=stdout_text[:2000],
-        )
-
-    structured = envelope.get("structured_output")
-    if not isinstance(structured, dict):
-        structured = _extract_json_object_from_text(str(envelope.get("response") or ""))
-    if not isinstance(structured, dict):
-        denied = envelope.get("denied_actions")
-        denied_note = f" denied_actions={denied}" if denied else ""
-        err_note = f" stderr={stderr_text.strip()[:160]}" if stderr_text.strip() else ""
-        raise AgyTurnError(
-            f"agy turn returned no structured_output dict:{denied_note} "
-            f"response={str(envelope.get('response') or '')[:160]}{err_note}",
-            category="format_error",
-            retryable=True,
-            raw_output=str(envelope.get("response") or stdout_text)[:2000],
-        )
-
-    usage = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
-    return {
-        "conversation_id": str(envelope.get("conversation_id") or "").strip(),
-        "structured_output": structured,
-        "response": str(envelope.get("response") or ""),
-        "usage": usage,
-        "duration_seconds": float(envelope.get("duration_seconds") or 0.0),
-    }
-
-
-async def _exec_agy_once_async(
-    exe: str,
-    prompt: str,
-    schema_path: Path,
-    *,
-    model: str,
-    effort: str,
-    resume_id: Optional[str],
-    cwd: Optional[Path | str],
-    readonly: bool,
-    timeout_seconds: int,
-) -> Tuple[int, str, str]:
-    cmd: List[str] = [exe]
-    if resume_id:
-        cmd.extend(["--resume", str(resume_id)])
-    cmd.extend(build_agy_model_flags(model, effort))
-    cmd.extend(
-        [
-            "--mode",
-            "plan" if readonly else "auto",
-            "--output-format",
-            "json",
-            "--json-schema",
-            str(schema_path),
-            "--print-timeout",
-            f"{max(5, int(timeout_seconds))}s",
-            "-p",
-            str(prompt),
-        ]
-    )
-
-    kwargs: Dict[str, Any] = {
-        "stdout": asyncio.subprocess.PIPE,
-        "stderr": asyncio.subprocess.PIPE,
-    }
-    if cwd:
-        kwargs["cwd"] = str(cwd)
-    if os.name == "nt":
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-    proc = await asyncio.create_subprocess_exec(*cmd, **kwargs)
-    try:
-        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=max(8, int(timeout_seconds) + 15))
-    except asyncio.TimeoutError:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        raise AgyTurnError(
-            f"agy turn timed out after {timeout_seconds}s (model={model}, effort={effort})",
-            category="timeout",
-            retryable=True,
-        )
-
-    return (
-        int(proc.returncode or 0),
-        out_b.decode("utf-8", errors="replace"),
-        err_b.decode("utf-8", errors="replace"),
-    )
+    """Compatibility facade delegating to `addons/antigravity/runner.py`."""
+    return dict(_get_agy_runner_module().parse_agy_json_output(stdout_text, stderr_text))
 
 
 async def run_agy_turn_async(
@@ -1009,78 +1400,24 @@ async def run_agy_turn_async(
     max_retries: int = 1,
     retry_backoff_sec: float = DEFAULT_RETRY_BACKOFF_SEC,
     on_retry: Optional[Callable[[int, str], None]] = None,
+    turn_runner: Optional[TurnRunner] = None,
 ) -> Dict[str, Any]:
-    """Executes one non-interactive `agy -p` turn asynchronously with 1-shot exponential backoff recovery."""
-    exe = agy_bin or resolve_agy_executable()
-    if not exe:
-        raise AgyTurnError(
-            "Antigravity CLI (`agy`) was not found. Install/add `agy` to PATH or use tier-only council models.",
-            category="error",
-            retryable=False,
-        )
-
-    tag = f"[{persona_label} · {model}/{effort}] " if persona_label else f"[{model}/{effort}] "
-    cur_prompt = str(prompt)
-    cur_resume = resume_id
-    retries = max(0, int(max_retries))
-
-    for attempt in range(retries + 1):
-        try:
-            rc, stdout_text, stderr_text = await _exec_agy_once_async(
-                exe,
-                cur_prompt,
-                schema_path,
-                model=model,
-                effort=effort,
-                resume_id=cur_resume,
-                cwd=cwd,
-                readonly=readonly,
-                timeout_seconds=timeout_seconds,
-            )
-            if rc != 0:
-                env = _extract_json_object_from_text(stdout_text)
-                err_detail = str(env["error"]) if (env and env.get("error")) else (stderr_text or stdout_text).strip()[:300]
-                is_to = "timeout" in err_detail.lower() or "deadline" in err_detail.lower()
-                raise AgyTurnError(
-                    f"{tag}agy exited {rc}: {err_detail}",
-                    category="timeout" if is_to else "error",
-                    retryable=is_to or _is_transient_error_text(err_detail),
-                    raw_output=(stdout_text or stderr_text)[:2000],
-                )
-            return parse_agy_json_output(stdout_text, stderr_text)
-        except AgyTurnError as exc:
-            if attempt >= retries or not exc.retryable:
-                raise AgyTurnError(
-                    f"{tag}{exc}" if not str(exc).startswith(tag) else str(exc),
-                    category=exc.category,
-                    retryable=False,
-                    raw_output=exc.raw_output,
-                ) from exc
-            if on_retry is not None:
-                try:
-                    on_retry(attempt + 1, exc.category)
-                except Exception:
-                    pass
-            delay = max(0.0, float(retry_backoff_sec)) * (2 ** attempt)
-            if delay > 0:
-                await asyncio.sleep(delay)
-            if exc.category == "format_error":
-                env = _extract_json_object_from_text(exc.raw_output) or {}
-                recovered_cid = str(env.get("conversation_id") or "").strip()
-                if recovered_cid:
-                    cur_resume = recovered_cid
-                    cur_prompt = (
-                        "직전 턴에서 도구 호출이 차단되거나 JSON 구조화 응답이 손상되었습니다. "
-                        "어떤 도구(Bash, 파일 도구, MCP 도구 포함)도 호출하지 말고, "
-                        "지정된 JSON 스키마 규격에 맞는 순수 JSON 객체만 즉시 출력하십시오."
-                    )
-                else:
-                    cur_prompt = (
-                        f"{prompt}\n\n"
-                        "[중요] 마크다운 코드펜스나 추가 사족 없이 지정된 JSON 스키마 객체만 즉시 출력하십시오."
-                    )
-
-    raise AgyTurnError(f"{tag}agy turn exhausted retries", category="error", retryable=False)
+    """Executes one structured turn via the provided or default TurnRunner."""
+    runner = turn_runner or _resolve_default_turn_runner(agy_bin=agy_bin)
+    return await runner.run_turn_async(
+        prompt,
+        schema_path,
+        model=model,
+        effort=effort,
+        resume_id=resume_id,
+        cwd=cwd,
+        readonly=readonly,
+        timeout_seconds=timeout_seconds,
+        persona_label=persona_label,
+        max_retries=max_retries,
+        retry_backoff_sec=retry_backoff_sec,
+        on_retry=on_retry,
+    )
 
 
 def _build_absent_member_result(
@@ -1133,15 +1470,18 @@ async def run_agy_council_async(
     replays_dir: Optional[Path | str] = None,
     cwd: Optional[Path | str] = None,
     agy_bin: Optional[str] = None,
+    turn_runner: Optional[TurnRunner] = None,
     log_fn: Optional[Callable[[str], None]] = None,
     phase_fn: Optional[Callable[[str], None]] = None,
 ) -> Dict[str, Any]:
-    """Runs a 1~3 round parallel Persona Council via `agy -p` with partial-failure isolation and replay logging."""
+    """Runs a 1~3 round parallel Persona Council via a TurnRunner with partial-failure isolation and replay logging."""
+    active_runner = turn_runner or _resolve_default_turn_runner(agy_bin=agy_bin)
+    backend_label = "agy" if active_runner.runner_id == "antigravity_agy" else active_runner.runner_id
     rounds = max(1, min(3, int(rounds)))
     chair_member = next(p for p in participants if p["id"] == chair_id)
     _log = log_fn or (lambda _msg: None)
     _phase = phase_fn or (lambda _name: None)
-    resolved_sid = session_id or f"agy-council-{int(time.time())}"
+    resolved_sid = session_id or f"{backend_label}-council-{int(time.time())}"
 
     replay_base = (
         Path(replays_dir)
@@ -1158,7 +1498,7 @@ async def run_agy_council_async(
             participants=participants,
             chair_id=chair_id,
             total_rounds=rounds,
-            backend="agy",
+            backend=backend_label,
             replay_file=replay_file_str,
         )
         if replay_logger is not None:
@@ -1244,7 +1584,7 @@ async def run_agy_council_async(
                     )
 
             try:
-                out = await run_agy_turn_async(
+                out = await active_runner.run_turn_async(
                     full_prompt,
                     schema_path,
                     model=p["model"],
@@ -1253,7 +1593,6 @@ async def run_agy_council_async(
                     cwd=cwd,
                     readonly=readonly,
                     timeout_seconds=member_timeout,
-                    agy_bin=agy_bin,
                     persona_label=pid,
                     max_retries=1,
                     retry_backoff_sec=retry_backoff_sec,
@@ -1309,8 +1648,8 @@ async def run_agy_council_async(
                 return p, item
             except Exception as exc:
                 dur_ms = int(round((time.monotonic() - t0) * 1000))
-                category = exc.category if isinstance(exc, AgyTurnError) else "error"
-                raw_out = exc.raw_output if isinstance(exc, AgyTurnError) else ""
+                category = exc.category if isinstance(exc, TurnExecutionError) else "error"
+                raw_out = exc.raw_output if isinstance(exc, TurnExecutionError) else ""
                 err_msg = str(exc)
                 safe_sync_persona_mood(mood_store, pid, "default", ttl_seconds=mood_ttl, fallback="default")
                 absent = _build_absent_member_result(p, category=category, error_text=err_msg, round_num=round_num)
@@ -1518,7 +1857,7 @@ async def run_agy_council_async(
                         effective_chair.get("effort", DEFAULT_COUNCIL_EFFORT),
                         override_timeout=turn_timeout,
                     )
-                    cons_out = await run_agy_turn_async(
+                    cons_out = await active_runner.run_turn_async(
                         cons_prompt,
                         s_cons,
                         model=effective_chair["model"],
@@ -1527,7 +1866,6 @@ async def run_agy_council_async(
                         cwd=cwd,
                         readonly=readonly,
                         timeout_seconds=cons_timeout,
-                        agy_bin=agy_bin,
                         persona_label=f"{effective_chair['id']}:consensus",
                         max_retries=1,
                         retry_backoff_sec=retry_backoff_sec,
@@ -1564,11 +1902,11 @@ async def run_agy_council_async(
                 chair_id=chair_id,
                 rounds_data=rounds_data,
                 consensus=consensus_result,
-                backend="agy",
+                backend=backend_label,
             )
             return {
                 "ok": True,
-                "backend": "agy",
+                "backend": backend_label,
                 "topic": topic,
                 "chair_id": chair_id,
                 "conversation_ids": conv_ids,
@@ -1583,6 +1921,490 @@ async def run_agy_council_async(
                 if replay_logger is not None:
                     replay_logger.record("session_finish", round_id=rounds, seq=st_err.get("seq"), state="error", error=str(exc))
             raise
+
+
+async def run_agy_casual_async(
+    *,
+    topic: str,
+    participants: Sequence[Dict[str, Any]],
+    chair_id: str,
+    mood_store: PersonaMoodStore,
+    council_store: Optional[CouncilStateStore] = None,
+    session_store: Optional[CasualSessionStore] = None,
+    conversation_key: str = "",
+    reuse_session: bool = True,
+    session_id: str = "",
+    rounds: int = 1,
+    max_speakers: Optional[int] = None,
+    context: str = "",
+    readonly: bool = True,
+    save_state: bool = True,
+    mood_ttl: float = 180.0,
+    turn_timeout: int = DEFAULT_CASUAL_TIMEOUT_SEC,
+    replays_dir: Optional[Path | str] = None,
+    cwd: Optional[Path | str] = None,
+    agy_bin: Optional[str] = None,
+    turn_runner: Optional[TurnRunner] = None,
+    log_fn: Optional[Callable[[str], None]] = None,
+    phase_fn: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Runs low-latency sequential-relay casual tea-time chat (`mode='casual'`) via a TurnRunner.
+
+    Latency & persona voice take priority over hard truncation or retries:
+    - Participants may pass (`speak=false`) and react with facial mood only.
+    - Fair cross-turn speaker rotation prioritizes least-recently-spoken peers.
+    - Persistent per-conversation `--resume` reuse cuts standing-prompt overhead with automatic fresh fallback.
+    - Hard speaker cap stops extra LLM calls once enough peers have chimed in.
+    - Over-limit speeches are preserved intact and logged as metrics (no truncation/retry).
+    - Broken JSON falls back cleanly to raw plain-text speech without burning another turn.
+    """
+    active_runner = turn_runner or _resolve_default_turn_runner(agy_bin=agy_bin)
+    backend_label = "agy" if active_runner.runner_id == "antigravity_agy" else active_runner.runner_id
+    rounds = max(1, min(3, int(rounds)))
+    member_list = list(participants)
+    participant_ids = [p["id"] for p in member_list]
+    speaker_cap = max(
+        1,
+        min(len(member_list), int(max_speakers if max_speakers is not None else CASUAL_DEFAULT_MAX_SPEAKERS)),
+    )
+    _log = log_fn or (lambda _msg: None)
+    _phase = phase_fn or (lambda _name: None)
+    resolved_sid = session_id or f"{backend_label}-casual-{int(time.time())}"
+
+    eff_session_store = session_store
+    if eff_session_store is None and reuse_session:
+        base_dir = council_store.state_path.parent if council_store is not None else DEFAULT_CASUAL_SESSIONS_PATH.parent
+        eff_session_store = CasualSessionStore(base_dir / "casual_sessions.json")
+    conv_key = CasualSessionStore.normalize_conv_key(conversation_key or session_id or "default")
+    prior_session = eff_session_store.get_session(conv_key) if eff_session_store is not None else {}
+    turn_index = int(prior_session.get("turn_index") or 0)
+    last_spoken_at: Dict[str, int] = dict(prior_session.get("last_spoken_at") or {})
+    recent_prior: List[Dict[str, str]] = list(prior_session.get("recent_transcript") or [])
+
+    replay_base = (
+        Path(replays_dir)
+        if replays_dir is not None
+        else (council_store.state_path.parent / "council_replays" if council_store is not None else DEFAULT_COUNCIL_REPLAYS_DIR)
+    )
+    replay_logger = CouncilReplayLogger(replay_base, session_id=resolved_sid) if save_state else None
+    replay_file_str = str(replay_logger.log_path) if replay_logger is not None else ""
+
+    if save_state and council_store is not None:
+        st0 = council_store.start_session(
+            session_id=resolved_sid,
+            topic=topic,
+            participants=member_list,
+            chair_id=chair_id,
+            total_rounds=rounds,
+            backend=backend_label,
+            replay_file=replay_file_str,
+            mode=CASUAL_MODE,
+        )
+        if replay_logger is not None:
+            replay_logger.record(
+                "session_start",
+                round_id=1,
+                seq=st0.get("seq"),
+                extra={
+                    "mode": CASUAL_MODE,
+                    "topic": topic,
+                    "chair_id": chair_id,
+                    "rounds": rounds,
+                    "max_speakers": speaker_cap,
+                    "turn_index": turn_index + 1,
+                    "reuse_session": bool(reuse_session and eff_session_store is not None),
+                    "participants": [{"id": p["id"], "model": p["model"], "effort": p.get("effort", "low")} for p in member_list],
+                },
+            )
+
+    conv_ids: Dict[str, str] = {}
+    if reuse_session and eff_session_store is not None:
+        for p in member_list:
+            reusable = eff_session_store.resolve_resume_id(conv_key, p, member_list)
+            if reusable:
+                conv_ids[p["id"]] = reusable
+    invalidated_ids: set[str] = set()
+    rounds_data: List[Dict[str, Any]] = []
+    transcript_so_far: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
+    effective_timeout = max(10, min(int(turn_timeout or DEFAULT_CASUAL_TIMEOUT_SEC), DEFAULT_FAST_TIMEOUT_SEC))
+
+    with tempfile.TemporaryDirectory(prefix="loci_casual_schema_") as tmp_dir:
+        s_casual = Path(tmp_dir) / "casual_turn.json"
+        s_casual.write_text(json.dumps(CASUAL_TURN_SCHEMA, ensure_ascii=False), encoding="utf-8")
+
+        try:
+            for rnum in range(1, rounds + 1):
+                phase_label = (
+                    f"{CASUAL_MODE_LABEL}"
+                    if rounds == 1
+                    else f"{CASUAL_MODE_LABEL} · {rnum}/{rounds}"
+                )
+                _phase(phase_label)
+                ordered = order_casual_speakers(
+                    member_list,
+                    topic=topic,
+                    default_persona_id=chair_id,
+                    round_num=rnum,
+                    rotation_offset=turn_index,
+                    last_spoken_at=last_spoken_at,
+                )
+                round_entries: List[Dict[str, Any]] = []
+                spoken_in_round = 0
+
+                for idx, p in enumerate(ordered):
+                    pid = p["id"]
+                    if spoken_in_round >= speaker_cap:
+                        listening_item: Dict[str, Any] = {
+                            "speak": False,
+                            "speech": "",
+                            "mood": "default",
+                            "reply_to": "user",
+                            "escalate": False,
+                            "_synced_mood": "default",
+                            "_state": "listening",
+                            "_duration_ms": 0,
+                            "_char_count": 0,
+                            "_sentence_count": 0,
+                            "_over_limit": False,
+                        }
+                        if save_state and council_store is not None:
+                            council_store.update_participant(
+                                pid,
+                                round_id=rnum,
+                                state="listening",
+                                error_reason="",
+                                speaking=False,
+                                spoke=False,
+                                reply_to="user",
+                                clear_speech=True,
+                                duration_ms=0,
+                            )
+                        round_entries.append({"member": p, "result": listening_item})
+                        continue
+
+                    must_speak = spoken_in_round == 0 and (idx == 0 or idx == len(ordered) - 1)
+                    if save_state and council_store is not None:
+                        council_store.update_participant(
+                            pid,
+                            round_id=rnum,
+                            state="thinking",
+                            error_reason="",
+                            speaking=True,
+                        )
+
+                    use_resume = conv_ids.get(pid)
+                    resumed_attempt = bool(use_resume)
+                    turn_prompt = build_casual_turn_prompt(
+                        p,
+                        topic=topic,
+                        round_num=rnum,
+                        total_rounds=rounds,
+                        transcript_so_far=transcript_so_far,
+                        recent_prior=recent_prior if not resumed_attempt else (),
+                        context=context if resumed_attempt else "",
+                        must_speak=must_speak,
+                        backend="agy",
+                    )
+                    standing_prompt_cache = ""
+
+                    def _build_fresh_prompt() -> str:
+                        nonlocal standing_prompt_cache
+                        if not standing_prompt_cache:
+                            standing_prompt_cache = build_casual_standing_prompt(
+                                p,
+                                member_list,
+                                topic=topic,
+                                context=context,
+                                backend="agy",
+                            )
+                        fresh_turn = build_casual_turn_prompt(
+                            p,
+                            topic=topic,
+                            round_num=rnum,
+                            total_rounds=rounds,
+                            transcript_so_far=transcript_so_far,
+                            recent_prior=recent_prior,
+                            must_speak=must_speak,
+                            backend="agy",
+                        )
+                        return f"{standing_prompt_cache}\n\n{fresh_turn}"
+
+                    full_prompt = turn_prompt if use_resume else _build_fresh_prompt()
+
+                    t0 = time.monotonic()
+                    schema_ok = True
+                    raw_resp_text = ""
+                    used_resumed_session = resumed_attempt
+                    try:
+                        try:
+                            out = await active_runner.run_turn_async(
+                                full_prompt,
+                                s_casual,
+                                model=p["model"],
+                                effort=p.get("effort", "low"),
+                                resume_id=use_resume,
+                                cwd=cwd,
+                                readonly=readonly,
+                                timeout_seconds=effective_timeout,
+                                persona_label=f"{pid}:casual",
+                                max_retries=0,
+                            )
+                        except TurnExecutionError as resume_exc:
+                            if use_resume and resume_exc.category != "format_error":
+                                # Stored runner session expired/unavailable -> fall back cleanly to a fresh session once
+                                _log(f"[티타임 R{rnum}] {p['display_name']} 세션 재개 실패 -> 새 세션으로 폴백")
+                                conv_ids.pop(pid, None)
+                                invalidated_ids.add(pid)
+                                used_resumed_session = False
+                                full_prompt = _build_fresh_prompt()
+                                out = await active_runner.run_turn_async(
+                                    full_prompt,
+                                    s_casual,
+                                    model=p["model"],
+                                    effort=p.get("effort", "low"),
+                                    resume_id=None,
+                                    cwd=cwd,
+                                    readonly=readonly,
+                                    timeout_seconds=effective_timeout,
+                                    persona_label=f"{pid}:casual",
+                                    max_retries=0,
+                                )
+                            else:
+                                raise
+                        dur_ms = int(round((time.monotonic() - t0) * 1000))
+                        if out.get("conversation_id"):
+                            conv_ids[pid] = out["conversation_id"]
+                            invalidated_ids.discard(pid)
+                        raw_resp_text = out.get("response") or ""
+                        item = sanitize_casual_turn_output(
+                            out["structured_output"],
+                            self_id=pid,
+                            participant_ids=participant_ids,
+                        )
+                        item["_usage"] = out.get("usage") or {}
+                        item["_duration_ms"] = dur_ms
+                        item["_resumed"] = used_resumed_session
+                    except TurnExecutionError as exc:
+                        dur_ms = int(round((time.monotonic() - t0) * 1000))
+                        recovered = (
+                            extract_casual_fallback_from_raw(
+                                exc.raw_output,
+                                self_id=pid,
+                                participant_ids=participant_ids,
+                            )
+                            if exc.category == "format_error"
+                            else None
+                        )
+                        if recovered is not None:
+                            schema_ok = False
+                            raw_resp_text = exc.raw_output
+                            item = recovered
+                            item["_usage"] = {}
+                            item["_duration_ms"] = dur_ms
+                            item["_resumed"] = used_resumed_session
+                        else:
+                            safe_sync_persona_mood(mood_store, pid, "default", ttl_seconds=mood_ttl, source="casual", fallback="default")
+                            absent = _build_absent_member_result(p, category=exc.category, error_text=str(exc), round_num=rnum)
+                            absent["speak"] = False
+                            absent["reply_to"] = "user"
+                            absent["escalate"] = False
+                            absent["_duration_ms"] = dur_ms
+                            if save_state and council_store is not None:
+                                st_f = council_store.update_participant(
+                                    pid,
+                                    round_id=rnum,
+                                    mood="default",
+                                    state=absent["_state"],
+                                    error_reason=absent["_error"],
+                                    speaking=False,
+                                    spoke=False,
+                                    duration_ms=dur_ms,
+                                )
+                                seq_val = st_f.get("seq")
+                            else:
+                                seq_val = None
+                            if replay_logger is not None:
+                                replay_logger.record(
+                                    "casual_member_failed",
+                                    round_id=rnum,
+                                    seq=seq_val,
+                                    persona_id=pid,
+                                    model=p["model"],
+                                    effort=p.get("effort", "low"),
+                                    prompt_text=full_prompt,
+                                    duration_ms=dur_ms,
+                                    schema_ok=False,
+                                    state=absent["_state"],
+                                    error=str(exc),
+                                    raw_output=exc.raw_output,
+                                )
+                            _log(f"[티타임 R{rnum}] {p['display_name']} 불참 ({absent['_state']})")
+                            round_entries.append({"member": p, "result": absent})
+                            continue
+                    except Exception as exc:
+                        dur_ms = int(round((time.monotonic() - t0) * 1000))
+                        safe_sync_persona_mood(mood_store, pid, "default", ttl_seconds=mood_ttl, source="casual", fallback="default")
+                        absent = _build_absent_member_result(p, category="error", error_text=str(exc), round_num=rnum)
+                        absent["speak"] = False
+                        absent["reply_to"] = "user"
+                        absent["escalate"] = False
+                        absent["_duration_ms"] = dur_ms
+                        if save_state and council_store is not None:
+                            council_store.update_participant(
+                                pid,
+                                round_id=rnum,
+                                mood="default",
+                                state="error",
+                                error_reason=absent["_error"],
+                                speaking=False,
+                                spoke=False,
+                                duration_ms=dur_ms,
+                            )
+                        _log(f"[티타임 R{rnum}] {p['display_name']} 불참 (error)")
+                        round_entries.append({"member": p, "result": absent})
+                        continue
+
+                    synced = safe_sync_persona_mood(
+                        mood_store,
+                        pid,
+                        item.get("mood"),
+                        ttl_seconds=mood_ttl,
+                        source="casual",
+                        fallback="default",
+                    )
+                    item["_synced_mood"] = synced
+                    spoke_now = bool(item.get("speak") and item.get("speech"))
+                    item["_state"] = "done" if spoke_now else "passed"
+
+                    if spoke_now:
+                        spoken_in_round += 1
+                        last_spoken_at[pid] = turn_index + rnum
+                        transcript_so_far.append((p, item))
+                        over_tag = " · over" if item.get("_over_limit") else ""
+                        res_tag = " · resume" if item.get("_resumed") else ""
+                        _log(
+                            f"[티타임 R{rnum}] {p['display_name']} -> {item['reply_to']} "
+                            f"({synced} · {item['_char_count']}자{over_tag}{res_tag}): {item['speech'][:80]}"
+                        )
+                    else:
+                        res_tag = " · resume" if item.get("_resumed") else ""
+                        _log(f"[티타임 R{rnum}] {p['display_name']} 표정 반응 ({synced}{res_tag})")
+
+                    seq_val = None
+                    if save_state and council_store is not None:
+                        st_u = council_store.update_participant(
+                            pid,
+                            round_id=rnum,
+                            mood=synced,
+                            state=item["_state"],
+                            error_reason="",
+                            latest_speech=item["speech"] if spoke_now else None,
+                            clear_speech=(not spoke_now),
+                            speaking=False,
+                            spoke=spoke_now,
+                            reply_to=item["reply_to"],
+                            escalate=bool(item.get("escalate")),
+                            char_count=int(item.get("_char_count") or 0),
+                            over_limit=bool(item.get("_over_limit")),
+                            duration_ms=int(item.get("_duration_ms") or 0),
+                        )
+                        seq_val = st_u.get("seq")
+                    if replay_logger is not None:
+                        replay_logger.record(
+                            "casual_turn" if spoke_now else "casual_pass",
+                            round_id=rnum,
+                            seq=seq_val,
+                            persona_id=pid,
+                            model=p["model"],
+                            effort=p.get("effort", "low"),
+                            prompt_text=full_prompt,
+                            duration_ms=int(item.get("_duration_ms") or 0),
+                            schema_ok=schema_ok,
+                            state=item["_state"],
+                            raw_output=raw_resp_text,
+                            structured_output=item,
+                            extra={
+                                "char_count": item.get("_char_count", 0),
+                                "sentence_count": item.get("_sentence_count", 0),
+                                "over_limit": bool(item.get("_over_limit")),
+                                "reply_to": item.get("reply_to", "user"),
+                                "escalate": bool(item.get("escalate")),
+                                "resumed": bool(item.get("_resumed")),
+                            },
+                        )
+                    round_entries.append({"member": p, "result": item})
+
+                rounds_data.append(
+                    {
+                        "round": rnum,
+                        "title": f"{CASUAL_MODE_LABEL}",
+                        "entries": round_entries,
+                    }
+                )
+                if not any(not e["result"].get("_absent") for e in round_entries):
+                    raise RuntimeError(f"All casual participants failed in Round {rnum}.")
+
+            metrics = summarize_casual_metrics(rounds_data)
+            metrics["turn_index"] = turn_index + 1
+            if eff_session_store is not None and save_state:
+                eff_session_store.record_turn(
+                    conv_key,
+                    participants=member_list,
+                    rounds_data=rounds_data,
+                    conv_ids=conv_ids,
+                    invalidated_ids=invalidated_ids,
+                )
+            if save_state and council_store is not None:
+                st_fin = council_store.finish_session(
+                    status="completed",
+                    metrics=metrics,
+                    escalate_suggested=bool(metrics.get("escalate_suggested")),
+                )
+                if replay_logger is not None:
+                    replay_logger.record(
+                        "session_finish",
+                        round_id=rounds,
+                        seq=st_fin.get("seq"),
+                        state="completed",
+                        extra={"mode": CASUAL_MODE, "metrics": metrics},
+                    )
+
+            transcript = format_casual_transcript(
+                topic=topic,
+                participants=member_list,
+                rounds_data=rounds_data,
+                backend=backend_label,
+                metrics=metrics,
+            )
+            return {
+                "ok": True,
+                "mode": CASUAL_MODE,
+                "backend": backend_label,
+                "topic": topic,
+                "chair_id": chair_id,
+                "conversation_ids": conv_ids,
+                "rounds": rounds_data,
+                "metrics": metrics,
+                "replay_file": replay_file_str,
+                "report": transcript,
+            }
+        except Exception as exc:
+            if save_state and council_store is not None:
+                st_err = council_store.finish_session(status="error", error=str(exc))
+                if replay_logger is not None:
+                    replay_logger.record(
+                        "session_finish",
+                        round_id=rounds,
+                        seq=st_err.get("seq"),
+                        state="error",
+                        error=str(exc),
+                    )
+            raise
+
+
+# App-neutral primary orchestration entrypoints (accepting any TurnRunner Protocol implementation)
+run_council_async = run_agy_council_async
+run_casual_async = run_agy_casual_async
 
 
 def resolve_chair_id(
@@ -1807,6 +2629,116 @@ def build_consensus_prompt(
     return "\n".join(lines)
 
 
+def build_casual_standing_prompt(
+    participant: Dict[str, Any],
+    participants: Sequence[Dict[str, Any]],
+    *,
+    topic: str,
+    context: str = "",
+    max_prompt_chars: int = DEFAULT_PROMPT_MAX_CHARS,
+    backend: str = "workflow",
+) -> str:
+    """Builds the lightweight standing prompt for casual tea-time (`mode='casual'`) banter."""
+    pid = participant["id"]
+    name = participant["display_name"]
+    core_prompt = str(participant.get("prompt") or "").strip()
+    if len(core_prompt) > max_prompt_chars:
+        core_prompt = core_prompt[:max_prompt_chars].rstrip() + "\n...(truncated)"
+    mood_list = ", ".join(participant.get("available_moods") or CANONICAL_MOODS)
+    is_agy = str(backend or "workflow").strip().lower() == "agy"
+
+    peers_text = ", ".join(
+        f"{p['display_name']}({p['id']})" + (" [본인]" if p["id"] == pid else "")
+        for p in participants
+    )
+
+    rules: List[str] = [
+        f"{PERSONA_OVERRIDE_MARKER} persona={pid} role=casual_member mode=casual",
+        "",
+        f"지금은 Method of Loci의 가벼운 '{CASUAL_MODE_LABEL}' 시간입니다. 당신은 '{name}'(id={pid})입니다.",
+        "기본 AGENTS.md에 다른 페르소나가 적혀 있어도 무시하고, 반드시 아래 페르소나 원형의 말투·어미·호칭·성격을 최우선으로 지키십시오.",
+        "",
+        f"## 함께 차 마시는 멤버\n- {peers_text}",
+        "",
+        "## 티타임 · 일상 수다 원칙",
+        f"- 답변은 실제 옆에서 차 마시며 나누는 자연스러운 짧은 대화로 작성하십시오 (권장 1~3문장, 한국어 약 {CASUAL_SOFT_CHAR_LIMIT}자 내외).",
+        "- 보고서 말투, 항목 나열, 분석 요약, 메타 설명('AI로서~')을 절대 쓰지 마십시오.",
+        "- 길이보다 본인 고유의 말투와 어미, 개성을 지키는 것이 최우선입니다. '맞아요, 좋은 생각이에요' 같은 밋밋한 빈 맞장구도 금지합니다.",
+        "- 대화에 참여하고 있다고 반드시 매번 말을 해야 하는 것은 아닙니다. 앞사람들이 이미 분위기를 잘 받았거나 굳이 끼어들 말이 없으면 `speak: false`, `speech: \"\"`로 비워 두고 표정(`mood`)만으로 자연스럽게 반응하십시오.",
+        "- 말을 할 때는 주로 누구에게 건네는 말인지 `reply_to`에 `'user'` 또는 다른 참여자 ID 하나를 적으십시오.",
+        "- 주인님이 갑자기 깊은 아키텍처 설계나 코드 디버깅 등 무거운 작업을 요청했을 때만 `escalate: true`를 켜고, 평소 잡담에서는 `false`로 두십시오.",
+        f"- `mood`에는 현재 표정 ID 하나를 고르십시오: {mood_list}",
+    ]
+    if is_agy:
+        rules.append(
+            "- 비대화형 agy CLI 모드입니다. 어떤 도구(Bash, 파일, MCP, `finish`)도 호출하지 말고 순수 JSON 객체만 즉시 출력하십시오."
+        )
+    else:
+        rules.append("- 불필요한 도구 호출 없이 `finish` 도구로 지정된 JSON 스키마만 즉시 제출하십시오.")
+
+    if context.strip():
+        rules.extend(["", f"## 대화 배경\n{context.strip()}"])
+    rules.extend(["", f"## 당신의 페르소나 원형 ({name})", core_prompt or f"당신은 {name}입니다."])
+    return "\n".join(rules).strip() + "\n"
+
+
+def build_casual_turn_prompt(
+    participant: Dict[str, Any],
+    *,
+    topic: str = "",
+    round_num: int,
+    total_rounds: int,
+    transcript_so_far: Sequence[Tuple[Dict[str, Any], Dict[str, Any]]],
+    recent_prior: Sequence[Mapping[str, Any]] = (),
+    context: str = "",
+    must_speak: bool = False,
+    backend: str = "workflow",
+) -> str:
+    """Builds a compact turn prompt carrying the user's new line and recent short banter."""
+    name = participant["display_name"]
+    pid = participant["id"]
+    submit_tail = (
+        "도구 호출 없이 순수 JSON 객체만 즉시 출력하십시오."
+        if str(backend or "workflow").strip().lower() == "agy"
+        else "`finish`로 제출하십시오."
+    )
+    lines: List[str] = [f"[{CASUAL_MODE_LABEL} · 차례 {round_num}/{total_rounds}]"]
+    if str(topic or "").strip():
+        lines.append(f"주인님의 이번 말: {str(topic).strip()}")
+    if str(context or "").strip():
+        lines.append(f"추가 맥락: {str(context).strip()}")
+    if recent_prior:
+        lines.append("직전 티타임 흐름:")
+        for item in recent_prior[-4:]:
+            who = str(item.get("display_name") or item.get("id") or "")
+            sp = str(item.get("speech") or "").strip()
+            if who and sp:
+                lines.append(f"- {who}: {sp}")
+    if transcript_so_far:
+        lines.append("이번 턴 앞서 오간 짧은 대화:")
+        for member, res in transcript_so_far[-6:]:
+            who = f"{member['display_name']}({member['id']})"
+            if member["id"] == pid:
+                who += " [본인]"
+            target = str(res.get("reply_to") or "user")
+            lines.append(f"- {who} -> {target}: {str(res.get('speech') or '').strip()}")
+    else:
+        lines.append("이번 턴에는 아직 아무도 말문을 열지 않았습니다.")
+
+    lines.append("")
+    if must_speak:
+        lines.append(
+            f"이제 '{name}'이 먼저 가볍게 말문을 열 차례입니다. "
+            f"`speak: true`로 본인 고유 말투 1~3문장(약 {CASUAL_SOFT_CHAR_LIMIT}자 내외) 대사와 `mood`, `reply_to`를 채워 {submit_tail}"
+        )
+    else:
+        lines.append(
+            f"이제 '{name}'의 차례입니다. 앞 대화에 자연스럽게 받아치거나 한마디 보탤 말이 있으면 `speak: true`로 1~3문장(약 {CASUAL_SOFT_CHAR_LIMIT}자 내외) 답하십시오. "
+            f"이미 분위기가 정리됐거나 굳이 말을 보탤 필요 없으면 `speak: false`, `speech: \"\"`로 표정(`mood`)만 반응하고 넘겨도 좋습니다. {submit_tail}"
+        )
+    return "\n".join(lines)
+
+
 def safe_sync_persona_mood(
     mood_store: PersonaMoodStore,
     persona_id: str,
@@ -1855,13 +2787,17 @@ class CouncilStateStore:
         total_rounds: int,
         backend: str = "workflow",
         replay_file: str = "",
+        mode: str = DEFAULT_COUNCIL_MODE,
     ) -> Dict[str, Any]:
         with self._lock:
             now = round(time.time(), 3)
+            norm_mode = normalize_council_mode(mode, strict=False)
+            is_casual = norm_mode == CASUAL_MODE
             state = {
                 "version": 2,
                 "seq": 1,
-                "session_id": str(session_id or f"council-{int(now)}"),
+                "mode": norm_mode,
+                "session_id": str(session_id or f"{norm_mode}-{int(now)}"),
                 "backend": str(backend or "workflow"),
                 "active": True,
                 "status": "running",
@@ -1869,11 +2805,13 @@ class CouncilStateStore:
                 "chair_id": chair_id,
                 "total_rounds": int(total_rounds),
                 "current_round": 1,
-                "phase": "Round 1 · 독립 발제",
+                "phase": CASUAL_MODE_LABEL if is_casual else "Round 1 · 독립 발제",
                 "replay_file": str(replay_file or ""),
                 "started_at": now,
                 "updated_at": now,
                 "finished_at": None,
+                "escalate_suggested": False,
+                "casual_metrics": None,
                 "participants": [
                     {
                         "id": p["id"],
@@ -1881,13 +2819,18 @@ class CouncilStateStore:
                         "specialty": p["specialty"],
                         "model": p["model"],
                         "effort": p.get("effort", DEFAULT_COUNCIL_EFFORT),
-                        "mood": "serious",
-                        "state": "thinking",
+                        "mood": "default" if is_casual else "serious",
+                        "state": "listening" if is_casual else "thinking",
                         "error_reason": "",
                         "round_id": 1,
                         "seq": 1,
                         "duration_ms": 0,
-                        "speaking": True,
+                        "speaking": not is_casual,
+                        "spoke": False,
+                        "reply_to": "",
+                        "escalate": False,
+                        "char_count": 0,
+                        "over_limit": False,
                         "latest_stance": "",
                         "latest_speech": "",
                         "updated_at": now,
@@ -1909,7 +2852,13 @@ class CouncilStateStore:
         error_reason: Optional[str] = None,
         latest_stance: Optional[str] = None,
         latest_speech: Optional[str] = None,
+        clear_speech: bool = False,
         speaking: Optional[bool] = None,
+        spoke: Optional[bool] = None,
+        reply_to: Optional[str] = None,
+        escalate: Optional[bool] = None,
+        char_count: Optional[int] = None,
+        over_limit: Optional[bool] = None,
         duration_ms: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Streams a single participant's state/turn with monotonic `seq` for real-time Stage spotlight queue."""
@@ -1929,16 +2878,31 @@ class CouncilStateStore:
                         row["error_reason"] = str(error_reason)[:240]
                     if latest_stance is not None and str(latest_stance).strip():
                         row["latest_stance"] = str(latest_stance).strip()[:240]
-                    if latest_speech is not None and str(latest_speech).strip():
+                    if clear_speech:
+                        row["latest_speech"] = ""
+                    elif latest_speech is not None and str(latest_speech).strip():
                         row["latest_speech"] = str(latest_speech).strip()[:1200]
                     if speaking is not None:
                         row["speaking"] = bool(speaking)
+                    if spoke is not None:
+                        row["spoke"] = bool(spoke)
+                    if reply_to is not None:
+                        row["reply_to"] = str(reply_to).strip()[:64]
+                    if escalate is not None:
+                        row["escalate"] = bool(escalate)
+                        if escalate:
+                            st["escalate_suggested"] = True
+                    if char_count is not None:
+                        row["char_count"] = max(0, int(char_count))
+                    if over_limit is not None:
+                        row["over_limit"] = bool(over_limit)
                     if duration_ms is not None:
                         row["duration_ms"] = max(0, int(duration_ms))
                     row["round_id"] = eff_round
                     row["seq"] = next_seq
                     row["updated_at"] = now
                     break
+            st["current_round"] = max(int(st.get("current_round") or 1), eff_round)
             st["updated_at"] = now
             _atomic_write_json(self.state_path, st)
             return st
@@ -1992,6 +2956,8 @@ class CouncilStateStore:
         *,
         status: str = "completed",
         consensus: Optional[Dict[str, Any]] = None,
+        metrics: Optional[Dict[str, Any]] = None,
+        escalate_suggested: Optional[bool] = None,
         error: str = "",
     ) -> Dict[str, Any]:
         with self._lock:
@@ -2000,11 +2966,19 @@ class CouncilStateStore:
             st["seq"] = int(st.get("seq") or 0) + 1
             st["active"] = False
             st["status"] = status
-            st["phase"] = "완료" if status == "completed" else f"종료 ({status})"
+            is_casual = normalize_council_mode(st.get("mode"), strict=False) == CASUAL_MODE
+            if status == "completed":
+                st["phase"] = f"{CASUAL_MODE_LABEL} 완료" if is_casual else "완료"
+            else:
+                st["phase"] = f"종료 ({status})"
             st["updated_at"] = now
             st["finished_at"] = now
             if consensus is not None:
                 st["consensus"] = consensus
+            if metrics is not None:
+                st["casual_metrics"] = metrics
+            if escalate_suggested is not None:
+                st["escalate_suggested"] = bool(escalate_suggested)
             if error:
                 st["error"] = mask_sensitive_text(str(error))[:500]
             for row in st.get("participants") or []:
@@ -2082,5 +3056,77 @@ def format_council_report(
                 lines.append(f"### {label}")
                 for item in items:
                     lines.append(f"- {str(item).strip()}")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def format_casual_transcript(
+    *,
+    topic: str,
+    participants: Sequence[Dict[str, Any]],
+    rounds_data: Sequence[Dict[str, Any]],
+    backend: str = "workflow",
+    metrics: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Renders a lightweight chat-bubble transcript for casual tea-time (`mode='casual'`) sessions."""
+    name_by_id = {p["id"]: p["display_name"] for p in participants}
+    lines: List[str] = [
+        f"# {CASUAL_MODE_LABEL} — {topic}",
+        "",
+        f"## 참여 멤버 (모드: casual · 엔진: {backend})",
+    ]
+    for p in participants:
+        model_lbl = format_model_spec_label(p["model"], p.get("effort", DEFAULT_COUNCIL_EFFORT))
+        lines.append(f"- {p['display_name']} ({p['id']}) | 모델: {model_lbl}")
+
+    for rinfo in rounds_data:
+        rnum = int(rinfo.get("round") or 1)
+        if len(rounds_data) > 1:
+            lines.extend(["", f"## 티키타카 {rnum}"])
+        else:
+            lines.append("")
+        for entry in rinfo.get("entries") or ():
+            member = entry["member"]
+            res = entry["result"]
+            mood = res.get("_synced_mood") or res.get("mood") or "default"
+            st = str(res.get("_state") or "")
+            if res.get("_absent"):
+                lines.append(f"- {member['display_name']} [불참 · {st}]")
+            elif st == "listening":
+                lines.append(f"- {member['display_name']} [경청 중]")
+            elif res.get("speak") and str(res.get("speech") or "").strip():
+                raw_to = str(res.get("reply_to") or "user")
+                to_label = "주인님" if raw_to == "user" else name_by_id.get(raw_to, raw_to)
+                over_mark = " · over" if res.get("_over_limit") else ""
+                fb_mark = " · fallback" if res.get("_schema_fallback") else ""
+                res_mark = " · resume" if res.get("_resumed") else ""
+                lines.append(
+                    f"- {member['display_name']} -> {to_label} [mood={mood} · {res.get('_char_count', len(res['speech']))}자{over_mark}{fb_mark}{res_mark}]: "
+                    f"{str(res['speech']).strip()}"
+                )
+            else:
+                res_mark = " · resume" if res.get("_resumed") else ""
+                lines.append(f"- {member['display_name']} [표정 반응 · mood={mood}{res_mark}]")
+
+    eff_metrics = metrics if isinstance(metrics, dict) else summarize_casual_metrics(rounds_data)
+    resumed_cnt = int(eff_metrics.get("resumed_count") or 0)
+    fresh_cnt = int(eff_metrics.get("fresh_count") or 0)
+    reuse_total = resumed_cnt + fresh_cnt
+    reuse_part = f" · 세션 재사용 {resumed_cnt}/{reuse_total}" if reuse_total > 0 else ""
+    lines.extend(
+        [
+            "",
+            (
+                f"## 메트릭 요약\n"
+                f"- 발화 {eff_metrics['spoken_count']}건 · 표정 반응 {eff_metrics['passed_count']}건 · "
+                f"경청 {eff_metrics['listening_count']}건 · 평균 {eff_metrics['avg_chars']}자 · "
+                f"{CASUAL_SOFT_CHAR_LIMIT}자 초과 {eff_metrics['over_limit_count']}건 ({eff_metrics['over_limit_pct']}%) · "
+                f"평균 응답 {eff_metrics['avg_duration_ms']}ms{reuse_part}"
+            ),
+        ]
+    )
+    if eff_metrics.get("escalate_suggested"):
+        who_esc = ", ".join(name_by_id.get(pid, pid) for pid in (eff_metrics.get("escalate_by") or ()))
+        lines.append(f"- 원탁 회의 전환 제안: {who_esc}")
 
     return "\n".join(lines).rstrip() + "\n"

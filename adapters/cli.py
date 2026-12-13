@@ -13,8 +13,12 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from loci import (
+    CASUAL_DEFAULT_MAX_SPEAKERS,
+    CASUAL_MODE,
+    CasualSessionStore,
     CouncilStateStore,
     DEFAULT_ADDONS_DIR,
+    DEFAULT_CASUAL_TIMEOUT_SEC,
     DEFAULT_DB_PATH,
     DEFAULT_PERSONAS_DIR,
     MemoryPalace,
@@ -23,9 +27,13 @@ from loci import (
     PersonaSyncEngine,
     PersonaVisualStore,
     RemoteGatewayStore,
+    apply_casual_efforts,
     discover_available_models,
+    load_cached_model_catalog,
+    normalize_council_mode,
     resolve_chair_id,
     resolve_council_participants,
+    run_agy_casual_async,
     run_agy_council_async,
 )
 
@@ -255,19 +263,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_vis.add_argument("--validate-puppet", action="store_true", help="Validate personas/<id>/puppet/ manifest and parts")
     p_vis.add_argument("--qa-sheet", default=None, help="Render dark-background QA inspection PNG for personas/<id>/puppet/")
 
-    # Persona Council CLI (exact model IDs & reasoning effort via agy CLI)
-    s_cnl = sub.add_parser("council", help="Run a multi-persona roundtable via agy CLI or list available models")
-    s_cnl.add_argument("topic", nargs="?", default="", help="Council topic / question")
+    # Persona Council & Casual Tea-Time CLI (exact model IDs & reasoning effort via agy CLI)
+    s_cnl = sub.add_parser("council", help="Run a multi-persona roundtable or casual tea-time chat via agy CLI")
+    s_cnl.add_argument("topic", nargs="?", default="", help="Council topic or casual chat message")
     s_cnl.add_argument("--models-list", action="store_true", help="List available exact models & efforts from agy CLI")
+    s_cnl.add_argument("--mode", default="council", help="Execution mode: council (원탁 회의) or casual (티타임 · 일상 수다)")
     s_cnl.add_argument("--personas", default="", help="Comma-separated persona IDs/aliases (default: all)")
-    s_cnl.add_argument("--rounds", type=int, default=3, help="Number of rounds (1-3, default: 3)")
+    s_cnl.add_argument("--rounds", type=int, default=None, help="Number of rounds (1-3; default: 3 council / 1 casual)")
+    s_cnl.add_argument("--max-speakers", type=int, default=CASUAL_DEFAULT_MAX_SPEAKERS, help="Casual mode max speakers per round (default: 3)")
+    s_cnl.add_argument("--session-key", default="cli", help="Conversation key for casual speaker rotation & agy --resume reuse")
+    s_cnl.add_argument("--no-reuse-session", action="store_true", help="Disable cross-turn agy --resume reuse in casual mode")
     s_cnl.add_argument("--models", default=None, help="JSON map of persona -> model ID/tier")
     s_cnl.add_argument("--efforts", default=None, help="JSON map of persona -> effort level")
     s_cnl.add_argument("--specialties", default=None, help="JSON map of persona -> specialty override")
     s_cnl.add_argument("--chair", default=None, help="Chair persona ID/alias")
     s_cnl.add_argument("--context", default="", help="Additional context / constraints")
     s_cnl.add_argument("--no-consensus", action="store_true", help="Skip chair consensus turn")
-    s_cnl.add_argument("--timeout", type=int, default=180, help="Per-turn agy timeout in seconds")
+    s_cnl.add_argument("--timeout", type=int, default=None, help="Per-turn agy timeout in seconds")
 
     return p
 
@@ -488,21 +500,44 @@ def main(argv: Optional[List[str]] = None) -> int:
             efforts_override=efforts_ov,
             specialties_override=specs_ov,
         )
+        mode = normalize_council_mode(args.mode, strict=True)
+        rounds = args.rounds if args.rounds is not None else (1 if mode == CASUAL_MODE else 3)
         chair_id = resolve_chair_id(participants, store, requested_chair=args.chair)
-        res = asyncio.run(
-            run_agy_council_async(
-                topic=args.topic,
-                participants=participants,
-                chair_id=chair_id,
-                mood_store=mood_store,
-                council_store=council_store,
-                rounds=args.rounds,
-                context=args.context,
-                include_consensus=not args.no_consensus,
-                turn_timeout=args.timeout,
-                log_fn=lambda msg: print(msg, file=sys.stderr),
+        if mode == CASUAL_MODE:
+            catalog = load_cached_model_catalog(data_dir / ".agy_models_cache.json")
+            participants = apply_casual_efforts(participants, explicit_efforts=efforts_ov, catalog=catalog)
+            res = asyncio.run(
+                run_agy_casual_async(
+                    topic=args.topic,
+                    participants=participants,
+                    chair_id=chair_id,
+                    mood_store=mood_store,
+                    council_store=council_store,
+                    session_store=CasualSessionStore(data_dir / "casual_sessions.json"),
+                    conversation_key=args.session_key,
+                    reuse_session=not args.no_reuse_session,
+                    rounds=rounds,
+                    max_speakers=args.max_speakers,
+                    context=args.context,
+                    turn_timeout=args.timeout or DEFAULT_CASUAL_TIMEOUT_SEC,
+                    log_fn=lambda msg: print(msg, file=sys.stderr),
+                )
             )
-        )
+        else:
+            res = asyncio.run(
+                run_agy_council_async(
+                    topic=args.topic,
+                    participants=participants,
+                    chair_id=chair_id,
+                    mood_store=mood_store,
+                    council_store=council_store,
+                    rounds=rounds,
+                    context=args.context,
+                    include_consensus=not args.no_consensus,
+                    turn_timeout=args.timeout or 180,
+                    log_fn=lambda msg: print(msg, file=sys.stderr),
+                )
+            )
         _print_result(res if args.json else res["report"], args.json)
         return 0
 

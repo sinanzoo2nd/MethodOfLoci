@@ -1072,6 +1072,23 @@ class TestPersonaHubAndDynamicAddons(unittest.TestCase):
         self.assertIn("[LOCI_PERSONA_SWITCH: 노바(nova) -> 에코(echo)]", both_msg)
         self.assertIn("[LOCI_COUNCIL_MODE: ON]", both_msg)
 
+        # Switching to casual mode (`티타임 · 일상 수다`) injects mode=casual guidance cleanly
+        self.store.set_council_prefs(enabled=True, mode="casual", personas=["nova", "echo"], rounds=1)
+        out_casual = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": conv_id,
+                "invocationNum": 0,
+                "lastUserInput": "다들 좋은 아침이야!",
+                "artifactDirectoryPath": str(art_dir),
+            },
+            personas_dir=self.personas_dir,
+        )
+        casual_msg = out_casual["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[LOCI_COUNCIL_MODE: ON | mode=casual]", casual_msg)
+        self.assertIn("티타임 · 일상 수다", casual_msg)
+        self.assertIn('"mode": "casual"', casual_msg)
+
         # Turning Council OFF immediately restores 1-on-1 silence (still on echo)
         self.store.set_council_prefs(enabled=False)
         self.assertEqual(

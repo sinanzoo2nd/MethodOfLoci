@@ -149,35 +149,36 @@ def build_council_skill_md(*, base_dir: Path = BASE_DIR) -> str:
     return f"""---
 name: persona-council
 description: >-
-  Runs a multi-persona parallel roundtable (Persona Council) via run_workflow so selected Method of Loci
-  personas debate across up to 3 rounds in their own speech styles and domain specialties. Use whenever the
-  user asks for a roundtable, council, group debate, or multi-persona review (원탁 회의, 페르소나 회의,
-  다같이 토론, 의견 모아줘, 안젤라/헬레나/카틀레아/소피아 함께 검토).
+  Runs a multi-persona roundtable (Persona Council) or casual tea-time banter (`mode=casual`) via run_workflow
+  so selected Method of Loci personas debate or chat in their own speech styles. Use whenever the user asks for
+  a roundtable, council, group debate, multi-persona review, or casual group chat (원탁 회의, 페르소나 회의,
+  티타임, 일상 수다, 다같이 토론, 의견 모아줘, 안젤라/헬레나/카틀레아/소피아 함께 검토).
 ---
 
-# Persona Council (멀티-페르소나 원탁 회의)
+# Persona Council & 티타임 · 일상 수다
 
-Method of Loci에 등록된 페르소나들이 각자의 담당 분야와 고유 말투로 최대 3라운드 병렬 토론을 진행하고 최종 합의안을 도출한다.
+Method of Loci에 등록된 페르소나들이 각자의 담당 분야와 고유 말투로 최대 3라운드 병렬 원탁 회의(`mode="council"`) 또는 저지연 순차 릴레이 티타임 · 일상 수다(`mode="casual"`)를 진행한다.
 
 ## 실행 절차
 
-- 사용자의 요청에서 회의 안건(`topic`), 참여 페르소나(`personas`), 라운드 수(`rounds`), 모델 지정(`models`), 사고 수준(`efforts`), 실행 엔진(`backend`), 추가 맥락(`context`)을 추출한다.
-- 참여자를 명시하지 않으면 Persona Stage 원탁 리모컨(`personas/config.json -> council.personas`)에 선택된 페르소나를 기본으로 사용하고, 비어 있으면 활성 페르소나 우선으로 최대 4명까지 자동 참여시킨다. 최대 참여 가능 인원은 4명이다.
-- 기본 라운드는 Stage 원탁 리모컨(`council.rounds`) 값을 따르며 미지정 시 `3`이다. 빠른 의견 수집 요청은 `1` 또는 `2`로 줄일 수 있다.
+- 사용자의 요청에서 안건 또는 대화 내용(`topic`), 모드(`mode`), 참여 페르소나(`personas`), 라운드 수(`rounds`), 모델 지정(`models`), 사고 수준(`efforts`), 실행 엔진(`backend`), 추가 맥락(`context`)을 추출한다.
+- 참여자를 명시하지 않으면 Persona Stage 리모컨(`personas/config.json -> council.personas`)에 선택된 페르소나를 기본으로 사용하고, 비어 있으면 활성 페르소나 우선으로 최대 4명까지 자동 참여시킨다. 최대 참여 가능 인원은 4명이다.
+- 기본 모드와 라운드는 Stage 리모컨(`council.mode`, `council.rounds`) 값을 따르며 미지정 시 원탁은 `3`, 티타임(`casual`)은 `1`이다.
+- `mode="casual"`(티타임 · 일상 수다)은 사고 수준을 안전하게 낮추고(`low` 우선, 미지원 모델 자동 폴백) 초경량 스키마(`speak`, `speech`, `mood`, `reply_to`, `escalate`)로 1~3문장(약 120자 내외) 짧은 순차 티키타카를 진행한다. 굳이 말할 필요 없는 멤버는 `speak=false`로 표정 반응만 남기고 넘어가며, 지연 시간을 최우선으로 삼아 길이 초과 시 절단이나 재요청 없이 메트릭만 기록한다.
 - 원탁 진행 중 특정 참여자가 타임아웃이나 형식 오류로 실패하면 1회 지수 백오프 재시도 후 해당 라운드만 명시적 불참 처리하고 남은 정족수로 회의를 끝까지 완주한다. 모든 스트림 이벤트는 민감 정보를 마스킹한 JSONL 리플레이 로그(`data/council_replays/`)로 최근 20세션 / 7일간 순환 보관된다.
-- Persona Stage에서 원탁 모드가 ON으로 켜져 있으면 `PreInvocation` 훅이 `[LOCI_COUNCIL_MODE: ON]` 지시를 자동 주입하므로, 일반 안건 입력만으로 선택된 인원의 원탁 회의가 즉시 실행된다.
+- Persona Stage에서 리모컨이 ON으로 켜져 있으면 `PreInvocation` 훅이 `[LOCI_COUNCIL_MODE: ON]` 또는 `[LOCI_COUNCIL_MODE: ON | mode=casual]` 지시를 자동 주입한다.
 - 모델과 사고 수준은 기본적으로 각 페르소나의 `meta.json` `council_model` 및 `council_effort` 설정을 따른다.
-- 모든 참여자가 티어(`inherit`, `pro`, `flash`, `flash_lite`)와 `effort="auto"`만 쓰면 네이티브 `run_workflow` 에이전트로 실행된다.
-- 참여자 중 한 명이라도 정확한 모델 ID(`gemini-4-neon-xhigh`, `claude-opus-5-5-high`, `claude-sonnet-5-5` 등)나 명시적 사고 수준(`none`, `low`, `medium`, `high`, `xhigh`, `max`)을 지정하면 자동으로 `agy` CLI 병렬 백엔드로 라우팅되어 `--resume` 지속 세션과 `--json-schema` 구조화 출력으로 3라운드를 진행한다.
+- 모든 참여자가 티어(`inherit`, `pro`, `flash`, `flash_lite`)와 `effort="auto"`만 쓰면 네이티브 `run_workflow` 에이전트로 실행되고, 정확한 모델 ID나 명시적 사고 수준이 있으면 `agy` CLI 백엔드로 자동 라우팅된다.
 - 아래 경로와 인자 형식으로 `run_workflow`를 호출한다.
 
 ```json
 {{
   "ScriptPath": {json.dumps(str(workflow_script), ensure_ascii=False)},
-  "Description": "Persona Council: <짧은 안건 요약>",
+  "Description": "Persona Council: <짧은 안건 또는 대화 요약>",
   "Args": {{
-    "topic": "<회의 안건>",
+    "topic": "<회의 안건 또는 일상 대화>",
     "loci_root": {json.dumps(str(root), ensure_ascii=False)},
+    "mode": "council",
     "rounds": 3,
     "context": "<관련 파일 경로, 제약 조건, 배경 맥락>"
   }}
@@ -186,20 +187,22 @@ Method of Loci에 등록된 페르소나들이 각자의 담당 분야와 고유
 
 ## 선택 인자 요약
 
+- `mode`: `council` 원탁 회의(기본) / `casual` 티타임 · 일상 수다
 - `personas`: 참여자 ID 또는 별칭 배열. 예: `["angela", "helena", "cattleya", "sophia"]` 또는 `["안젤라", "헬레나"]`
-- `rounds`: `1` 독립 발제 / `2` 발제+교차 토론 / `3` 발제+교차 토론+최종 정리 및 의장 합의
+- `rounds`: 원탁은 `1` 독립 발제 / `2` 발제+교차 토론 / `3` 발제+교차 토론+최종 정리 및 의장 합의. 티타임(`casual`)은 `1~3` 티키타카 순회(권장 `1` 또는 `2`)
+- `max_speakers`: 티타임(`casual`) 턴당 최대 발화 인원 상한(기본 `3`). 상한에 도달하면 남은 멤버는 추가 호출 없이 경청 상태로 전환한다.
 - `models`: 페르소나별 티어 또는 정확 모델 ID 맵. 예: `{{"angela": "gemini-4-neon-xhigh", "helena": "gemini-4-hydrogen-high", "cattleya": "claude-sonnet-5-5-high", "sophia": "claude-opus-5-5-high"}}`
-- `efforts`: 페르소나별 사고 수준 맵(`auto`, `none`, `low`, `medium`, `high`, `xhigh`, `max`). 접미사가 붙은 모델 ID와 함께 주면 접미사를 자동 분리해 충돌 없이 적용한다.
+- `efforts`: 페르소나별 사고 수준 맵(`auto`, `none`, `low`, `medium`, `high`, `xhigh`, `max`). `casual` 모드에서는 미지정 멤버를 자동으로 안전한 저사고(`low`)로 낮춘다.
 - `backend`: `auto` 기본 자동 판별 / `workflow` 네이티브 티어 강제 / `agy` CLI 정밀 백엔드 강제
 - `specialties`: 이번 회의 한정 담당 분야 오버라이드 맵
-- `chair`: 최종 합의안 작성 의장 페르소나 ID (생략 시 참여자 중 활성 기본 페르소나 우선)
+- `chair`: 최종 합의안 작성 의장 또는 티타임 첫 진행 기준 페르소나 ID
 - `readonly`: 기본 `true` (회의 중 워크스페이스 파일 수정 금지, `agy` 백엔드에서는 `--mode plan` 적용)
 
 ## 결과 전달 규칙
 
-- `run_workflow`가 완료되면 출력 리포트를 바탕으로 참여한 모든 페르소나의 핵심·최종 발언을 각 페르소나의 고유 말투와 어조가 살아 있도록 분리된 섹션으로 전달한다.
-- 라운드 2에서 드러난 주요 반론과 입장 변화, 최종 의장 합의안, 우선순위 실행 항목을 누락 없이 정리한다.
-- 장기적으로 보존할 아키텍처·전략 결정이 확정된 경우에만 `loci_remember`에 `scope="shared"`로 간결하게 증류 저장한다.
+- `mode="council"`(원탁 회의) 완료 시 참여한 모든 페르소나의 핵심·최종 발언을 각 페르소나의 고유 말투가 살아 있도록 분리된 섹션으로 전달하고, 라운드 2 반론·입장 변화, 최종 의장 합의안, 우선순위 실행 항목을 누락 없이 정리한다.
+- `mode="casual"`(티타임 · 일상 수다) 완료 시 보고서나 합의안 형식 없이 짧은 대사, 대화 대상(`reply_to`), 표정 반응(말없이 표정만 반응한 멤버 포함)을 생생한 대화 흐름 그대로 가볍게 전달한다. `escalate` 제안이 감지되면 원탁 회의 전환 옵션을 짧게 안내한다.
+- 원탁에서 확정된 아키텍처·전략 결정이나 티타임 세션 종료 시 지속 가치가 있는 핵심 에피소드만 `loci_remember`에 `scope="shared"`로 1건 간결하게 증류 저장한다. 개별 말풍선은 도배 저장하지 않는다.
 """
 
 
@@ -589,6 +592,40 @@ class AntigravityAddon(AddonPlugin):
             bundle_hooks=False,
             bundle_skills=False,
             update_logo=True,
+        )
+
+
+    def create_turn_runner(self, *, agy_bin: Optional[str] = None, **kwargs: Any) -> Any:
+        """Returns the Antigravity `agy` CLI TurnRunner implementation."""
+        root_str = str(BASE_DIR)
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
+        from addons.antigravity.runner import AgyTurnRunner
+
+        return AgyTurnRunner(agy_bin=agy_bin)
+
+    def get_runner_module(self) -> Any:
+        """Returns the Antigravity runner module for legacy compatibility facades."""
+        root_str = str(BASE_DIR)
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
+        from addons.antigravity import runner as agy_runner_mod
+
+        return agy_runner_mod
+
+    def create_stage_host_provider(self, **kwargs: Any) -> Any:
+        """Returns the Antigravity StageHostProvider implementation."""
+        root_str = str(BASE_DIR)
+        if root_str not in sys.path:
+            sys.path.insert(0, root_str)
+        from addons.antigravity.stage_host import AntigravityStageHostProvider
+
+        return AntigravityStageHostProvider(
+            app_data_dir=kwargs.get("app_data_dir"),
+            scanner=kwargs.get("scanner"),
+            quota_client=kwargs.get("quota_client"),
+            conversations_client=kwargs.get("conversations_client"),
+            slot_inspector=kwargs.get("slot_inspector"),
         )
 
 

@@ -317,6 +317,10 @@ def _build_council_mode_message(
     loci_root = personas_dir.resolve().parent
     workflow_path = loci_root / "workflows" / "persona_council.py"
 
+    raw_mode = str(council_cfg.get("mode") or "council").strip().lower()
+    mode = "casual" if raw_mode in ("casual", "teatime", "tea_time", "chitchat", "lounge") else "council"
+    is_casual = mode == "casual"
+
     existing = _existing_persona_ids(personas_dir)
     raw_members = council_cfg.get("personas")
     selected_ids: list[str] = []
@@ -330,10 +334,11 @@ def _build_council_mode_message(
                 if len(selected_ids) >= 4:
                     break
 
+    default_rounds = 1 if is_casual else 3
     try:
-        rounds = int(council_cfg.get("rounds", 3))
+        rounds = int(council_cfg.get("rounds", default_rounds))
     except (TypeError, ValueError):
-        rounds = 3
+        rounds = default_rounds
     rounds = max(1, min(3, rounds))
 
     if selected_ids:
@@ -346,12 +351,32 @@ def _build_council_mode_message(
         roster_desc = "등록된 전체 페르소나"
 
     args_obj: Dict[str, Any] = {
-        "topic": "<이번 사용자 요청의 핵심 안건>",
+        "topic": "<이번 사용자 요청의 핵심 대화 내용>" if is_casual else "<이번 사용자 요청의 핵심 안건>",
         "loci_root": str(loci_root),
+        "mode": mode,
         "rounds": rounds,
     }
     if selected_ids:
         args_obj["personas"] = selected_ids
+
+    if is_casual:
+        lines = [
+            "[LOCI_COUNCIL_MODE: ON | mode=casual]",
+            "Persona Stage 티타임 · 일상 수다 리모컨이 활성화되어 있습니다.",
+            f"- 설정된 참여 페르소나: {roster_desc}",
+            f"- 설정된 모드: 티타임 · 일상 수다 (mode=casual · {rounds}R)",
+            (
+                "사용자가 이번 턴에서 명시적으로 모드 중단이나 단독 답변을 지시한 경우가 아니라면, "
+                "먼저 `run_workflow`로 티타임 · 일상 수다 워크플로를 실행한 뒤 보고서·합의안 형식 없이 "
+                "각 페르소나의 짧은 대사(1~3문장)와 표정 반응(말없이 표정만 반응한 멤버 포함)이 살아 있는 자연스러운 대화 흐름으로 전달하십시오."
+            ),
+            f"- ScriptPath: {workflow_path}",
+            f"- Args 기본값: {json.dumps(args_obj, ensure_ascii=False)}",
+            "- 원탁 전환 제안(`escalate`)이 감지되었거나 사용자가 무거운 설계·디버깅을 요청하면 원탁 회의 전환을 가볍게 안내하십시오.",
+            "- 개별 말풍선은 기억 궁전에 도배하지 말고, 세션 마무리나 지속 가치가 있는 에피소드만 1건 증류 저장하십시오.",
+            "- 대기 전 300초 원샷 watchdog(`schedule`)은 워크플로가 백그라운드로 전환될 때만 가볍게 적용하고, 완료되면 즉시 결과를 전달하십시오.",
+        ]
+        return "\n".join(lines)
 
     lines = [
         "[LOCI_COUNCIL_MODE: ON]",
