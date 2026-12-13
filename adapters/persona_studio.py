@@ -28,6 +28,10 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
+from adapters.studio_hub_presenter import (
+    DEFAULT_CLIPBOARD_CLEAR_SEC,
+    StudioHubQuarantinePresenter,
+)
 from adapters.studio_system import (
     DEFAULT_STARTUP_VALUE_NAME,
     IS_WINDOWS,
@@ -294,12 +298,21 @@ class VoltPill(tk.Canvas):
         super().__init__(parent, bg=canvas_bg, highlightthickness=0, bd=0)
         self.set_text(text)
 
-    def set_text(self, text: str, *, fg: Optional[str] = None, border: Optional[str] = None) -> None:
+    def set_text(
+        self,
+        text: str,
+        *,
+        fg: Optional[str] = None,
+        border: Optional[str] = None,
+        dot_color: Optional[str] = None,
+    ) -> None:
         self._text = text
         if fg is not None:
             self._fg = fg
         if border is not None:
             self._border = border
+        if dot_color is not None:
+            self._dot_color = dot_color
         f_obj = tkfont.Font(font=self._font)
         tw = f_obj.measure(text)
         th = f_obj.metrics("linespace")
@@ -877,7 +890,8 @@ class PersonaStudioApp:
         self._last_external_sig: Tuple[int, int, int] = (0, 0, 0)
         self._last_observed_default: str = ""
         self._loaded_editor_snapshot: Optional[Tuple[Any, ...]] = None
-        self._model_catalog_cache_path: Path = self.db_path.parent / ".agy_models_cache.json"
+        self._model_catalog_data_dir: Path = self.db_path.parent
+        self._model_catalog_cache_path: Optional[Path] = None
         self._model_catalog_mem: Optional[Dict[str, Any]] = None
         self._syncing_council_fields: bool = False
         self._local_hub_mgr: Optional[Any] = None
@@ -1292,6 +1306,15 @@ class PersonaStudioApp:
             footer,
             text="기억 진단",
             command=self._open_doctor_modal,
+            variant="outline",
+            font=self.f_mono_sm,
+            padx=10,
+            pady=3,
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+        VoltButton(
+            footer,
+            text="Hub · 격리함",
+            command=self._open_hub_quarantine_modal,
             variant="outline",
             font=self.f_mono_sm,
             padx=10,
@@ -1790,13 +1813,20 @@ class PersonaStudioApp:
         self._catalog_warm_after_id = None
         if self._quitting:
             return
-        disk = load_cached_model_catalog(self._model_catalog_cache_path)
+        disk = load_cached_model_catalog(
+            self._model_catalog_cache_path,
+            data_dir=self._model_catalog_data_dir,
+        )
         if disk is not None:
             self._model_catalog_mem = disk
 
         def _bg() -> None:
             try:
-                cat = discover_available_models(force=False, cache_path=self._model_catalog_cache_path)
+                cat = discover_available_models(
+                    force=False,
+                    cache_path=self._model_catalog_cache_path,
+                    data_dir=self._model_catalog_data_dir,
+                )
                 if cat.get("available"):
                     self._model_catalog_mem = cat
             except Exception:
@@ -1842,7 +1872,7 @@ class PersonaStudioApp:
             desc = f"{raw_m} · effort={raw_e}"
         else:
             desc = raw_m
-        self.var_council_route_hint.set(f"엔진: agy CLI 정밀 ({desc})")
+        self.var_council_route_hint.set(f"엔진: TurnRunner 정밀 ({desc})")
         if hasattr(self, "lbl_council_route"):
             self.lbl_council_route.configure(fg=VoltTheme.PRIMARY_SOFT)
 
@@ -2093,7 +2123,7 @@ class PersonaStudioApp:
                             sub.pack(fill=tk.X, pady=(3, 0))
                             sub.bind("<Button-1>", lambda _e, tb=bid: _pick(tb, "auto"))
                 elif state.get("loading"):
-                    _add_section("EXACT MODELS (agy CLI 조회 중)")
+                    _add_section("EXACT MODELS (TurnRunner 조회 중)")
                     loading_card = tk.Frame(
                         inner,
                         bg=VoltTheme.CANVAS_SOFT,
@@ -2120,11 +2150,15 @@ class PersonaStudioApp:
             if has_existing:
                 status_var.set("캐시된 모델 표시 중 · 백그라운드에서 최신 목록 확인 중...")
             else:
-                status_var.set("agy CLI에서 정밀 모델 목록 조회 중... (창은 즉시 조작 가능)")
+                status_var.set("TurnRunner에서 정밀 모델 목록 조회 중... (창은 즉시 조작 가능)")
                 _render_rows()
 
             def _worker() -> None:
-                cat = discover_available_models(force=force, cache_path=self._model_catalog_cache_path)
+                cat = discover_available_models(
+                    force=force,
+                    cache_path=self._model_catalog_cache_path,
+                    data_dir=self._model_catalog_data_dir,
+                )
                 if cat.get("available"):
                     self._model_catalog_mem = cat
 
@@ -2133,13 +2167,14 @@ class PersonaStudioApp:
                     if not win.winfo_exists():
                         return
                     state["data"] = cat
+                    runner_lbl = str(cat.get("runner_id") or "TurnRunner")
                     if cat.get("available"):
                         src_lbl = "캐시" if cat.get("source") == "disk_cache" else "실시간"
                         status_var.set(
-                            f"agy CLI 연결됨 ({src_lbl}) · 베이스 모델 {len(cat.get('base_models') or [])}종 (변형 {len(cat.get('exact_models') or [])}개)"
+                            f"{runner_lbl} 연결됨 ({src_lbl}) · 베이스 모델 {len(cat.get('base_models') or [])}종 (변형 {len(cat.get('exact_models') or [])}개)"
                         )
                     else:
-                        reason = cat.get("error") or "agy CLI 미감지"
+                        reason = cat.get("error") or "TurnRunner 미감지"
                         status_var.set(f"오프라인 폴백 ({reason}) — 티어 선택 또는 모델 ID 직접 입력 가능")
                     _render_rows()
 
@@ -2199,7 +2234,10 @@ class PersonaStudioApp:
         )
 
         # Render cached catalog immediately (0ms UI blocking), then revalidate in background
-        initial_cat = self._model_catalog_mem or load_cached_model_catalog(self._model_catalog_cache_path)
+        initial_cat = self._model_catalog_mem or load_cached_model_catalog(
+            self._model_catalog_cache_path,
+            data_dir=self._model_catalog_data_dir,
+        )
         if initial_cat and initial_cat.get("base_models"):
             state["data"] = initial_cat
             status_var.set(
@@ -3484,6 +3522,420 @@ class PersonaStudioApp:
         with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
             return palace.doctor(persona=self.current_id)
 
+    def _open_hub_quarantine_modal(
+        self,
+        *,
+        presenter_override: Optional[StudioHubQuarantinePresenter] = None,
+    ) -> tk.Toplevel:
+        """Opens standalone Local HTTP Hub pairing & OOC Quarantine management modal."""
+        win = tk.Toplevel(self.root)
+        win.title("Local HTTP Hub · OOC 격리함 관리 — Method of Loci")
+        win.configure(bg=VoltTheme.CANVAS)
+        win.resizable(True, True)
+        win.minsize(640, 520)
+        win.transient(self.root)
+        _center_over_parent(win, self.root, 720, 620)
+        _apply_win_dark_titlebar(win)
+
+        accent_bar = tk.Frame(win, bg=VoltTheme.PRIMARY, height=2)
+        accent_bar.pack(fill=tk.X)
+
+        body = tk.Frame(win, bg=VoltTheme.CANVAS, padx=24, pady=18)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        st_ref = self._local_hub_state
+        bound_host = str(getattr(st_ref, "_hub_bound_host", "") or "127.0.0.1")
+        bound_port = int(getattr(st_ref, "_hub_bound_port", 0) or 8765)
+        presenter = presenter_override or StudioHubQuarantinePresenter(
+            db_path=self.db_path,
+            personas_dir=self.personas_dir,
+            hub_host=bound_host,
+            hub_port=bound_port,
+            role_provider=lambda: str(getattr(self._local_hub_state, "_hub_role", "") or ""),
+        )
+
+        # Header
+        hdr = tk.Frame(body, bg=VoltTheme.CANVAS)
+        hdr.pack(fill=tk.X)
+        hdr_left = tk.Frame(hdr, bg=VoltTheme.CANVAS)
+        hdr_left.pack(side=tk.LEFT)
+        tk.Label(
+            hdr_left,
+            text="LOCAL HTTP HUB · PAIRING & QUARANTINE",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.PRIMARY_SOFT,
+            font=self.f_eyebrow,
+        ).pack(anchor="w")
+        tk.Label(
+            hdr_left,
+            text="로컬 허브 페어링 및 OOC 격리함",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.INK_STRONG,
+            font=self.f_section,
+        ).pack(anchor="w", pady=(2, 0))
+
+        status_pill = VoltPill(
+            hdr,
+            text="CHECKING...",
+            font=self.f_mono_sm,
+            fg=VoltTheme.MUTE,
+            bg=VoltTheme.CANVAS_SOFT,
+            border=VoltTheme.HAIRLINE,
+            canvas_bg=VoltTheme.CANVAS,
+        )
+        status_pill.pack(side=tk.RIGHT, anchor="n")
+
+        tk.Frame(body, bg=VoltTheme.HAIRLINE, height=1).pack(fill=tk.X, pady=(12, 12))
+
+        # Hub Connection & Token Card
+        conn_card = tk.Frame(
+            body,
+            bg=VoltTheme.CANVAS_SOFT,
+            highlightbackground=VoltTheme.HAIRLINE,
+            highlightthickness=1,
+            padx=14,
+            pady=12,
+        )
+        conn_card.pack(fill=tk.X, pady=(0, 12))
+
+        var_url = tk.StringVar(value=presenter.base_url)
+        var_token_display = tk.StringVar(value="(조회 중...)")
+        var_notice = tk.StringVar(value="로컬 루프백 전용 · 외부 앱 연결 시 URL과 Bearer 토큰을 사용하십시오.")
+        modal_state: Dict[str, Any] = {
+            "raw_token": "",
+            "token_masked": "",
+            "token_visible": False,
+            "poll_after_id": None,
+            "clip_after_id": None,
+            "snapshot": None,
+        }
+
+        url_row = tk.Frame(conn_card, bg=VoltTheme.CANVAS_SOFT)
+        url_row.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(url_row, text="HUB URL", width=11, anchor="w", bg=VoltTheme.CANVAS_SOFT, fg=VoltTheme.MUTE, font=self.f_mono_sm).pack(side=tk.LEFT)
+        url_entry = tk.Entry(
+            url_row,
+            textvariable=var_url,
+            state="readonly",
+            readonlybackground=VoltTheme.CANVAS,
+            fg=VoltTheme.CODE_TEXT,
+            font=self.f_mono_sm,
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=VoltTheme.HAIRLINE,
+            relief=tk.FLAT,
+        )
+        url_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=4)
+
+        def _copy_url() -> None:
+            try:
+                win.clipboard_clear()
+                win.clipboard_append(var_url.get())
+                win.update_idletasks()
+                var_notice.set(f"Hub URL 복사 완료: {var_url.get()}")
+            except Exception as exc:
+                var_notice.set(f"URL 복사 실패: {exc}")
+
+        VoltButton(url_row, text="URL 복사", command=_copy_url, variant="outline", font=self.f_mono_sm, padx=10, pady=3, canvas_bg=VoltTheme.CANVAS_SOFT).pack(side=tk.LEFT)
+
+        tok_row = tk.Frame(conn_card, bg=VoltTheme.CANVAS_SOFT)
+        tok_row.pack(fill=tk.X)
+        tk.Label(tok_row, text="BEARER", width=11, anchor="w", bg=VoltTheme.CANVAS_SOFT, fg=VoltTheme.MUTE, font=self.f_mono_sm).pack(side=tk.LEFT)
+        tok_entry = tk.Entry(
+            tok_row,
+            textvariable=var_token_display,
+            state="readonly",
+            readonlybackground=VoltTheme.CANVAS,
+            fg=VoltTheme.PRIMARY_SOFT,
+            font=self.f_mono_sm,
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=VoltTheme.HAIRLINE,
+            relief=tk.FLAT,
+        )
+        tok_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=4)
+
+        def _sync_token_display() -> None:
+            if modal_state["token_visible"]:
+                var_token_display.set(modal_state["raw_token"] or "(미설정)")
+            else:
+                var_token_display.set(modal_state["token_masked"] or "(미설정)")
+
+        def _toggle_token_vis() -> None:
+            modal_state["token_visible"] = not modal_state["token_visible"]
+            _sync_token_display()
+
+        def _clear_clipboard_if_same() -> None:
+            modal_state["clip_after_id"] = None
+            try:
+                cur_clip = win.clipboard_get()
+            except Exception:
+                cur_clip = ""
+            if presenter.should_clear_clipboard(cur_clip):
+                try:
+                    win.clipboard_clear()
+                    presenter.clear_tracked_token()
+                    if win.winfo_exists():
+                        var_notice.set("보안 보호: 복사된 Hub 토큰이 클립보드에서 자동 정리되었습니다.")
+                except Exception:
+                    pass
+
+        def _copy_token() -> None:
+            raw_tok = str(modal_state["raw_token"] or "")
+            if not raw_tok:
+                var_notice.set("복사할 Hub 토큰이 없습니다.")
+                return
+            try:
+                win.clipboard_clear()
+                win.clipboard_append(raw_tok)
+                win.update_idletasks()
+                presenter.mark_token_copied(raw_tok)
+                if modal_state["clip_after_id"]:
+                    try:
+                        win.after_cancel(modal_state["clip_after_id"])
+                    except Exception:
+                        pass
+                delay_ms = int(DEFAULT_CLIPBOARD_CLEAR_SEC * 1000)
+                modal_state["clip_after_id"] = win.after(delay_ms, _clear_clipboard_if_same)
+                var_notice.set(
+                    f"Hub 토큰 복사 완료 ({int(DEFAULT_CLIPBOARD_CLEAR_SEC)}초 후 클립보드 자동 정리)"
+                )
+            except Exception as exc:
+                var_notice.set(f"토큰 복사 실패: {exc}")
+
+        def _rotate_token() -> None:
+            if not self._volt_confirm(
+                "Hub 토큰 재발급",
+                "새 토큰을 발급하면 기존 토큰으로 페어링된 외부 앱(PocketRisu 등)에 새 토큰을 다시 입력해야 합니다.\n계속하시겠습니까?",
+                eyebrow="S E C U R I T Y",
+                confirm_text="재발급",
+                danger=True,
+            ):
+                return
+            var_notice.set("새 Hub 토큰 발급 중...")
+            presenter.request_rotate_token()
+
+        VoltButton(tok_row, text="표시", command=_toggle_token_vis, variant="outline", font=self.f_mono_sm, padx=8, pady=3, canvas_bg=VoltTheme.CANVAS_SOFT).pack(side=tk.LEFT, padx=(0, 6))
+        VoltButton(tok_row, text="토큰 복사", command=_copy_token, variant="primary", font=self.f_mono_sm, padx=10, pady=3, canvas_bg=VoltTheme.CANVAS_SOFT).pack(side=tk.LEFT, padx=(0, 6))
+        VoltButton(tok_row, text="재발급", command=_rotate_token, variant="danger", font=self.f_mono_sm, padx=8, pady=3, canvas_bg=VoltTheme.CANVAS_SOFT).pack(side=tk.LEFT)
+
+        tk.Label(
+            conn_card,
+            textvariable=var_notice,
+            bg=VoltTheme.CANVAS_SOFT,
+            fg=VoltTheme.MUTE,
+            font=self.f_sm,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(8, 0))
+
+        # Quarantine Section Header
+        q_hdr = tk.Frame(body, bg=VoltTheme.CANVAS)
+        q_hdr.pack(fill=tk.X, pady=(2, 8))
+        var_q_title = tk.StringVar(value="OOC 격리함 · 검토 대기 (0건)")
+        tk.Label(q_hdr, textvariable=var_q_title, bg=VoltTheme.CANVAS, fg=VoltTheme.INK_STRONG, font=self.f_body_bold).pack(side=tk.LEFT)
+        VoltButton(
+            q_hdr,
+            text="새로고침",
+            command=lambda: presenter.request_refresh(),
+            variant="outline",
+            font=self.f_mono_sm,
+            padx=10,
+            pady=3,
+        ).pack(side=tk.RIGHT)
+
+        # Scrollable Quarantine List
+        q_wrap = tk.Frame(
+            body,
+            bg=VoltTheme.CANVAS,
+            highlightbackground=VoltTheme.HAIRLINE,
+            highlightthickness=1,
+        )
+        q_wrap.pack(fill=tk.BOTH, expand=True)
+        q_canvas = tk.Canvas(q_wrap, bg=VoltTheme.CANVAS, highlightthickness=0, bd=0)
+        q_scroll = tk.Scrollbar(q_wrap, orient=tk.VERTICAL, command=q_canvas.yview)
+        q_inner = tk.Frame(q_canvas, bg=VoltTheme.CANVAS, padx=10, pady=10)
+        q_inner.bind("<Configure>", lambda _e: q_canvas.configure(scrollregion=q_canvas.bbox("all")))
+        q_win_id = q_canvas.create_window((0, 0), window=q_inner, anchor="nw")
+        q_canvas.bind("<Configure>", lambda e: q_canvas.itemconfigure(q_win_id, width=e.width))
+        q_canvas.configure(yscrollcommand=q_scroll.set)
+        q_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        q_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        def _confirm_resolve(qid: int, action: str, comp: str) -> None:
+            if presenter.is_item_busy(qid):
+                var_notice.set(f"Q#{qid} 항목은 이미 처리 중입니다.")
+                return
+            if action == "approve":
+                ok_go = self._volt_confirm(
+                    f"격리함 Q#{qid} 승인 승격",
+                    f"Q#{qid} 항목을 '{comp}' 동료의 기억 서랍(risuai/ooc)으로 승격 저장하시겠습니까?\n승격 후에는 일반 기억 회상에 포함됩니다.",
+                    eyebrow="Q U A R A N T I N E",
+                    confirm_text="승인 승격",
+                    danger=False,
+                )
+            else:
+                ok_go = self._volt_confirm(
+                    f"격리함 Q#{qid} 영구 폐기",
+                    f"Q#{qid} 항목을 폐기 처리하시겠습니까?\n이 동작은 되돌릴 수 없습니다.",
+                    eyebrow="Q U A R A N T I N E",
+                    confirm_text="폐기",
+                    danger=True,
+                )
+            if not ok_go:
+                return
+            var_notice.set(f"Q#{qid} {'승인' if action == 'approve' else '폐기'} 처리 중...")
+            presenter.request_resolve_quarantine(qid, action=action)
+
+        def _render_snapshot(snap: Dict[str, Any]) -> None:
+            modal_state["snapshot"] = snap
+            var_url.set(str(snap.get("base_url") or presenter.base_url))
+            modal_state["raw_token"] = str(snap.get("token") or "")
+            modal_state["token_masked"] = str(snap.get("token_masked") or "")
+            _sync_token_display()
+
+            code = str(snap.get("status_code") or "offline")
+            lbl = str(snap.get("status_label") or "OFFLINE")
+            if code == "active":
+                status_pill.set_text(lbl, fg=VoltTheme.PRIMARY, dot_color=VoltTheme.PRIMARY)
+                accent_bar.configure(bg=VoltTheme.PRIMARY)
+            elif code == "standby":
+                status_pill.set_text(lbl, fg=VoltTheme.PRIMARY_SOFT, dot_color=VoltTheme.PRIMARY_SOFT)
+                accent_bar.configure(bg=VoltTheme.PRIMARY_SOFT)
+            else:
+                status_pill.set_text(lbl, fg=VoltTheme.WARN, dot_color=VoltTheme.WARN)
+                accent_bar.configure(bg=VoltTheme.WARN)
+
+            items = list(snap.get("items") or [])
+            pending_cnt = int(snap.get("pending_count") or len(items))
+            var_q_title.set(f"OOC 격리함 · 검토 대기 ({pending_cnt}건)")
+
+            for child in q_inner.winfo_children():
+                child.destroy()
+
+            if snap.get("db_error"):
+                tk.Label(
+                    q_inner,
+                    text=f"격리함 조회 오류: {snap['db_error']}",
+                    bg=VoltTheme.CANVAS,
+                    fg=VoltTheme.DANGER_TEXT,
+                    font=self.f_sm,
+                    anchor="w",
+                ).pack(fill=tk.X, pady=8)
+                return
+
+            if not items:
+                tk.Label(
+                    q_inner,
+                    text="검토 대기 중인 격리 항목이 없습니다.",
+                    bg=VoltTheme.CANVAS,
+                    fg=VoltTheme.MUTE,
+                    font=self.f_body,
+                    anchor="w",
+                ).pack(fill=tk.X, pady=14)
+                return
+
+            for item in items:
+                qid = int(item.get("id") or 0)
+                comp = str(item.get("expected_companion_id") or "unknown")
+                reason = str(item.get("reason") or "malformed")
+                snippet = " ".join(str(item.get("raw_text") or "").split())[:260]
+                card = tk.Frame(
+                    q_inner,
+                    bg=VoltTheme.CANVAS_SOFT,
+                    highlightbackground=VoltTheme.HAIRLINE,
+                    highlightthickness=1,
+                    padx=12,
+                    pady=10,
+                )
+                card.pack(fill=tk.X, pady=(0, 8))
+
+                top_r = tk.Frame(card, bg=VoltTheme.CANVAS_SOFT)
+                top_r.pack(fill=tk.X)
+                tk.Label(
+                    top_r,
+                    text=f"Q#{qid}  ·  {comp}  ·  {reason}",
+                    bg=VoltTheme.CANVAS_SOFT,
+                    fg=VoltTheme.PRIMARY_SOFT,
+                    font=self.f_mono_sm,
+                    anchor="w",
+                ).pack(side=tk.LEFT)
+
+                act_r = tk.Frame(top_r, bg=VoltTheme.CANVAS_SOFT)
+                act_r.pack(side=tk.RIGHT)
+                VoltButton(
+                    act_r,
+                    text="승인 승격",
+                    command=lambda q=qid, c=comp: _confirm_resolve(q, "approve", c),
+                    variant="primary",
+                    font=self.f_mono_sm,
+                    padx=8,
+                    pady=2,
+                    canvas_bg=VoltTheme.CANVAS_SOFT,
+                ).pack(side=tk.LEFT, padx=(0, 6))
+                VoltButton(
+                    act_r,
+                    text="폐기",
+                    command=lambda q=qid, c=comp: _confirm_resolve(q, "discard", c),
+                    variant="danger",
+                    font=self.f_mono_sm,
+                    padx=8,
+                    pady=2,
+                    canvas_bg=VoltTheme.CANVAS_SOFT,
+                ).pack(side=tk.LEFT)
+
+                tk.Label(
+                    card,
+                    text=snippet or "(빈 원문)",
+                    bg=VoltTheme.CANVAS_SOFT,
+                    fg=VoltTheme.BODY,
+                    font=self.f_sm,
+                    justify=tk.LEFT,
+                    anchor="w",
+                    wraplength=610,
+                ).pack(fill=tk.X, pady=(6, 0))
+
+        def _poll_events() -> None:
+            if not win.winfo_exists():
+                return
+            for evt in presenter.drain_events():
+                if evt.kind == "snapshot":
+                    _render_snapshot(evt.payload)
+                elif evt.kind == "action_done":
+                    var_notice.set(evt.message)
+                    snap_next = evt.payload.get("snapshot")
+                    if isinstance(snap_next, dict):
+                        _render_snapshot(snap_next)
+                elif evt.kind in ("action_error", "busy"):
+                    var_notice.set(evt.message)
+            modal_state["poll_after_id"] = win.after(120, _poll_events)
+
+        def _cleanup_modal() -> None:
+            presenter.close()
+            if modal_state["poll_after_id"]:
+                try:
+                    win.after_cancel(modal_state["poll_after_id"])
+                except Exception:
+                    pass
+                modal_state["poll_after_id"] = None
+
+        def _on_close() -> None:
+            _cleanup_modal()
+            if win.winfo_exists():
+                win.destroy()
+
+        foot = tk.Frame(body, bg=VoltTheme.CANVAS)
+        foot.pack(fill=tk.X, pady=(12, 0))
+        VoltButton(foot, text="닫기", command=_on_close, variant="outline", font=self.f_sm_bold, padx=16, pady=6).pack(side=tk.RIGHT)
+
+        win.protocol("WM_DELETE_WINDOW", _on_close)
+        win.bind("<Destroy>", lambda e: _cleanup_modal() if e.widget is win else None)
+        win.bind("<Escape>", lambda _e: _on_close())
+
+        # Kick off non-blocking refresh + queue polling loop
+        presenter.request_refresh()
+        modal_state["poll_after_id"] = win.after(60, _poll_events)
+        return win
+
     def _open_doctor_modal(self) -> tk.Toplevel:
         win = tk.Toplevel(self.root)
         win.title("기억 궁전 건강 진단 — Method of Loci")
@@ -3944,6 +4396,10 @@ class PersonaStudioApp:
             TrayMenuItem(separator=True),
             TrayMenuItem(label="페르소나 빠른 전환", children=persona_children),
             TrayMenuItem(
+                label="Local Hub · 격리함 관리",
+                callback=lambda: self._schedule_ui(lambda: self.restore_from_tray(open_hub=True)),
+            ),
+            TrayMenuItem(
                 label="기억 진단 (Doctor)",
                 callback=lambda: self._schedule_ui(lambda: self.restore_from_tray(open_doctor=True)),
             ),
@@ -4085,7 +4541,7 @@ class PersonaStudioApp:
             "rss_kb": rss_kb,
         }
 
-    def restore_from_tray(self, *, open_doctor: bool = False) -> None:
+    def restore_from_tray(self, *, open_doctor: bool = False, open_hub: bool = False) -> None:
         """Restores the main Studio window from tray and lazily reloads the active portrait."""
         if self._quitting:
             return
@@ -4122,6 +4578,8 @@ class PersonaStudioApp:
             self._set_status("RESTORED — 트레이에서 복원 완료")
         if open_doctor:
             self.root.after(60, self._open_doctor_modal)
+        if open_hub:
+            self.root.after(60, self._open_hub_quarantine_modal)
 
     # ── External SSOT Change Auto-Sync (Sidecar / CLI -> Studio) ──────
     def _compute_external_sig(self) -> Tuple[int, int, int]:

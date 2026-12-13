@@ -533,5 +533,155 @@ class TestStudioStartupAndLowMemoryTray(unittest.TestCase):
                 pass
 
 
+    def test_studio_hub_quarantine_presenter_offline_duplicate_guard_and_actions(self) -> None:
+        import threading
+        import time
+
+        from adapters.studio_hub_presenter import StudioHubQuarantinePresenter
+        from loci import MemoryPalace, SyncLedgerService
+
+        # Seed a pending quarantine row in SQLite
+        with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
+            svc = SyncLedgerService(palace)
+            svc.stage_turn(
+                source_app="risuai",
+                chat_id="studio-q-chat",
+                turn_index=0,
+                origin_mode="rp_guest",
+                ooc_companion_id="nova",
+            )
+            comm = svc.commit_turn(
+                source_app="risuai",
+                chat_id="studio-q-chat",
+                turn_index=0,
+                msg_uid="m-q-1",
+                speaker_char_id="char_rp",
+                raw_text='일반 RP 장면입니다. <loci_ooc companion="vega">잘못된 companion</loci_ooc>',
+            )
+            self.assertEqual(comm["action"], "quarantined")
+            qid1 = int(comm["quarantine_id"])
+
+            svc.stage_turn(
+                source_app="risuai",
+                chat_id="studio-q-chat",
+                turn_index=1,
+                origin_mode="rp_guest",
+                ooc_companion_id="nova",
+            )
+            comm2 = svc.commit_turn(
+                source_app="risuai",
+                chat_id="studio-q-chat",
+                turn_index=1,
+                msg_uid="m-q-2",
+                speaker_char_id="char_rp",
+                raw_text="여는 태그 누락</loci_ooc>",
+            )
+            self.assertEqual(comm2["action"], "quarantined")
+            qid2 = int(comm2["quarantine_id"])
+
+        # 1. Offline Hub probe -> presenter stays fully operable via WAL SQLite direct access
+        presenter = StudioHubQuarantinePresenter(
+            db_path=self.db_path,
+            personas_dir=self.personas_dir,
+            hub_port=18765,
+            health_probe=lambda _url: {"reachable": False, "status": 0, "error": "ConnectionRefusedError"},
+        )
+        self.assertTrue(presenter.request_refresh())
+        events = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not events:
+            events.extend(presenter.drain_events())
+            if not events:
+                time.sleep(0.02)
+        self.assertEqual(len(events), 1)
+        self.assertEqual(events[0].kind, "snapshot")
+        snap = events[0].payload
+        self.assertEqual(snap["status_code"], "offline")
+        self.assertEqual(snap["pending_count"], 2)
+        self.assertTrue(snap["token"])
+        self.assertNotEqual(snap["token"], snap["token_masked"])
+
+        # 2. Clipboard security guard: clears ONLY when clipboard still matches copied token
+        presenter.mark_token_copied(snap["token"])
+        self.assertTrue(presenter.should_clear_clipboard(snap["token"]))
+        self.assertFalse(presenter.should_clear_clipboard("user copied something else"))
+
+        # 3. Duplicate-click guard: simulate in-flight lock on qid1
+        with presenter._lock:
+            presenter._in_flight_ids.add(qid1)
+        self.assertFalse(presenter.request_resolve_quarantine(qid1, action="approve"))
+        busy_evts = presenter.drain_events()
+        self.assertTrue(any(e.kind == "busy" and e.quarantine_id == qid1 for e in busy_evts))
+        with presenter._lock:
+            presenter._in_flight_ids.discard(qid1)
+
+        # 4. Approve qid1 and discard qid2 asynchronously via queue polling
+        self.assertTrue(presenter.request_resolve_quarantine(qid1, action="approve", companion_id="nova"))
+        done1 = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not done1:
+            done1.extend(presenter.drain_events())
+            if not done1:
+                time.sleep(0.02)
+        self.assertEqual(done1[0].kind, "action_done")
+        self.assertEqual(done1[0].payload["snapshot"]["pending_count"], 1)
+
+        self.assertTrue(presenter.request_resolve_quarantine(qid2, action="discard"))
+        done2 = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not done2:
+            done2.extend(presenter.drain_events())
+            if not done2:
+                time.sleep(0.02)
+        self.assertEqual(done2[0].kind, "action_done")
+        self.assertEqual(done2[0].payload["snapshot"]["pending_count"], 0)
+
+        # 5. Token rotation updates store and emits new masked token
+        old_tok = snap["token"]
+        self.assertTrue(presenter.request_rotate_token())
+        rot_evts = []
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not rot_evts:
+            rot_evts.extend(presenter.drain_events())
+            if not rot_evts:
+                time.sleep(0.02)
+        self.assertEqual(rot_evts[0].kind, "action_done")
+        self.assertNotEqual(rot_evts[0].payload["token"], old_tok)
+        presenter.close()
+
+        # 6. Tkinter modal smoke test: opens, polls snapshot event, renders cleanly, and closes
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            app = PersonaStudioApp(
+                root,
+                personas_dir=self.personas_dir,
+                db_path=self.db_path,
+                addons_dir=self.empty_addons_dir,
+                enable_tray=False,
+                start_in_tray=False,
+                launcher_path=self.launcher_path,
+            )
+            modal_presenter = StudioHubQuarantinePresenter(
+                db_path=self.db_path,
+                personas_dir=self.personas_dir,
+                hub_port=18765,
+                health_probe=lambda _url: {"reachable": False, "status": 0, "error": "offline"},
+            )
+            win = app._open_hub_quarantine_modal(presenter_override=modal_presenter)
+            deadline = time.monotonic() + 0.6
+            while time.monotonic() < deadline and win.winfo_exists():
+                root.update()
+                time.sleep(0.03)
+            if win.winfo_exists():
+                win.destroy()
+            root.update_idletasks()
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+
 if __name__ == "__main__":
     unittest.main()
