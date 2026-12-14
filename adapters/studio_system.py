@@ -28,6 +28,7 @@ DEFAULT_STUDIO_SETTINGS: Dict[str, bool] = {
     "minimize_to_tray": True,
     "close_to_tray": True,
     "start_in_tray": True,
+    "auto_check_updates": True,
 }
 
 

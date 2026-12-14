@@ -760,6 +760,13 @@ class FailClosedQuotaClient:
         tok = (self._csrf_token if self._csrf_token is not None else os.environ.get("ANTIGRAVITY_CSRF_TOKEN", "")).strip()
         return addr, tok
 
+    @staticmethod
+    def _build_agy_env() -> Dict[str, str]:
+        """Builds subprocess env that disables `agy --bg-updater` (must be literal 'true')."""
+        env = dict(os.environ)
+        env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+        return env
+
     def _run_agy_usage_subprocess(self) -> Dict[str, Any]:
         exe = self._agy_bin or _resolve_agy_usage_executable()
         if not exe:
@@ -773,6 +780,7 @@ class FailClosedQuotaClient:
                 "errors": "replace",
                 "timeout": 15.0,
                 "check": False,
+                "env": self._build_agy_env(),
             }
             if os.name == "nt":
                 kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)

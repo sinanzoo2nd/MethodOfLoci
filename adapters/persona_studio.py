@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import argparse
 import ctypes
+from datetime import datetime
 import os
 import subprocess
 import sys
 import threading
 import tkinter as tk
 import tkinter.font as tkfont
+import webbrowser
 from pathlib import Path
 from tkinter import filedialog, scrolledtext
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -45,8 +47,18 @@ from adapters.studio_system import (
     normalize_studio_settings,
     trim_process_memory,
 )
+from adapters.studio_updater import (
+    DEFAULT_UPDATE_CACHE_FILENAME,
+    StudioUpdateChecker,
+    UpdateCheckResult,
+    default_releases_url,
+    format_version_tag,
+    is_safe_github_url,
+)
 
 from loci import (
+    DEFAULT_GITHUB_REPO,
+    __version__,
     AddonPlugin,
     DEFAULT_ADDONS_DIR,
     DEFAULT_COUNCIL_EFFORT,
@@ -312,7 +324,7 @@ class VoltPill(tk.Canvas):
         if border is not None:
             self._border = border
         if dot_color is not None:
-            self._dot_color = dot_color
+            self._dot_color = dot_color or None
         f_obj = tkfont.Font(font=self._font)
         tw = f_obj.measure(text)
         th = f_obj.metrics("linespace")
@@ -851,6 +863,8 @@ class PersonaStudioApp:
         launcher_path: Optional[Path | str] = None,
         start_local_hub: bool = False,
         local_hub_poll_interval: float = 4.0,
+        check_updates: bool = False,
+        update_checker: Optional[StudioUpdateChecker] = None,
     ) -> None:
         self.root = root
         self.personas_dir = Path(personas_dir)
@@ -898,6 +912,19 @@ class PersonaStudioApp:
         self._local_hub_state: Optional[Any] = None
         self._local_hub_error: str = ""
         self._local_hub_poll_interval: float = max(0.2, float(local_hub_poll_interval))
+
+        # GitHub release/tag update checker state
+        self._check_updates_enabled: bool = bool(check_updates)
+        self.update_checker: StudioUpdateChecker = update_checker or StudioUpdateChecker(
+            current_version=__version__,
+            repo=DEFAULT_GITHUB_REPO,
+            cache_path=self.db_path.parent / DEFAULT_UPDATE_CACHE_FILENAME,
+        )
+        self._latest_update_result: Optional[UpdateCheckResult] = self.update_checker.load_cached_result()
+        self._update_check_in_flight: bool = False
+        self._update_check_after_id: Optional[str] = None
+        self._notified_update_version: str = ""
+        self.version_pill: Optional[VoltPill] = None
 
         # Stage Visuals tab bindings (SSOT managed by PersonaVisualStore)
         self.var_live2d_path = tk.StringVar()
@@ -954,6 +981,9 @@ class PersonaStudioApp:
         if start_local_hub:
             self._start_local_hub()
 
+        if self._latest_update_result is not None:
+            self._apply_update_result_ui(self._latest_update_result, notify_tray=False, update_status=False)
+
         if boot_in_tray:
             self._update_tray_tooltip()
             trim_process_memory()
@@ -965,6 +995,9 @@ class PersonaStudioApp:
                 self.root.after(140, lambda: self._play_portrait(restart=True))
             if self.addons:
                 self._catalog_warm_after_id = self.root.after(700, self._warm_model_catalog_async)
+
+        if self._check_updates_enabled and self.studio_settings.get("auto_check_updates", True):
+            self._schedule_update_check(delay_ms=2500)
 
     def _play_portrait(self, *, restart: bool = True) -> None:
         if self.portrait_card is not None:
@@ -1106,6 +1139,19 @@ class PersonaStudioApp:
             canvas_bg=VoltTheme.CANVAS,
         )
         self.slot_pill.pack(side=tk.LEFT)
+        self.version_pill = VoltPill(
+            brand,
+            text=format_version_tag(self.update_checker.current_version),
+            font=self.f_mono_sm,
+            fg=VoltTheme.MUTE,
+            border=VoltTheme.HAIRLINE,
+            canvas_bg=VoltTheme.CANVAS,
+            padx=9,
+            pady=3,
+        )
+        self.version_pill.configure(cursor="hand2")
+        self.version_pill.bind("<Button-1>", lambda _e: self._open_update_modal())
+        self.version_pill.pack(side=tk.LEFT, padx=(8, 0))
 
         actions = tk.Frame(nav, bg=VoltTheme.CANVAS)
         actions.pack(side=tk.RIGHT)
@@ -4403,6 +4449,14 @@ class PersonaStudioApp:
                 label="기억 진단 (Doctor)",
                 callback=lambda: self._schedule_ui(lambda: self.restore_from_tray(open_doctor=True)),
             ),
+            TrayMenuItem(
+                label=(
+                    f"업데이트 알림 ({format_version_tag(self._latest_update_result.latest_version)})"
+                    if (self._latest_update_result and self._latest_update_result.should_notify)
+                    else f"업데이트 확인 ({format_version_tag(self.update_checker.current_version)})"
+                ),
+                callback=lambda: self._schedule_ui(lambda: self.restore_from_tray(open_update=True)),
+            ),
             TrayMenuItem(separator=True),
         ]
 
@@ -4541,7 +4595,13 @@ class PersonaStudioApp:
             "rss_kb": rss_kb,
         }
 
-    def restore_from_tray(self, *, open_doctor: bool = False, open_hub: bool = False) -> None:
+    def restore_from_tray(
+        self,
+        *,
+        open_doctor: bool = False,
+        open_hub: bool = False,
+        open_update: bool = False,
+    ) -> None:
         """Restores the main Studio window from tray and lazily reloads the active portrait."""
         if self._quitting:
             return
@@ -4580,6 +4640,8 @@ class PersonaStudioApp:
             self.root.after(60, self._open_doctor_modal)
         if open_hub:
             self.root.after(60, self._open_hub_quarantine_modal)
+        if open_update:
+            self.root.after(60, self._open_update_modal)
 
     # ── External SSOT Change Auto-Sync (Sidecar / CLI -> Studio) ──────
     def _compute_external_sig(self) -> Tuple[int, int, int]:
@@ -4766,6 +4828,12 @@ class PersonaStudioApp:
             except Exception:
                 pass
             self._catalog_warm_after_id = None
+        if self._update_check_after_id is not None:
+            try:
+                self.root.after_cancel(self._update_check_after_id)
+            except Exception:
+                pass
+            self._update_check_after_id = None
         self._stop_local_hub()
         if self.portrait_card is not None:
             try:
@@ -4786,11 +4854,406 @@ class PersonaStudioApp:
         except Exception:
             pass
 
+    # ── GitHub Update Check & Notification Modal ──────────────────────
+    def _schedule_update_check(self, *, delay_ms: int = 21_600_000) -> None:
+        if self._quitting or not self._check_updates_enabled:
+            return
+        if self._update_check_after_id is not None:
+            try:
+                self.root.after_cancel(self._update_check_after_id)
+            except Exception:
+                pass
+            self._update_check_after_id = None
+        try:
+            self._update_check_after_id = self.root.after(max(100, int(delay_ms)), self._on_scheduled_update_check)
+        except Exception:
+            self._update_check_after_id = None
+
+    def _on_scheduled_update_check(self) -> None:
+        self._update_check_after_id = None
+        if self._quitting or not self._check_updates_enabled:
+            return
+        if not self.studio_settings.get("auto_check_updates", True):
+            return
+        self.check_for_updates_async(force=False, silent=True)
+        # Re-check periodically every 6 hours while Studio stays resident in tray
+        self._schedule_update_check(delay_ms=21_600_000)
+
+    def _apply_update_result_ui(
+        self,
+        result: Optional[UpdateCheckResult],
+        *,
+        notify_tray: bool = True,
+        update_status: bool = True,
+    ) -> None:
+        if self._quitting:
+            return
+        self._latest_update_result = result
+        cur_tag = format_version_tag(self.update_checker.current_version)
+        if self.version_pill is not None:
+            try:
+                if self.version_pill.winfo_exists():
+                    if result is not None and result.should_notify:
+                        lat_tag = format_version_tag(result.latest_version)
+                        self.version_pill.set_text(
+                            f"↑ {lat_tag} 업데이트",
+                            fg=VoltTheme.WARN,
+                            border=VoltTheme.WARN,
+                            dot_color=VoltTheme.WARN,
+                        )
+                    else:
+                        self.version_pill.set_text(
+                            cur_tag,
+                            fg=VoltTheme.MUTE,
+                            border=VoltTheme.HAIRLINE,
+                            dot_color="",
+                        )
+            except Exception:
+                pass
+
+        if result is None:
+            return
+        if result.should_notify:
+            lat_tag = format_version_tag(result.latest_version)
+            if update_status:
+                self._set_status(
+                    f"UPDATE — GitHub 최신 버전 {lat_tag} 감지됨 (현재 {cur_tag} · 상단 버전 칩을 클릭해 확인하십시오.)"
+                )
+            if (
+                notify_tray
+                and self._in_tray
+                and self._tray is not None
+                and hasattr(self._tray, "show_balloon")
+                and self._notified_update_version != result.latest_version
+            ):
+                self._notified_update_version = result.latest_version
+                self._tray.show_balloon(
+                    "Method of Loci 업데이트 알림",
+                    f"새 버전 {lat_tag}가 GitHub에 공개되었습니다. (현재 {cur_tag})",
+                )
+
+    def check_for_updates_async(
+        self,
+        *,
+        force: bool = False,
+        silent: bool = True,
+        on_complete: Optional[Callable[[UpdateCheckResult], None]] = None,
+    ) -> bool:
+        """Runs a non-blocking GitHub release/tag check on a daemon thread."""
+        if self._quitting or self._update_check_in_flight:
+            return False
+        self._update_check_in_flight = True
+
+        def _worker() -> None:
+            try:
+                res = self.update_checker.check(force=force)
+            except Exception as exc:
+                res = UpdateCheckResult(
+                    status="error",
+                    current_version=self.update_checker.current_version,
+                    release_url=default_releases_url(self.update_checker.repo),
+                    source="error",
+                    error=f"업데이트 확인 예외 ({type(exc).__name__})",
+                    repo=self.update_checker.repo,
+                )
+
+            def _finish() -> None:
+                self._update_check_in_flight = False
+                if self._quitting:
+                    return
+                self._apply_update_result_ui(res, notify_tray=True, update_status=not silent or res.should_notify)
+                if not silent and not res.should_notify:
+                    cur_tag = format_version_tag(res.current_version)
+                    if res.status == "error":
+                        self._set_status(f"UPDATE — {res.error}")
+                    elif res.is_skipped:
+                        self._set_status(
+                            f"UPDATE — {format_version_tag(res.latest_version)} 버전은 건너뛰기 상태입니다 (현재 {cur_tag})."
+                        )
+                    else:
+                        self._set_status(f"UPDATE — 최신 버전입니다 ({cur_tag}).")
+                if on_complete is not None:
+                    try:
+                        on_complete(res)
+                    except Exception:
+                        pass
+
+            self._schedule_ui(_finish)
+
+        threading.Thread(target=_worker, name="loci-update-check", daemon=True).start()
+        return True
+
+    def _open_update_release_url(self, url: Optional[str] = None) -> bool:
+        target = str(url or "").strip()
+        if not is_safe_github_url(target):
+            target = default_releases_url(self.update_checker.repo)
+        if not is_safe_github_url(target):
+            return False
+        try:
+            webbrowser.open(target, new=2)
+            self._set_status(f"UPDATE — 브라우저에서 {target} 열기 완료")
+            return True
+        except Exception as exc:
+            self._volt_alert("브라우저 열기 실패", str(exc), eyebrow="E R R O R", tone="danger")
+            return False
+
+    def _open_update_modal(self) -> tk.Toplevel:
+        win, body = self._create_volt_dialog(
+            "Method of Loci — GitHub 업데이트 확인",
+            580,
+            490,
+            accent=VoltTheme.PRIMARY,
+        )
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.grab_set()
+
+        hdr = tk.Frame(body, bg=VoltTheme.CANVAS)
+        hdr.pack(fill=tk.X)
+        hdr_left = tk.Frame(hdr, bg=VoltTheme.CANVAS)
+        hdr_left.pack(side=tk.LEFT)
+        tk.Label(
+            hdr_left,
+            text="U P D A T E   C E N T E R",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.PRIMARY,
+            font=self.f_eyebrow,
+        ).pack(anchor="w")
+        tk.Label(
+            hdr_left,
+            text="GitHub 버전 확인 · 릴리스 안내",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.INK_STRONG,
+            font=self.f_section,
+        ).pack(anchor="w", pady=(4, 0))
+
+        state_pill = VoltPill(
+            hdr,
+            text="확인 중...",
+            font=self.f_mono_sm,
+            fg=VoltTheme.MUTE,
+            border=VoltTheme.HAIRLINE,
+            canvas_bg=VoltTheme.CANVAS,
+        )
+        state_pill.pack(side=tk.RIGHT, anchor="n", pady=(6, 0))
+
+        DashedDivider(body).pack(fill=tk.X, pady=(12, 12))
+
+        card = tk.Frame(
+            body,
+            bg=VoltTheme.CANVAS_SOFT,
+            highlightbackground=VoltTheme.HAIRLINE,
+            highlightthickness=1,
+            padx=16,
+            pady=12,
+        )
+        card.pack(fill=tk.X, pady=(0, 12))
+
+        var_cur = tk.StringVar(value=format_version_tag(self.update_checker.current_version))
+        var_latest = tk.StringVar(value="-")
+        var_meta = tk.StringVar(value=f"저장소: github.com/{self.update_checker.repo}")
+
+        row_ver = tk.Frame(card, bg=VoltTheme.CANVAS_SOFT)
+        row_ver.pack(fill=tk.X)
+        col_cur = tk.Frame(row_ver, bg=VoltTheme.CANVAS_SOFT)
+        col_cur.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        tk.Label(col_cur, text="CURRENT LOCAL", bg=VoltTheme.CANVAS_SOFT, fg=VoltTheme.MUTE, font=self.f_eyebrow).pack(
+            anchor="w"
+        )
+        tk.Label(col_cur, textvariable=var_cur, bg=VoltTheme.CANVAS_SOFT, fg=VoltTheme.INK_STRONG, font=self.f_display).pack(
+            anchor="w", pady=(2, 0)
+        )
+
+        col_lat = tk.Frame(row_ver, bg=VoltTheme.CANVAS_SOFT)
+        col_lat.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        tk.Label(col_lat, text="GITHUB LATEST", bg=VoltTheme.CANVAS_SOFT, fg=VoltTheme.MUTE, font=self.f_eyebrow).pack(
+            anchor="w"
+        )
+        lbl_latest = tk.Label(
+            col_lat,
+            textvariable=var_latest,
+            bg=VoltTheme.CANVAS_SOFT,
+            fg=VoltTheme.PRIMARY_SOFT,
+            font=self.f_display,
+        )
+        lbl_latest.pack(anchor="w", pady=(2, 0))
+
+        tk.Label(
+            card,
+            textvariable=var_meta,
+            bg=VoltTheme.CANVAS_SOFT,
+            fg=VoltTheme.MUTE,
+            font=self.f_mono_sm,
+            anchor="w",
+        ).pack(fill=tk.X, pady=(8, 0))
+
+        tk.Label(
+            body,
+            text="R E L E A S E   N O T E S",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.MUTE,
+            font=self.f_eyebrow,
+        ).pack(anchor="w", pady=(0, 6))
+
+        txt_notes = self._make_code_editor(body, height=8, font=self.f_body)
+        txt_notes.configure(state=tk.DISABLED)
+
+        modal_state: Dict[str, Any] = {"result": self._latest_update_result}
+
+        btn_row = tk.Frame(body, bg=VoltTheme.CANVAS)
+        btn_row.pack(fill=tk.X, pady=(12, 0))
+
+        skip_host = tk.Frame(btn_row, bg=VoltTheme.CANVAS)
+        skip_host.pack(side=tk.LEFT)
+
+        def _render_result(res: Optional[UpdateCheckResult]) -> None:
+            if not win.winfo_exists():
+                return
+            modal_state["result"] = res
+            for ch in skip_host.winfo_children():
+                ch.destroy()
+
+            if res is None:
+                state_pill.set_text("조회 중...", fg=VoltTheme.MUTE, border=VoltTheme.HAIRLINE, dot_color="")
+                var_latest.set("확인 중...")
+                lbl_latest.configure(fg=VoltTheme.MUTE)
+                notes_txt = "GitHub 저장소에서 최신 릴리스 정보를 조회하고 있습니다..."
+            else:
+                checked_str = ""
+                if res.checked_at > 0:
+                    try:
+                        checked_str = datetime.fromtimestamp(res.checked_at).strftime("%Y-%m-%d %H:%M:%S")
+                    except Exception:
+                        checked_str = ""
+                src_label = {
+                    "github_release": "GitHub Release",
+                    "github_tags": "GitHub Tag",
+                    "cache": "로컬 캐시",
+                    "error": "오프라인 / 오류",
+                }.get(res.source, res.source or "-")
+                meta_parts = [f"github.com/{res.repo}", f"출처: {src_label}"]
+                if checked_str:
+                    meta_parts.append(f"확인: {checked_str}")
+                var_meta.set(" · ".join(meta_parts))
+
+                if res.status == "error":
+                    state_pill.set_text("확인 실패", fg=VoltTheme.DANGER_TEXT, border=VoltTheme.DANGER_BORDER, dot_color="")
+                    var_latest.set("오류")
+                    lbl_latest.configure(fg=VoltTheme.DANGER_TEXT)
+                    notes_txt = f"{res.error}\n\n네트워크 연결을 확인한 뒤 [지금 다시 확인]을 눌러 재시도하십시오."
+                elif res.is_update_available:
+                    lat_tag = format_version_tag(res.latest_version)
+                    var_latest.set(lat_tag)
+                    if res.is_skipped:
+                        state_pill.set_text("건너뜀", fg=VoltTheme.MUTE, border=VoltTheme.HAIRLINE, dot_color="")
+                        lbl_latest.configure(fg=VoltTheme.BODY)
+                        VoltButton(
+                            skip_host,
+                            text="건너뛰기 해제",
+                            command=_unskip_current,
+                            variant="ghost",
+                            font=self.f_sm_bold,
+                            padx=10,
+                            pady=6,
+                        ).pack(side=tk.LEFT)
+                    else:
+                        state_pill.set_text("업데이트 있음", fg=VoltTheme.WARN, border=VoltTheme.WARN, dot_color=VoltTheme.WARN)
+                        lbl_latest.configure(fg=VoltTheme.WARN)
+                        VoltButton(
+                            skip_host,
+                            text="이 버전 건너뛰기",
+                            command=_skip_current,
+                            variant="ghost",
+                            font=self.f_sm_bold,
+                            padx=10,
+                            pady=6,
+                        ).pack(side=tk.LEFT)
+                    header = f"{res.release_name or lat_tag}"
+                    if res.published_at:
+                        header += f"  ({res.published_at[:10]})"
+                    notes_txt = f"{header}\n\n{res.release_notes or '등록된 릴리스 노트가 없습니다.'}"
+                else:
+                    lat_tag = format_version_tag(res.latest_version or res.current_version)
+                    var_latest.set(lat_tag)
+                    state_pill.set_text("최신 버전", fg=VoltTheme.PRIMARY_SOFT, border=VoltTheme.PRIMARY, dot_color=VoltTheme.PRIMARY)
+                    lbl_latest.configure(fg=VoltTheme.PRIMARY_SOFT)
+                    notes_txt = (
+                        f"현재 설치된 버전({format_version_tag(res.current_version)})이 GitHub 최신 버전과 일치합니다."
+                        + (f"\n\n{res.release_notes}" if res.release_notes else "")
+                    )
+
+            txt_notes.configure(state=tk.NORMAL)
+            txt_notes.delete("1.0", tk.END)
+            txt_notes.insert("1.0", notes_txt)
+            txt_notes.configure(state=tk.DISABLED)
+
+        def _skip_current() -> None:
+            res = modal_state.get("result")
+            if res is None or not res.latest_version:
+                return
+            norm = self.update_checker.skip_version(res.latest_version)
+            res.skipped_version = norm
+            self._apply_update_result_ui(res, notify_tray=False, update_status=False)
+            self._set_status(f"UPDATE — {format_version_tag(norm)} 알림 건너뛰기 설정됨")
+            _render_result(res)
+
+        def _unskip_current() -> None:
+            res = modal_state.get("result")
+            self.update_checker.clear_skipped_version()
+            if res is not None:
+                res.skipped_version = ""
+                self._apply_update_result_ui(res, notify_tray=False, update_status=False)
+                _render_result(res)
+
+        def _trigger_recheck() -> None:
+            state_pill.set_text("조회 중...", fg=VoltTheme.MUTE, border=VoltTheme.HAIRLINE, dot_color="")
+            started = self.check_for_updates_async(force=True, silent=False, on_complete=_render_result)
+            if not started and modal_state.get("result") is not None:
+                _render_result(modal_state.get("result"))
+
+        def _open_github() -> None:
+            res = modal_state.get("result")
+            url = res.release_url if res is not None else default_releases_url(self.update_checker.repo)
+            self._open_update_release_url(url)
+
+        VoltButton(
+            btn_row,
+            text="GitHub 열기",
+            command=_open_github,
+            variant="primary",
+            font=self.f_sm_bold,
+            padx=14,
+            pady=6,
+        ).pack(side=tk.RIGHT)
+        VoltButton(
+            btn_row,
+            text="지금 다시 확인",
+            command=_trigger_recheck,
+            variant="outline",
+            font=self.f_sm_bold,
+            padx=12,
+            pady=6,
+        ).pack(side=tk.RIGHT, padx=(0, 8))
+        VoltButton(
+            btn_row,
+            text="닫기",
+            command=win.destroy,
+            variant="outline",
+            font=self.f_sm_bold,
+            padx=12,
+            pady=6,
+        ).pack(side=tk.RIGHT, padx=(0, 8))
+
+        _render_result(self._latest_update_result)
+        if self._latest_update_result is None:
+            win.after(20, _trigger_recheck)
+        win.focus_force()
+        return win
+
     def _open_system_settings_modal(self) -> tk.Toplevel:
         win, body = self._create_volt_dialog(
             "자동실행 및 저메모리 트레이 설정",
             620,
-            540,
+            600,
             accent=VoltTheme.PRIMARY,
         )
         win.bind("<Escape>", lambda _e: win.destroy())
@@ -4817,6 +5280,7 @@ class PersonaStudioApp:
         var_start_in_tray = tk.BooleanVar(value=self.studio_settings.get("start_in_tray", True))
         var_min_tray = tk.BooleanVar(value=self.studio_settings.get("minimize_to_tray", True))
         var_close_tray = tk.BooleanVar(value=self.studio_settings.get("close_to_tray", True))
+        var_auto_update = tk.BooleanVar(value=self.studio_settings.get("auto_check_updates", True))
 
         # Card 1: Windows Auto-Startup (winreg Run key)
         card_run = tk.Frame(
@@ -4913,6 +5377,13 @@ class PersonaStudioApp:
             variable=var_close_tray,
             font=self.f_sm,
             bg=VoltTheme.CANVAS_SOFT,
+        ).pack(anchor="w", pady=(0, 6))
+        VoltToggle(
+            card_tray,
+            label=f"시작 시 GitHub 최신 버전 자동 확인 및 업데이트 알림 (현재 {format_version_tag(self.update_checker.current_version)})",
+            variable=var_auto_update,
+            font=self.f_sm,
+            bg=VoltTheme.CANVAS_SOFT,
         ).pack(anchor="w", pady=(0, 10))
 
         mem_row = tk.Frame(card_tray, bg=VoltTheme.CANVAS_SOFT)
@@ -4962,8 +5433,17 @@ class PersonaStudioApp:
                     "minimize_to_tray": bool(var_min_tray.get()),
                     "close_to_tray": bool(var_close_tray.get()),
                     "start_in_tray": bool(var_start_in_tray.get()),
+                    "auto_check_updates": bool(var_auto_update.get()),
                 }
             )
+            if bool(var_auto_update.get()) and self._check_updates_enabled:
+                self._schedule_update_check(delay_ms=1000)
+            elif self._update_check_after_id is not None:
+                try:
+                    self.root.after_cancel(self._update_check_after_id)
+                except Exception:
+                    pass
+                self._update_check_after_id = None
             if startup_supported:
                 try:
                     self.startup_manager.set_enabled(
@@ -5042,6 +5522,12 @@ def parse_studio_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespac
         action="store_true",
         help="Disable automatic persistent 127.0.0.1:8765 Local HTTP Hub hosting.",
     )
+    parser.add_argument(
+        "--no-update-check",
+        dest="no_update_check",
+        action="store_true",
+        help="Disable automatic GitHub release/tag update checks on startup.",
+    )
     return parser.parse_args(list(argv) if argv is not None else [])
 
 
@@ -5074,6 +5560,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             enable_tray=IS_WINDOWS and not args.no_tray,
             start_in_tray=bool(args.tray),
             start_local_hub=not bool(args.no_local_hub),
+            check_updates=not bool(args.no_update_check),
         )
         root.mainloop()
         return 0

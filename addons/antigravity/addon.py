@@ -96,6 +96,7 @@ def build_plugin_sidecar_config(
         "env": {
             "PYTHONUTF8": "1",
             "LOCI_ROOT_DIR": str(root),
+            "AGY_CLI_DISABLE_AUTO_UPDATE": "true",
         },
         "restart_policy": "always",
         "display_name": "Persona Stage",

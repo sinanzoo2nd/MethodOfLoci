@@ -37,6 +37,17 @@ class AgyTurnError(TurnExecutionError):
     """Typed error for `agy` CLI turn failures."""
 
 
+def build_agy_subprocess_env() -> Dict[str, str]:
+    """Returns env for non-interactive `agy` calls with background auto-updater disabled.
+
+    Must be the literal string ``"true"`` (numeric ``"1"`` still spawns ``agy --bg-updater``
+    which launches ``agy --version`` without ``CREATE_NO_WINDOW`` and flashes a console window).
+    """
+    env = dict(os.environ)
+    env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    return env
+
+
 def build_agy_model_flags(model: str, effort: str = DEFAULT_COUNCIL_EFFORT) -> List[str]:
     """Builds conflict-free `agy` CLI `--model` / `--effort` flags.
 
@@ -235,6 +246,7 @@ def discover_available_models(
             "errors": "replace",
             "timeout": float(timeout),
             "check": False,
+            "env": build_agy_subprocess_env(),
         }
         if os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -481,6 +493,7 @@ async def _exec_agy_once_async(
     kwargs: Dict[str, Any] = {
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
+        "env": build_agy_subprocess_env(),
     }
     if cwd:
         kwargs["cwd"] = str(cwd)

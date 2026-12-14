@@ -41,7 +41,7 @@
 
 ## v4 범용 멀티 앱 아키텍처 · Local HTTP Hub · PocketRisu 연동
 
-v4.0~v4.1에서 코어 커널과 외부 앱 결합 경계를 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 헌법 기준으로 분리하고, 모든 외부 AI 앱이 단일 로컬 HTTP Hub를 통해 양방향 기억과 실시간 페르소나를 공유할 수 있게 개편했습니다.
+v4.0~v4.2에서 코어 커널과 외부 앱 결합 경계를 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 헌법 기준으로 분리하고, 모든 외부 AI 앱이 단일 로컬 HTTP Hub를 통해 양방향 기억과 실시간 페르소나를 공유할 수 있게 개편했습니다.
 
 - 3계층 단방향 경계와 프로토콜 조합: Layer 1 코어(`loci/*`)와 Layer 2 기능 모듈(`sidecars/loci_stage/`, `adapters/`, `workflows/`)은 `addons/*`를 정적 import하지 않으며, `TurnRunner`와 `StageHostProvider` 프로토콜로만 결합합니다. 이 경계는 AST 기반 자동 계약 테스트(`tests/test_architecture_contracts.py`)로 상시 검증됩니다.
 - 영구 자동 호스팅 Local HTTP Hub v1(`127.0.0.1:8765`): Persona Studio 트레이 앱과 Persona Stage 사이드카 양쪽이 Windows 배타 소켓(`SO_EXCLUSIVEADDRUSE`) 기반 `LocalHubServerManager`로 `127.0.0.1:8765`를 무충돌 점유하며, 소유 프로세스 종료 시 4초 주기로 자동 인수인계합니다. `Host` 루프백 고정 검증, 영구 Bearer 토큰 인증, Chromium·Edge PNA 프리플라이트 CORS 조건부 허용, 라우트 예외 격리를 제공합니다.
@@ -68,7 +68,7 @@ v2.0까지는 플러그인에 `hooks.json`을 생성하지 않는 완전 0-훅 �
 
 - 능력 기반 호스트 UI 적응: 서버가 전달하는 `runtime.host_capabilities`에 따라 텔레메트리·할당량·새 채팅 UI를 동적 표시하거나 숨깁니다. 호스트 환경변수 충돌 방지를 위해 명시적 CLI 인자(`--port`, `--ui-token`) > 호스트 런타임 주입 변수 > 중립 `LOCI_STAGE_*` > 기본값 순으로 해석하며, `/api/health`에서 적용 출처를 진단할 수 있습니다.
 - 1+3 스포트라이트 멀티 라운지 및 원탁·티타임 리모컨: Stage 패널 상단에서 `원탁 회의`와 `티타임 · 일상 수다` 모드 전환, 최대 4명 참여 칩 선택, `1R / 2R / 3R` 라운드 전환을 즉시 제어합니다. 회의가 진행되면 도착 순서 큐(4.5초 홀드)로 현재 발언자를 메인 2.5D 퍼펫 스포트라이트에 띄우고, 하단 고정 높이 3슬롯 미니 도크에 실시간 상태 배지(`생각 중`, `재시도 중`, `시간 초과`, `형식 오류`, `불참`)를 표시합니다. `<dialog>` 바텀 시트로 전체 발언록과 의장 합의안을 열람할 수 있으며, 패널 폭 `600px` 이상에서는 2x2 퍼펫 그리드 전환도 지원합니다.
-- 공식 `agy usage` 5시간 · 주간 이중 할당량 HUD: `addons/antigravity/telemetry.py`의 호스트 프로바이더가 IDE `GetUserStatus`와 공식 `agy usage` CLI의 비동기 백그라운드 SWR을 병합해 `Gemini`와 `Claude / GPT`의 `5h` + `WEEKLY` 이중 게이지와 리셋 카운트다운을 표시합니다. 공식 신호 미연결 시 추측 수치를 숨기는 Fail-Closed 원칙을 유지합니다.
+- 공식 `agy usage` 5시간 · 주간 이중 할당량 HUD: `addons/antigravity/telemetry.py`의 호스트 프로바이더가 IDE `GetUserStatus`와 공식 `agy usage` CLI의 비동기 백그라운드 SWR을 병합해 `Gemini`와 `Claude / GPT`의 `5h` + `WEEKLY` 이중 게이지와 리셋 카운트다운을 표시합니다. 모든 비대화형 `agy` 서브프로세스와 사이드카에 `AGY_CLI_DISABLE_AUTO_UPDATE=true`를 주입해 Windows에서 15분마다 백그라운드 업데이터 콘솔 창이 순간 깜빡이는 문제를 차단하며, 공식 신호 미연결 시 추측 수치를 숨기는 Fail-Closed 원칙을 유지합니다.
 - 4단계 시각 자산 자동 선택: `Live2D (.model3.json)` -> `2.5D 퍼펫 (puppet/puppet.json)` -> `감정 스테이지 (stage/<state>.*)` -> `포트레이트 아바타 (avatar.*)` 순으로 자동 렌더링합니다. 원탁 진행 중에는 4인 LRU 이미지 비트맵 풀과 Live2D 수동 핀 격리 및 `webglcontextlost` 보호로 메모리와 WebGL 컨텍스트를 안정적으로 유지합니다.
 - 2.5D 스프링 물리 퍼펫 엔진 및 터치 인터랙션: 커서 시선 추적, 자연 깜빡임, 호흡·2.5D 깊이 시차, 트윈테일·머리카락 스프링 진자 물리, `Ctrl/Meta` 휠 확대 및 드래그 카메라 이동을 지원합니다. 머리 쓰다듬기, 머리카락 당기기, 볼 찌르기, 몸통 터치에 따라 표정·포즈·캔버스 이펙트(`gloom`, `sweat`, `anger`, `sparkle`)가 즉각 반응합니다.
 - 코어 주도 실시간 대화 감정 · 포즈 연동: `loci/mood.py`, 7번째 MCP 도구 `loci_mood`, HTTP Hub `/api/v1/mood`, CLI `mood`로 11종 정규 감정과 캐릭터별 커스텀 표정·포즈를 실시간 스트리밍하며 TTL 만료 시 기본 상태로 복귀합니다. `ETag` `304 Not Modified` 폴링으로 유휴 CPU 소모를 억제합니다.
@@ -101,7 +101,7 @@ MethodOfLoci\
 - 페르소나 완전 격리 + 공용 라운지: `shared`와 `persona:<id>`를 DB 쿼리 및 단건 조회 레벨에서 엄격히 격리하며, `wing="lounge"`로 크로스 페르소나 공용 채팅방을 지원합니다.
 - 앱 중립 코어 + `addons/` 플러그인 구조: 코어(`loci/`)와 UI(`adapters/persona_studio.py`)에는 특정 외부 앱 로직이 하드코딩되어 있지 않습니다. `addons/<id>/addon.py`를 추가하거나 제거하는 것만으로 Persona Studio의 설정 모달, 동기화 토글, 앱별 프롬프트 탭, 가져오기/핫스왑 UI와 CLI 명령어가 자동 반영됩니다.
 - 무재기동 단일 슬롯 핫스왑과 양방향 동기화: 공식 `addons/antigravity` 애드온은 하나의 활성 플러그인 슬롯에 `rules/AGENTS.md`, `assets/logo.png`, `hooks.json`, `skills/persona-council/SKILL.md`, `sidecars/loci-stage/`를 원자적으로 유지하며, MCP 서버는 `mtime` 감지로 기본 페르소나를 즉시 전환합니다. Persona Stage나 CLI에서 페르소나를 바꿔도 Persona Studio가 외부 변경을 감지해 미저장 편집을 보호하며 자동 동기화합니다.
-- Persona Studio 원탁 모델 카탈로그 · 독립 Hub/격리함 · 기억 진단 · 저메모리 트레이: 페르소나 편집 화면에서 `TurnRunner` 동적 모델 카탈로그 비동기 조회와 사고 수준 매핑을 지원하고, `04 비주얼 · 스테이지` 탭에서 Live2D·2.5D 퍼펫·실시간 감정 상태를 관리합니다. 하단 `Hub · 격리함` 모달에서 8765 로컬 허브 상태·원클릭 토큰 복사·OOC 격리함 승인/폐기를 독립 제어하며, `기억 진단` 모달(Memory Doctor)과 Windows 자동실행(`winreg`) · 순수 Win32 저메모리 트레이(`--tray`, 8765 허브 자동 호스팅)를 제공합니다.
+- Persona Studio 원탁 모델 카탈로그 · 독립 Hub/격리함 · GitHub 업데이트 알림 · 기억 진단 · 저메모리 트레이: 페르소나 편집 화면에서 `TurnRunner` 동적 모델 카탈로그 비동기 조회와 사고 수준 매핑을 지원하고, `04 비주얼 · 스테이지` 탭에서 Live2D·2.5D 퍼펫·실시간 감정 상태를 관리합니다. 상단 버전 칩(`adapters/studio_updater.py`)에서 GitHub 릴리스·태그 기준 최신 버전을 6시간 캐시·`ETag 304`로 비동기 확인해 업데이트 배지, 트레이 1회 풍선 알림, 릴리스 노트 모달, 버전 건너뛰기 및 `--no-update-check` 옵션을 제공합니다. 하단 `Hub · 격리함` 모달에서 8765 로컬 허브 상태·원클릭 토큰 복사·OOC 격리함 승인/폐기를 독립 제어하며, `기억 진단` 모달(Memory Doctor)과 Windows 자동실행(`winreg`) · 순수 Win32 저메모리 트레이(`--tray`, 8765 허브 자동 호스팅)를 제공합니다.
 
 ## 사전 요구사항
 
@@ -226,6 +226,7 @@ echo {} | py -3 addons/antigravity/persona_switch_hook.py --personas-dir persona
 
 ## 최근 업데이트 내역
 
+- v4.2 Windows 15분 주기 `agy` 콘솔 깜빡임 근본 차단 및 Persona Studio GitHub 업데이트 알림: 야간 WinEventHook 실측으로 15분마다 터미널 창이 포커스를 빼앗으며 깜빡이던 원인이 `agy.EXE usage` 내부의 `--bg-updater` → `agy.EXE --version` 콘솔 스폰임을 특정하고, `addons/antigravity/telemetry.py`, `runner.py`, `addon.py` 사이드카 설정 전 경로에 공식 환경변수 `AGY_CLI_DISABLE_AUTO_UPDATE=true`를 강제 주입해 원천 차단했습니다. 함께 `loci/__init__.py`에 `__version__ = "4.2.0"` SSOT와 무의존성 `adapters/studio_updater.py`를 추가해 Persona Studio 상단 버전 칩, GitHub 릴리스·태그 자동 폴백 확인(`ETag 304` · 6시간 캐시 · Fail-Quiet), 트레이 풍선 알림, 다크 업데이트 모달, 이 버전 건너뛰기 및 자동 확인 설정 토글을 통합하고 총 87개 단위 테스트를 전량 통과했습니다.
 - v4.1 범용 아키텍처 헌법 완전 정렬 및 Persona Studio 독립 Hub · 격리함 UI: `adapters/mcp_server.py`에 4단 `source_app` 세션 바인딩과 제네릭 SDK 필터를 도입하고 Layer 1 기본값을 `'unknown'`으로 중립화했습니다. `sidecars/loci_stage/server.py`와 웹 UI에서 Antigravity 환경변수·슬롯 결합을 애드온으로 이전해 `runtime.host_capabilities` 기반 동적 렌더링과 B안 절충형 환경변수 우선순위(`CLI > 호스트 주입 > LOCI_STAGE_* > 기본값`)를 구축했습니다. 원탁 오케스트레이터의 `agy CLI` 프롬프트 하드코딩을 제거하고 `session_ids` 이중 키 및 백엔드별 `model_catalog_cache/<runner_id>.json` 분리를 적용했으며, `adapters/studio_hub_presenter.py` 기반 Persona Studio 독립 `Hub · 격리함` 모달(오프라인 DB 직접 관리, 중복 클릭 락, 45초 클립보드 자동 정리)과 라쳇 기반 AST 경계 테스트를 완성했습니다.
 - v4.0.1 안정화 및 PocketRisu v2.1.0 번들 단일화: `loci/sync_ledger.py`의 커밋·격리 경로를 `PalaceStorage._write_lock`으로 원자화하고, Chromium·Edge Private Network Access 프리플라이트 CORS 조건부 허용과 포켓리스 오프라인 재접속 3턴 룩백 복구 및 채팅 직렬 실행 큐를 추가했습니다.
 - v4.0 범용 멀티 앱 아키텍처, Local HTTP Hub v1, PocketRisu v2 통합 애드온 및 티타임 · 일상 수다: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 헌법과 `loci/contracts.py` 프로토콜(`TurnRunner`, `StageHostProvider`), SQLite WAL 동시성 직렬화, `127.0.0.1:8765` 배타 소켓 자동 호스팅 허브, `sync_ledger` + `ooc_quarantine` 양방향 멱등 파이프라인, PocketRisu 통합 플러그인·모듈(`addons/risuai/`), 그리고 저지연 순차 릴레이 `티타임 · 일상 수다`(`mode="casual"`)를 구축했습니다.
