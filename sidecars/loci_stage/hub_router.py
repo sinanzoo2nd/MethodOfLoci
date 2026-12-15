@@ -444,6 +444,7 @@ class HubRouter:
                 room = body.get("room")
                 scope_mode = str(body.get("scope_mode") or "default").strip() or "default"
                 limit_val = max(1, min(30, int(body.get("limit") or 6)))
+                explain_flag = bool(body.get("explain", False))
                 with self._open_palace() as palace:
                     rows = palace.recall(
                         query=query_text,
@@ -452,6 +453,7 @@ class HubRouter:
                         wing=str(wing) if wing else None,
                         room=str(room) if room else None,
                         limit=limit_val,
+                        explain=explain_flag,
                     )
                 annotated = _annotate_recall_origins(rows)
                 return 200, {"ok": True, "count": len(annotated), "results": annotated}, extra_headers

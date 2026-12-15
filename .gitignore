@@ -3,6 +3,7 @@ data/*.db
 data/*.db-wal
 data/*.db-shm
 data/*.db-journal
+data/backups/
 data/persona_mood.json
 data/persona_mood.json.lock
 data/council_state.json

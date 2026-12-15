@@ -2,17 +2,35 @@
 
 from __future__ import annotations
 
+import difflib
 import re
+import sqlite3
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .registry import DEFAULT_PERSONAS_DIR, DEFAULT_PERSONAS_PATH, PersonaRegistry, PersonaStore
-from .search import hybrid_search, trim_text
-from .storage import DEFAULT_DB_PATH, PalaceStorage, compress_text, decompress_text, now_iso
+from .search import (
+    compute_drawer_vitality,
+    evaluate_decay_protection,
+    hybrid_search,
+    resolve_now_timestamp,
+    trim_text,
+)
+from .storage import (
+    DEFAULT_BACKUP_KEEP,
+    DEFAULT_DB_PATH,
+    PalaceStorage,
+    backup_sqlite_db,
+    check_fts5_integrity,
+    compress_text,
+    decompress_text,
+    now_iso,
+)
 
 VALID_HALLS = {"fact", "preference", "decision", "episode", "chat", "emotion", "rule"}
 NON_DEDUPE_HALLS = {"chat", "episode", "emotion"}
 DEFAULT_SOURCE_APP = "unknown"
+DEDUPE_MAJOR_CHANGE_RATIO_THRESHOLD = 0.55
 
 
 def _normalize_tags(tags: Any) -> str:
@@ -140,7 +158,7 @@ class MemoryPalace:
             if dedupe and resolved_hall not in NON_DEDUPE_HALLS:
                 existing = conn.execute(
                     """
-                    SELECT id, importance, pinned FROM drawers
+                    SELECT id, importance, pinned, body_compressed FROM drawers
                     WHERE scope = ? AND wing = ? AND room = ? AND title = ? AND status = 'active'
                     LIMIT 1
                     """,
@@ -148,6 +166,15 @@ class MemoryPalace:
                 ).fetchone()
                 if existing:
                     row_id = int(existing["id"])
+                    prev_body = decompress_text(existing["body_compressed"]).strip()
+                    warning_code: Optional[str] = None
+                    similarity: Optional[float] = None
+                    if prev_body and clean_body and prev_body != clean_body:
+                        similarity = round(
+                            difflib.SequenceMatcher(None, prev_body, clean_body).ratio(), 3
+                        )
+                        if similarity < DEDUPE_MAJOR_CHANGE_RATIO_THRESHOLD:
+                            warning_code = "dedupe_major_body_change"
                     conn.execute(
                         """
                         UPDATE drawers
@@ -176,7 +203,7 @@ class MemoryPalace:
                         wing=resolved_wing,
                         room=resolved_room,
                     )
-                    return {
+                    res_payload: Dict[str, Any] = {
                         "id": row_id,
                         "action": "updated",
                         "scope": resolved_scope,
@@ -184,6 +211,10 @@ class MemoryPalace:
                         "room": resolved_room,
                         "title": clean_title,
                     }
+                    if warning_code:
+                        res_payload["warning"] = warning_code
+                        res_payload["similarity"] = similarity
+                    return res_payload
 
             cur = conn.execute(
                 """
@@ -271,27 +302,36 @@ class MemoryPalace:
         author: Optional[str] = None,
         source_app: Optional[str] = None,
         allow_cross_scope: bool = False,
+        _before_write_hook: Optional[Callable[[], None]] = None,
     ) -> Dict[str, Any]:
         allowed = self.registry.allowed_scopes(persona, "default")
-        old_row = self.storage.conn.execute(
-            "SELECT * FROM drawers WHERE id = ?",
-            (int(old_id),),
-        ).fetchone()
-        if not old_row:
-            raise ValueError(f"Drawer #{old_id} not found")
-        if not allow_cross_scope and old_row["scope"] not in allowed:
-            raise PermissionError(f"Access denied for drawer #{old_id} in scope {old_row['scope']}")
-
-        resolved_title = (title or "").strip() or old_row["title"]
         resolved_body = str(body or "").strip()
-        resolved_tags = _normalize_tags(tags) if tags is not None else old_row["tags"]
-        imp = max(1, min(5, int(importance))) if importance is not None else int(old_row["importance"])
-        pin = (1 if pinned else 0) if pinned is not None else int(old_row["pinned"])
-        resolved_author = author or old_row["author"]
         blob, raw_bytes = compress_text(resolved_body)
-        ts = now_iso()
+
+        if _before_write_hook is not None:
+            _before_write_hook()
 
         with self.storage.write_tx() as conn:
+            old_row = conn.execute(
+                "SELECT * FROM drawers WHERE id = ?",
+                (int(old_id),),
+            ).fetchone()
+            if not old_row:
+                raise ValueError(f"Drawer #{old_id} not found")
+            if not allow_cross_scope and old_row["scope"] not in allowed:
+                raise PermissionError(f"Access denied for drawer #{old_id} in scope {old_row['scope']}")
+            if old_row["status"] != "active":
+                raise ValueError(
+                    f"Drawer #{old_id} is already {old_row['status']} (superseded_by={old_row['superseded_by']})"
+                )
+
+            resolved_title = (title or "").strip() or old_row["title"]
+            resolved_tags = _normalize_tags(tags) if tags is not None else old_row["tags"]
+            imp = max(1, min(5, int(importance))) if importance is not None else int(old_row["importance"])
+            pin = (1 if pinned else 0) if pinned is not None else int(old_row["pinned"])
+            resolved_author = author or old_row["author"]
+            ts = now_iso()
+
             cur = conn.execute(
                 """
                 INSERT INTO drawers(
@@ -326,23 +366,31 @@ class MemoryPalace:
                 wing=old_row["wing"],
                 room=old_row["room"],
             )
-            conn.execute(
-                "UPDATE drawers SET status = 'superseded', superseded_by = ?, pinned = 0, updated_at = ? WHERE id = ?",
+            upd = conn.execute(
+                """
+                UPDATE drawers
+                SET status = 'superseded', superseded_by = ?, pinned = 0, updated_at = ?
+                WHERE id = ? AND status = 'active'
+                """,
                 (new_id, ts, int(old_row["id"])),
             )
+            if upd.rowcount != 1:
+                raise ValueError(
+                    f"Drawer #{old_id} state changed concurrently; supersede aborted"
+                )
             conn.execute(
                 "INSERT INTO relations(from_id, to_id, rel_type, created_at) VALUES (?, ?, 'supersedes', ?)",
                 (new_id, int(old_row["id"]), ts),
             )
 
-        return {
-            "old_id": int(old_row["id"]),
-            "new_id": new_id,
-            "scope": old_row["scope"],
-            "wing": old_row["wing"],
-            "room": old_row["room"],
-            "title": resolved_title,
-        }
+            return {
+                "old_id": int(old_row["id"]),
+                "new_id": new_id,
+                "scope": old_row["scope"],
+                "wing": old_row["wing"],
+                "room": old_row["room"],
+                "title": resolved_title,
+            }
 
     def archive(
         self,
@@ -353,17 +401,17 @@ class MemoryPalace:
         allow_cross_scope: bool = False,
     ) -> Dict[str, Any]:
         allowed = self.registry.allowed_scopes(persona, "default")
-        row = self.storage.conn.execute(
-            "SELECT id, scope FROM drawers WHERE id = ?",
-            (int(drawer_id),),
-        ).fetchone()
-        if not row:
-            return {"ok": False, "error": f"Drawer #{drawer_id} not found"}
-        if not allow_cross_scope and row["scope"] not in allowed:
-            return {"ok": False, "error": f"Access denied for drawer #{drawer_id}"}
-
-        rid = int(row["id"])
         with self.storage.write_tx() as conn:
+            row = conn.execute(
+                "SELECT id, scope FROM drawers WHERE id = ?",
+                (int(drawer_id),),
+            ).fetchone()
+            if not row:
+                return {"ok": False, "error": f"Drawer #{drawer_id} not found"}
+            if not allow_cross_scope and row["scope"] not in allowed:
+                return {"ok": False, "error": f"Access denied for drawer #{drawer_id}"}
+
+            rid = int(row["id"])
             if hard_delete:
                 self.storage.delete_fts(rid)
                 conn.execute("DELETE FROM drawers WHERE id = ?", (rid,))
@@ -373,6 +421,128 @@ class MemoryPalace:
                 (now_iso(), rid),
             )
             return {"ok": True, "id": rid, "action": "archived"}
+
+    def unarchive(
+        self,
+        drawer_id: int,
+        *,
+        persona: Optional[str] = None,
+        allow_cross_scope: bool = False,
+    ) -> Dict[str, Any]:
+        """Restores an archived drawer back to active status and refreshes FTS5 index."""
+        allowed = self.registry.allowed_scopes(persona, "default")
+        with self.storage.write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM drawers WHERE id = ?",
+                (int(drawer_id),),
+            ).fetchone()
+            if not row:
+                return {"ok": False, "error": f"Drawer #{drawer_id} not found"}
+            if not allow_cross_scope and row["scope"] not in allowed:
+                return {"ok": False, "error": f"Access denied for drawer #{drawer_id}"}
+            if row["status"] != "archived":
+                return {"ok": False, "error": f"Drawer #{drawer_id} is not archived (status={row['status']})"}
+
+            rid = int(row["id"])
+            ts = now_iso()
+            conn.execute(
+                "UPDATE drawers SET status = 'active', updated_at = ? WHERE id = ?",
+                (ts, rid),
+            )
+            self.storage.sync_fts(
+                rid,
+                title=str(row["title"]),
+                body_text=decompress_text(row["body_compressed"]),
+                tags=str(row["tags"] or ""),
+                wing=str(row["wing"]),
+                room=str(row["room"]),
+            )
+            return {"ok": True, "id": rid, "action": "unarchived", "updated_at": ts}
+
+    def update_drawer(
+        self,
+        drawer_id: int,
+        *,
+        persona: Optional[str] = None,
+        title: Optional[str] = None,
+        body: Optional[str] = None,
+        tags: Any = None,
+        importance: Optional[int] = None,
+        pinned: Optional[bool] = None,
+        wing: Optional[str] = None,
+        room: Optional[str] = None,
+        hall: Optional[str] = None,
+        allow_cross_scope: bool = False,
+    ) -> Dict[str, Any]:
+        """Atomically edits drawer metadata/body in place and syncs FTS5."""
+        allowed = self.registry.allowed_scopes(persona, "default")
+        with self.storage.write_tx() as conn:
+            row = conn.execute(
+                "SELECT * FROM drawers WHERE id = ?",
+                (int(drawer_id),),
+            ).fetchone()
+            if not row:
+                raise ValueError(f"Drawer #{drawer_id} not found")
+            if not allow_cross_scope and row["scope"] not in allowed:
+                raise PermissionError(f"Access denied for drawer #{drawer_id} in scope {row['scope']}")
+
+            new_title = str(title).strip() if title is not None else str(row["title"])
+            if not new_title:
+                raise ValueError("title cannot be empty")
+            new_body = str(body).strip() if body is not None else decompress_text(row["body_compressed"])
+            new_tags = _normalize_tags(tags) if tags is not None else str(row["tags"] or "")
+            new_imp = max(1, min(5, int(importance))) if importance is not None else int(row["importance"])
+            new_pin = (1 if pinned else 0) if pinned is not None else int(row["pinned"])
+            new_wing = str(wing).strip() if wing is not None and str(wing).strip() else str(row["wing"])
+            new_room = str(room).strip() if room is not None and str(room).strip() else str(row["room"])
+            new_hall = str(hall).strip() if hall is not None and str(hall).strip() in VALID_HALLS else str(row["hall"])
+            blob, raw_bytes = compress_text(new_body)
+            ts = now_iso()
+            rid = int(row["id"])
+
+            conn.execute(
+                """
+                UPDATE drawers
+                SET wing = ?, room = ?, hall = ?, title = ?, body_compressed = ?,
+                    body_bytes = ?, tags = ?, importance = ?, pinned = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    new_wing,
+                    new_room,
+                    new_hall,
+                    new_title,
+                    blob,
+                    raw_bytes,
+                    new_tags,
+                    new_imp,
+                    new_pin,
+                    ts,
+                    rid,
+                ),
+            )
+            self.storage.sync_fts(
+                rid,
+                title=new_title,
+                body_text=new_body,
+                tags=new_tags,
+                wing=new_wing,
+                room=new_room,
+            )
+            return {
+                "ok": True,
+                "id": rid,
+                "scope": row["scope"],
+                "wing": new_wing,
+                "room": new_room,
+                "hall": new_hall,
+                "title": new_title,
+                "tags": new_tags,
+                "importance": new_imp,
+                "pinned": bool(new_pin),
+                "status": row["status"],
+                "updated_at": ts,
+            }
 
     # ------------------------------------------------------------------
     # L0 + L1 Wakeup & L1.5 Map
@@ -641,13 +811,22 @@ class MemoryPalace:
         include_body: bool = False,
         max_body_chars: int = 240,
         include_superseded: bool = False,
+        include_archived: bool = False,
+        explain: bool = False,
+        now: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
         scopes = self.registry.allowed_scopes(persona, scope_mode)
         placeholders = ",".join("?" for _ in scopes)
         where = [f"scope IN ({placeholders})"]
         params: List[Any] = list(scopes)
-        if not include_superseded:
-            where.append("status = 'active'")
+        allowed_statuses = ["active"]
+        if include_superseded:
+            allowed_statuses.append("superseded")
+        if include_archived:
+            allowed_statuses.append("archived")
+        status_ph = ",".join("?" for _ in allowed_statuses)
+        where.append(f"status IN ({status_ph})")
+        params.extend(allowed_statuses)
         if wing:
             where.append("wing = ?")
             params.append(str(wing).strip())
@@ -660,7 +839,7 @@ class MemoryPalace:
             f"""
             SELECT id, scope, wing, room, hall, author, source_app, title,
                    body_compressed, tags, importance, pinned, status, superseded_by,
-                   created_at, updated_at
+                   created_at, updated_at, last_accessed_at, access_count
             FROM drawers
             WHERE {' AND '.join(where)}
             ORDER BY pinned DESC, importance DESC, updated_at DESC, id DESC
@@ -669,6 +848,7 @@ class MemoryPalace:
             params,
         ).fetchall()
 
+        now_ts = resolve_now_timestamp(now) if explain else 0.0
         results: List[Dict[str, Any]] = []
         for r in rows:
             item: Dict[str, Any] = {
@@ -686,9 +866,34 @@ class MemoryPalace:
                 "status": r["status"],
                 "superseded_by": r["superseded_by"],
                 "updated_at": r["updated_at"],
+                "access_count": int(r["access_count"] or 0),
+                "last_accessed_at": r["last_accessed_at"],
             }
             if include_body:
                 item["body"] = trim_text(decompress_text(r["body_compressed"]), max_body_chars)
+            if explain:
+                vit = compute_drawer_vitality(r, now=now_ts)
+                item["explain"] = {
+                    "match_source": "room_list",
+                    "matched_tokens": [],
+                    "text_score": 0.0,
+                    "importance_bonus": round(int(r["importance"] or 3) * 0.35, 3),
+                    "vitality_bonus": round(float(vit["vitality"]), 3),
+                    "pin_bonus": 0.8 if r["pinned"] else 0.0,
+                    "total_score": round(
+                        int(r["importance"] or 3) * 0.35
+                        + float(vit["vitality"])
+                        + (0.8 if r["pinned"] else 0.0),
+                        3,
+                    ),
+                    "age_days": vit["age_days"],
+                    "access_count": vit["access_count"],
+                    "half_life_days": vit["half_life_days"],
+                    "vitality": vit["vitality"],
+                    "protected": vit["protected"],
+                    "protection_reason": vit["protection_reason"],
+                    "superseded": str(r["status"]) == "superseded",
+                }
             results.append(item)
         return results
 
@@ -704,6 +909,9 @@ class MemoryPalace:
         limit: int = 5,
         max_body_chars: int = 280,
         include_superseded: bool = False,
+        include_archived: bool = False,
+        explain: bool = False,
+        now: Optional[Any] = None,
     ) -> List[Dict[str, Any]]:
         q = str(query or "").strip()
         if not q:
@@ -716,6 +924,9 @@ class MemoryPalace:
                 include_body=True,
                 max_body_chars=max_body_chars,
                 include_superseded=include_superseded,
+                include_archived=include_archived,
+                explain=explain,
+                now=now,
             )
         scopes = self.registry.allowed_scopes(persona, scope_mode)
         return hybrid_search(
@@ -728,7 +939,99 @@ class MemoryPalace:
             limit=limit,
             max_body_chars=max_body_chars,
             include_superseded=include_superseded,
+            explain=explain,
+            now=now,
         )
+
+    def preview_decay(
+        self,
+        *,
+        persona: Optional[str] = None,
+        scope_mode: str = "default",
+        stale_days: float = 90.0,
+        max_vitality: float = 0.35,
+        max_importance: int = 3,
+        limit: int = 50,
+        now: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Read-only preview of low-vitality archiving candidates (never mutates DB)."""
+        pid = self.registry.resolve_persona_id(persona)
+        scopes = self.registry.allowed_scopes(pid, scope_mode)
+        placeholders = ",".join("?" for _ in scopes)
+        rows = self.storage.conn.execute(
+            f"""
+            SELECT id, scope, wing, room, hall, author, title, tags,
+                   importance, pinned, status, created_at, updated_at,
+                   last_accessed_at, access_count
+            FROM drawers
+            WHERE scope IN ({placeholders})
+              AND status = 'active'
+              AND wing != 'lounge'
+            ORDER BY updated_at ASC, id ASC
+            """,
+            scopes,
+        ).fetchall()
+
+        now_ts = resolve_now_timestamp(now)
+        min_days = max(0.0, float(stale_days))
+        vit_cap = max(0.0, min(1.0, float(max_vitality)))
+        imp_cap = max(1, min(5, int(max_importance)))
+        max_items = max(1, min(200, int(limit or 50)))
+
+        protected_count = 0
+        high_importance_skipped = 0
+        candidates: List[Dict[str, Any]] = []
+
+        for r in rows:
+            vit = compute_drawer_vitality(r, now=now_ts)
+            if vit["protected"]:
+                protected_count += 1
+                continue
+            if int(r["importance"] or 3) > imp_cap:
+                high_importance_skipped += 1
+                continue
+            if vit["age_days"] >= min_days and vit["vitality"] <= vit_cap:
+                candidates.append(
+                    {
+                        "id": int(r["id"]),
+                        "scope": r["scope"],
+                        "wing": r["wing"],
+                        "room": r["room"],
+                        "hall": r["hall"],
+                        "title": r["title"],
+                        "tags": r["tags"],
+                        "importance": int(r["importance"]),
+                        "age_days": vit["age_days"],
+                        "access_count": vit["access_count"],
+                        "half_life_days": vit["half_life_days"],
+                        "vitality": vit["vitality"],
+                        "updated_at": r["updated_at"],
+                        "last_accessed_at": r["last_accessed_at"],
+                        "reason": (
+                            f"age={vit['age_days']}d >= {min_days:g}d, "
+                            f"vitality={vit['vitality']:.3f} <= {vit_cap:.2f}, "
+                            f"imp={int(r['importance'])} <= {imp_cap}"
+                        ),
+                    }
+                )
+
+        candidates.sort(key=lambda item: (item["vitality"], -item["age_days"], item["id"]))
+        return {
+            "read_only_preview": True,
+            "persona": pid,
+            "scopes": list(scopes),
+            "l0_identities_protected": True,
+            "scanned_active_count": len(rows),
+            "protected_count": protected_count,
+            "high_importance_skipped": high_importance_skipped,
+            "candidate_count": len(candidates),
+            "thresholds": {
+                "stale_days": min_days,
+                "max_vitality": vit_cap,
+                "max_importance": imp_cap,
+            },
+            "candidates": candidates[:max_items],
+        }
 
     def get_drawer(
         self,
@@ -780,6 +1083,22 @@ class MemoryPalace:
     def compact(self) -> Dict[str, Any]:
         return self.storage.compact()
 
+    def backup(
+        self,
+        backup_dir: Optional[Path | str] = None,
+        *,
+        label: str = "manual",
+        keep: int = DEFAULT_BACKUP_KEEP,
+        verify: bool = True,
+    ) -> Dict[str, Any]:
+        return backup_sqlite_db(
+            self.storage.db_path,
+            backup_dir=backup_dir,
+            label=label,
+            keep=keep,
+            verify=verify,
+        )
+
     # ------------------------------------------------------------------
     # Read-Only Health Diagnostics (Scaling & Hygiene Audit)
     # ------------------------------------------------------------------
@@ -802,7 +1121,7 @@ class MemoryPalace:
 
         findings: List[Dict[str, Any]] = []
 
-        # 1. SQLite structural integrity & freelist fragmentation
+        # 1. SQLite structural integrity, FTS5 integrity, version compatibility & freelist
         qc_rows = conn.execute("PRAGMA quick_check").fetchall()
         qc_values = [str(r[0]) for r in qc_rows] if qc_rows else ["unknown"]
         integrity_ok = qc_values == ["ok"]
@@ -813,6 +1132,55 @@ class MemoryPalace:
                     "code": "sqlite_integrity",
                     "message": f"SQLite quick_check failed: {', '.join(qc_values[:3])}",
                     "hint": "DB 파일을 백업한 뒤 복구 또는 재생성을 진행하십시오.",
+                }
+            )
+
+        fts_ok, fts_detail = check_fts5_integrity(conn)
+        if not fts_ok:
+            findings.append(
+                {
+                    "level": "critical",
+                    "code": "fts5_integrity",
+                    "message": f"FTS5 integrity check failed: {fts_detail}",
+                    "hint": "백업 스냅샷을 확인한 뒤 FTS5 역색인 재구축 또는 복원을 진행하십시오.",
+                }
+            )
+
+        sqlite_caps = self.storage.inspect_sqlite_capabilities()
+        if not sqlite_caps["contentless_compat_ok"]:
+            findings.append(
+                {
+                    "level": "critical",
+                    "code": "sqlite_contentless_compat",
+                    "message": (
+                        f"현재 SQLite {sqlite_caps['sqlite_version']}은 3.43 미만이지만 "
+                        "DB의 drawers_fts가 contentless_delete=1 옵션을 사용 중입니다."
+                    ),
+                    "hint": "Python/SQLite를 3.43 이상으로 업그레이드하거나 백업에서 호환 모드로 재생성하십시오.",
+                }
+            )
+        if not sqlite_caps["trigram_compat_ok"]:
+            findings.append(
+                {
+                    "level": "critical",
+                    "code": "sqlite_trigram_compat",
+                    "message": (
+                        f"현재 SQLite {sqlite_caps['sqlite_version']}은 3.34 미만이지만 "
+                        "DB의 drawers_fts가 trigram 토크나이저를 사용 중입니다."
+                    ),
+                    "hint": "SQLite 3.34 이상 환경에서 열거나 unicode61 호환 DB로 재생성하십시오.",
+                }
+            )
+        if sqlite_caps["read_only"]:
+            findings.append(
+                {
+                    "level": "warn",
+                    "code": "schema_downgrade_guard",
+                    "message": (
+                        f"DB schema_version={sqlite_caps['db_schema_version']}이 "
+                        f"코드 지원 버전({sqlite_caps['code_schema_version']})보다 높아 읽기 전용 보호가 활성화되었습니다."
+                    ),
+                    "hint": "Method of Loci 실행 프로세스를 최신 버전으로 일괄 재시작하십시오.",
                 }
             )
 
@@ -1023,6 +1391,8 @@ class MemoryPalace:
             "persona": pid,
             "scopes": list(scopes),
             "sqlite_integrity": "ok" if integrity_ok else ", ".join(qc_values),
+            "fts_integrity": "ok" if fts_ok else fts_detail,
+            "sqlite_capabilities": sqlite_caps,
             "counts": {
                 "total_global": total_drawers,
                 "active_global": active_global,

@@ -18,6 +18,7 @@ from loci import (
     CasualSessionStore,
     CouncilStateStore,
     DEFAULT_ADDONS_DIR,
+    DEFAULT_BACKUP_KEEP,
     DEFAULT_CASUAL_TIMEOUT_SEC,
     DEFAULT_DB_PATH,
     DEFAULT_PERSONAS_DIR,
@@ -28,11 +29,13 @@ from loci import (
     PersonaVisualStore,
     RemoteGatewayStore,
     apply_casual_efforts,
+    backup_sqlite_db,
     discover_available_models,
     load_cached_model_catalog,
     normalize_council_mode,
     resolve_chair_id,
     resolve_council_participants,
+    restore_sqlite_db,
     run_casual_async,
     run_council_async,
 )
@@ -70,6 +73,16 @@ def _format_drawers_compact(rows: List[dict]) -> str:
         lines.append(header)
         if r.get("body"):
             lines.append(f"  {r['body']}")
+        ex = r.get("explain")
+        if isinstance(ex, dict):
+            toks = ",".join(ex.get("matched_tokens") or []) or "-"
+            prot = f" protected={ex['protection_reason']}" if ex.get("protected") else ""
+            lines.append(
+                f"  [why] src={ex.get('match_source')} tokens=[{toks}] "
+                f"text={ex.get('text_score')} imp={ex.get('importance_bonus')} "
+                f"vit={ex.get('vitality_bonus')} (age={ex.get('age_days')}d, hits={ex.get('access_count')}) "
+                f"pin={ex.get('pin_bonus')} total={ex.get('total_score')}{prot}"
+            )
     return "\n".join(lines)
 
 
@@ -83,7 +96,7 @@ def _format_doctor_report(rep: dict) -> str:
 
     lines = [
         f"[LOCI DOCTOR | {rep['grade']} | persona={rep['persona']}]",
-        f"  SQLite integrity : {rep['sqlite_integrity']}",
+        f"  SQLite integrity : {rep['sqlite_integrity']} · FTS5: {rep.get('fts_integrity', 'ok')}",
         f"  Drawers          : active={c['active_scoped']} (global active={c['active_global']}, superseded={c['superseded_global']}, archived={c['archived_global']})",
         f"  L1 anchors       : pinned={a['pinned_count']}/{a['max_pinned']} · high_imp={a['high_importance_count']}/{a['max_highlights']} (overflow={a['overflow_count']})",
         f"  Wakeup budget    : {w['raw_chars']}/{w['max_chars']} chars ({w['usage_pct']}%, ~{w['est_tokens']} tok, truncated={w['truncated']})",
@@ -138,6 +151,7 @@ def build_parser() -> argparse.ArgumentParser:
     s_recall.add_argument("--scope-mode", choices=["default", "private", "shared"], default="default")
     s_recall.add_argument("--limit", type=int, default=5)
     s_recall.add_argument("--max-body-chars", type=int, default=280)
+    s_recall.add_argument("--explain", action="store_true", help="Include score breakdown and activation reasons")
 
     s_get = sub.add_parser("get", help="Read full drawer body by ID")
     s_get.add_argument("id", type=int)
@@ -205,12 +219,29 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("stats", help="Show DB size and compression stats")
     sub.add_parser("compact", help="Checkpoint WAL and VACUUM database")
 
+    s_bak = sub.add_parser("backup", help="Create a verified WAL-safe chunked SQLite snapshot")
+    s_bak.add_argument("--backup-dir", default=None, help="Directory for snapshots (default: <db_dir>/backups)")
+    s_bak.add_argument("--label", default="manual", help="Snapshot label suffix")
+    s_bak.add_argument("--keep", type=int, default=DEFAULT_BACKUP_KEEP, help="Max retained snapshots (0=unlimited)")
+    s_bak.add_argument("--no-verify", action="store_true", help="Skip post-backup integrity verification")
+
+    s_rst = sub.add_parser("restore", help="Restore a verified snapshot after cleaning stale WAL sidecars")
+    s_rst.add_argument("backup_path", help="Path to snapshot .db file to restore")
+    s_rst.add_argument("--no-verify", action="store_true", help="Skip SHA-256 and integrity verification")
+
     s_doc = sub.add_parser("doctor", help="Run read-only memory health & scaling diagnostics")
     s_doc.add_argument("--max-chars", type=int, default=1400)
     s_doc.add_argument("--max-highlights", type=int, default=12)
     s_doc.add_argument("--max-pinned", type=int, default=5)
     s_doc.add_argument("--max-rooms", type=int, default=20)
     s_doc.add_argument("--strict", action="store_true", help="Exit non-zero on WARN findings as well as CRITICAL")
+
+    s_decay = sub.add_parser("decay-preview", help="Read-only preview of low-vitality archiving candidates")
+    s_decay.add_argument("--scope-mode", choices=["default", "private", "shared"], default="default")
+    s_decay.add_argument("--stale-days", type=float, default=90.0)
+    s_decay.add_argument("--max-vitality", type=float, default=0.35)
+    s_decay.add_argument("--max-importance", type=int, default=3)
+    s_decay.add_argument("--limit", type=int, default=50)
 
     # Persona SSOT & Dynamic Addon Sync management commands
     s_per = sub.add_parser("persona", help="Manage unified SSOT personas & installed addons")
@@ -586,6 +617,27 @@ def main(argv: Optional[List[str]] = None) -> int:
         _print_result(summary, True)
         return 0
 
+    if args.cmd == "restore":
+        res = restore_sqlite_db(
+            args.backup_path,
+            args.db,
+            verify_before_restore=not args.no_verify,
+            verify_after_restore=not args.no_verify,
+        )
+        _print_result(res, True)
+        return 0
+
+    if args.cmd == "backup":
+        res = backup_sqlite_db(
+            args.db,
+            backup_dir=args.backup_dir,
+            label=args.label,
+            keep=args.keep,
+            verify=not args.no_verify,
+        )
+        _print_result(res, True)
+        return 0
+
     with MemoryPalace(db_path=args.db, personas_dir=args.personas_dir) as palace:
         if args.cmd == "wakeup":
             res = palace.wakeup(
@@ -633,6 +685,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 scope_mode=args.scope_mode,
                 limit=args.limit,
                 max_body_chars=args.max_body_chars,
+                explain=bool(args.explain),
             )
             _print_result(rows if args.json else _format_drawers_compact(rows), args.json)
             return 0
@@ -764,6 +817,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                 return 2
             if args.strict and rep["grade"] != "HEALTHY":
                 return 1
+            return 0
+
+        if args.cmd == "decay-preview":
+            rep = palace.preview_decay(
+                persona=args.persona,
+                scope_mode=args.scope_mode,
+                stale_days=args.stale_days,
+                max_vitality=args.max_vitality,
+                max_importance=args.max_importance,
+                limit=args.limit,
+            )
+            _print_result(rep, True)
             return 0
 
     return 0
