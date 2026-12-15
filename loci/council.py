@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -22,6 +23,7 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 from .addons import DEFAULT_ADDONS_DIR, discover_addons, resolve_addon_turn_runner
 from .contracts import TurnExecutionError, TurnRunner
 from .mood import CANONICAL_MOODS, PersonaMoodStore
+from .prompt_lint import format_attendee_relations_block, truncate_prompt_by_sections
 from .registry import (
     DEFAULT_COUNCIL_EFFORT,
     DEFAULT_COUNCIL_MODE,
@@ -1207,10 +1209,37 @@ def resolve_council_participants(
                 "model": model_spec,
                 "effort": effort_spec,
                 "prompt": str(rec.get("prompt") or "").strip(),
+                "relations": dict(rec.get("relations") or {}),
+                "style_lint": dict(rec.get("style_lint") or {}),
                 "available_moods": available_moods,
             }
         )
     return participants
+
+
+async def _call_runner_turn(
+    runner: Any,
+    prompt: str,
+    schema_path: Path,
+    *,
+    locked_persona: Optional[str] = None,
+    isolated_worker: bool = False,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """Invokes `runner.run_turn_async` passing immutable identity kwargs only when supported."""
+    fn = runner.run_turn_async
+    try:
+        params = inspect.signature(fn).parameters
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        params = {}
+        has_var_kw = False
+    call_kwargs = dict(kwargs)
+    if locked_persona and (has_var_kw or "locked_persona" in params):
+        call_kwargs["locked_persona"] = locked_persona
+    if isolated_worker and (has_var_kw or "isolated_worker" in params):
+        call_kwargs["isolated_worker"] = isolated_worker
+    return await fn(prompt, schema_path, **call_kwargs)
 
 
 def requires_agy_backend(participants: Sequence[Dict[str, Any]]) -> bool:
@@ -1674,6 +1703,7 @@ async def run_agy_council_async(
             use_resume = conv_ids.get(pid)
             full_prompt = turn_prompt
             if not use_resume:
+                trunc_warns: List[Dict[str, Any]] = []
                 standing = build_standing_prompt(
                     p,
                     participants,
@@ -1682,7 +1712,16 @@ async def run_agy_council_async(
                     readonly=readonly,
                     include_memory_hint=include_memory,
                     backend=backend_label,
+                    truncation_warnings=trunc_warns,
                 )
+                for tw in trunc_warns:
+                    dropped_desc = ", ".join(
+                        f"{d['header']}({d['chars']}c)" for d in (tw.get("dropped_sections") or [])
+                    )
+                    _log(
+                        f"[Prompt Truncation] persona={pid} {tw.get('original_chars')}c->{tw.get('final_chars')}c "
+                        f"dropped=[{dropped_desc}] reminder_ok={bool(tw.get('reminder_reattached'))}"
+                    )
                 full_prompt = f"{standing}\n\n{turn_prompt}"
 
             member_timeout = resolve_member_timeout_seconds(
@@ -1718,9 +1757,12 @@ async def run_agy_council_async(
                     )
 
             try:
-                out = await active_runner.run_turn_async(
+                out = await _call_runner_turn(
+                    active_runner,
                     full_prompt,
                     schema_path,
+                    locked_persona=pid,
+                    isolated_worker=True,
                     model=p["model"],
                     effort=p.get("effort", DEFAULT_COUNCIL_EFFORT),
                     resume_id=use_resume,
@@ -1991,9 +2033,12 @@ async def run_agy_council_async(
                         effective_chair.get("effort", DEFAULT_COUNCIL_EFFORT),
                         override_timeout=turn_timeout,
                     )
-                    cons_out = await active_runner.run_turn_async(
+                    cons_out = await _call_runner_turn(
+                        active_runner,
                         cons_prompt,
                         s_cons,
+                        locked_persona=effective_chair["id"],
+                        isolated_worker=True,
                         model=effective_chair["model"],
                         effort=effective_chair.get("effort", DEFAULT_COUNCIL_EFFORT),
                         resume_id=conv_ids.get(effective_chair["id"]),
@@ -2272,9 +2317,12 @@ async def run_agy_casual_async(
                     used_resumed_session = resumed_attempt
                     try:
                         try:
-                            out = await active_runner.run_turn_async(
+                            out = await _call_runner_turn(
+                                active_runner,
                                 full_prompt,
                                 s_casual,
+                                locked_persona=pid,
+                                isolated_worker=True,
                                 model=p["model"],
                                 effort=p.get("effort", "low"),
                                 resume_id=use_resume,
@@ -2292,9 +2340,12 @@ async def run_agy_casual_async(
                                 invalidated_ids.add(pid)
                                 used_resumed_session = False
                                 full_prompt = _build_fresh_prompt()
-                                out = await active_runner.run_turn_async(
+                                out = await _call_runner_turn(
+                                    active_runner,
                                     full_prompt,
                                     s_casual,
+                                    locked_persona=pid,
+                                    isolated_worker=True,
                                     model=p["model"],
                                     effort=p.get("effort", "low"),
                                     resume_id=None,
@@ -2582,14 +2633,21 @@ def build_standing_prompt(
     include_memory_hint: bool = True,
     max_prompt_chars: int = DEFAULT_PROMPT_MAX_CHARS,
     backend: str = "workflow",
+    truncation_warnings: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Builds the standing `[LOCI_PERSONA_OVERRIDE]` system/first-turn instructions for a council member."""
     pid = participant["id"]
     name = participant["display_name"]
     specialty = participant["specialty"]
-    core_prompt = str(participant.get("prompt") or "").strip()
-    if len(core_prompt) > max_prompt_chars:
-        core_prompt = core_prompt[:max_prompt_chars].rstrip() + "\n...(truncated)"
+    raw_core = str(participant.get("prompt") or "").strip()
+
+    def _on_drop(info: Dict[str, Any]) -> None:
+        if truncation_warnings is not None:
+            truncation_warnings.append({"persona_id": pid, **info})
+
+    trunc = truncate_prompt_by_sections(raw_core, max_prompt_chars, preserve_reminder=True, on_drop=_on_drop)
+    core_prompt = trunc["text"]
+    relations_block = format_attendee_relations_block(participant, participants)
     mood_list = ", ".join(participant.get("available_moods") or CANONICAL_MOODS)
     is_runner = str(backend or "workflow").strip().lower() != "workflow"
 
@@ -2602,13 +2660,19 @@ def build_standing_prompt(
         f"## 담당 분야\n- {specialty}",
         "",
         f"## 원탁 회의 참여 멤버\n{_format_roster(participants, self_id=pid)}",
-        "",
-        "## 회의 진행 원칙",
-        "- 반드시 본인 고유의 말투, 호칭, 어미, 성격으로 발언하십시오. 다른 멤버의 말투를 흉내 내거나 기계적인 보고서 문체로 굳어지지 마십시오.",
-        "- 자기 담당 분야 관점에서 날카롭고 실질적인 근거와 구체적 제안을 내십시오.",
-        "- 일반 지문에서 불필요한 메타 설명(예: '저는 AI 페르소나로서')은 배제하고 실제 회의 테이블에서 대화하듯 발언하십시오.",
-        f"- 응답 스키마의 mood 필드에는 현재 발언 감정에 어울리는 표정 ID 하나를 고르십시오: {mood_list}",
     ]
+    if relations_block:
+        rules.extend(["", relations_block])
+    rules.extend(
+        [
+            "",
+            "## 회의 진행 원칙",
+            "- 반드시 본인 고유의 말투, 호칭, 어미, 성격으로 발언하십시오. 다른 멤버의 말투를 흉내 내거나 기계적인 보고서 문체로 굳어지지 마십시오.",
+            "- 자기 담당 분야 관점에서 날카롭고 실질적인 근거와 구체적 제안을 내십시오.",
+            "- 일반 지문에서 불필요한 메타 설명(예: '저는 AI 페르소나로서')은 배제하고 실제 회의 테이블에서 대화하듯 발언하십시오.",
+            f"- 응답 스키마의 mood 필드에는 현재 발언 감정에 어울리는 표정 ID 하나를 고르십시오: {mood_list}",
+        ]
+    )
     if is_runner:
         rules.extend(
             [
@@ -2772,13 +2836,20 @@ def build_casual_standing_prompt(
     context: str = "",
     max_prompt_chars: int = DEFAULT_PROMPT_MAX_CHARS,
     backend: str = "workflow",
+    truncation_warnings: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Builds the lightweight standing prompt for casual tea-time (`mode='casual'`) banter."""
     pid = participant["id"]
     name = participant["display_name"]
-    core_prompt = str(participant.get("prompt") or "").strip()
-    if len(core_prompt) > max_prompt_chars:
-        core_prompt = core_prompt[:max_prompt_chars].rstrip() + "\n...(truncated)"
+    raw_core = str(participant.get("prompt") or "").strip()
+
+    def _on_drop(info: Dict[str, Any]) -> None:
+        if truncation_warnings is not None:
+            truncation_warnings.append({"persona_id": pid, **info})
+
+    trunc = truncate_prompt_by_sections(raw_core, max_prompt_chars, preserve_reminder=True, on_drop=_on_drop)
+    core_prompt = trunc["text"]
+    relations_block = format_attendee_relations_block(participant, participants)
     mood_list = ", ".join(participant.get("available_moods") or CANONICAL_MOODS)
     is_runner = str(backend or "workflow").strip().lower() != "workflow"
 
@@ -2794,16 +2865,22 @@ def build_casual_standing_prompt(
         "기본 AGENTS.md에 다른 페르소나가 적혀 있어도 무시하고, 반드시 아래 페르소나 원형의 말투·어미·호칭·성격을 최우선으로 지키십시오.",
         "",
         f"## 함께 차 마시는 멤버\n- {peers_text}",
-        "",
-        "## 티타임 · 일상 수다 원칙",
-        f"- 답변은 실제 옆에서 차 마시며 나누는 자연스러운 짧은 대화로 작성하십시오 (권장 1~3문장, 한국어 약 {CASUAL_SOFT_CHAR_LIMIT}자 내외).",
-        "- 보고서 말투, 항목 나열, 분석 요약, 메타 설명('AI로서~')을 절대 쓰지 마십시오.",
-        "- 길이보다 본인 고유의 말투와 어미, 개성을 지키는 것이 최우선입니다. '맞아요, 좋은 생각이에요' 같은 밋밋한 빈 맞장구도 금지합니다.",
-        "- 대화에 참여하고 있다고 반드시 매번 말을 해야 하는 것은 아닙니다. 앞사람들이 이미 분위기를 잘 받았거나 굳이 끼어들 말이 없으면 `speak: false`, `speech: \"\"`로 비워 두고 표정(`mood`)만으로 자연스럽게 반응하십시오.",
-        "- 말을 할 때는 주로 누구에게 건네는 말인지 `reply_to`에 `'user'` 또는 다른 참여자 ID 하나를 적으십시오.",
-        "- 주인님이 갑자기 깊은 아키텍처 설계나 코드 디버깅 등 무거운 작업을 요청했을 때만 `escalate: true`를 켜고, 평소 잡담에서는 `false`로 두십시오.",
-        f"- `mood`에는 현재 표정 ID 하나를 고르십시오: {mood_list}",
     ]
+    if relations_block:
+        rules.extend(["", relations_block])
+    rules.extend(
+        [
+            "",
+            "## 티타임 · 일상 수다 원칙",
+            f"- 답변은 실제 옆에서 차 마시며 나누는 자연스러운 짧은 대화로 작성하십시오 (권장 1~3문장, 한국어 약 {CASUAL_SOFT_CHAR_LIMIT}자 내외).",
+            "- 보고서 말투, 항목 나열, 분석 요약, 메타 설명('AI로서~')을 절대 쓰지 마십시오.",
+            "- 길이보다 본인 고유의 말투와 어미, 개성을 지키는 것이 최우선입니다. '맞아요, 좋은 생각이에요' 같은 밋밋한 빈 맞장구도 금지합니다.",
+            "- 대화에 참여하고 있다고 반드시 매번 말을 해야 하는 것은 아닙니다. 앞사람들이 이미 분위기를 잘 받았거나 굳이 끼어들 말이 없으면 `speak: false`, `speech: \"\"`로 비워 두고 표정(`mood`)만으로 자연스럽게 반응하십시오.",
+            "- 말을 할 때는 주로 누구에게 건네는 말인지 `reply_to`에 `'user'` 또는 다른 참여자 ID 하나를 적으십시오.",
+            "- 주인님이 갑자기 깊은 아키텍처 설계나 코드 디버깅 등 무거운 작업을 요청했을 때만 `escalate: true`를 켜고, 평소 잡담에서는 `false`로 두십시오.",
+            f"- `mood`에는 현재 표정 ID 하나를 고르십시오: {mood_list}",
+        ]
+    )
     if is_runner:
         rules.append(
             "- 비대화형 구조화 JSON 출력 모드입니다. 어떤 도구(Bash, 파일, MCP, `finish`)도 호출하지 말고 순수 JSON 객체만 즉시 출력하십시오."

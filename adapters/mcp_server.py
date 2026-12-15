@@ -22,6 +22,13 @@ if str(ROOT_DIR) not in sys.path:
 
 from loci import CANONICAL_MOODS, DEFAULT_DB_PATH, MemoryPalace, PersonaMoodStore
 from loci.palace import DEFAULT_SOURCE_APP
+from loci.prompt_privacy import (
+    IdentityVerificationError,
+    PrivacyAuditLogger,
+    PrivacyViolationError,
+    validate_caller_scope,
+    verify_locked_persona_env,
+)
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
@@ -295,8 +302,11 @@ class LociMCPServer:
             personas_dir=personas_dir or getattr(self.palace.registry, "personas_dir", None),
         )
         env_map = env if env is not None else os.environ
+        self._env_map: Dict[str, str] = {str(k): str(v) for k, v in env_map.items()}
+        self._locked_persona: Optional[str] = verify_locked_persona_env(self._env_map)
+        self._privacy_audit = PrivacyAuditLogger(Path(self.db_path).parent / "privacy_audit.jsonl")
         self._cli_source_app: str = normalize_mcp_source_app(source_app)
-        self._env_source_app: str = normalize_mcp_source_app(env_map.get("LOCI_SOURCE_APP", ""))
+        self._env_source_app: str = normalize_mcp_source_app(self._env_map.get("LOCI_SOURCE_APP", ""))
         self._session_ctx: Dict[str, str] = {
             "client_source_app": "",
             "raw_client_name": "",
@@ -341,7 +351,26 @@ class LociMCPServer:
         session_ctx: Optional[Dict[str, str]] = None,
     ) -> Tuple[str, bool]:
         args = args or {}
-        persona = args.get("persona") or self.default_persona or self.palace.registry.default_persona
+        raw_requested = args.get("persona")
+        if self._locked_persona:
+            try:
+                persona = validate_caller_scope(
+                    raw_requested,
+                    bound_persona=self._locked_persona,
+                    resolve_fn=self.palace.registry.resolve_persona_id,
+                )
+            except PrivacyViolationError as exc:
+                self._privacy_audit.record(
+                    caller_persona=self._locked_persona,
+                    tool_name=f"mcp:{name}",
+                    grade="tier1_mcp",
+                    decision="deny",
+                    rule="mcp_caller_persona_mismatch",
+                    target_hint=str(raw_requested or "")[:64],
+                )
+                return str(exc), True
+        else:
+            persona = raw_requested or self.default_persona or self.palace.registry.default_persona
         active_source_app, _via = self.resolve_effective_source_app(session_ctx)
 
         try:
@@ -421,6 +450,24 @@ class LociMCPServer:
 
             if name == "loci_identity":
                 scope = str(args["scope"])
+                if self._locked_persona:
+                    try:
+                        scope = validate_caller_scope(
+                            scope,
+                            bound_persona=self._locked_persona,
+                            resolve_fn=self.palace.registry.resolve_persona_id,
+                            allow_shared=True,
+                        )
+                    except PrivacyViolationError as exc:
+                        self._privacy_audit.record(
+                            caller_persona=self._locked_persona,
+                            tool_name="mcp:loci_identity",
+                            grade="tier1_mcp",
+                            decision="deny",
+                            rule="mcp_identity_scope_mismatch",
+                            target_hint=str(args.get("scope") or "")[:64],
+                        )
+                        return str(exc), True
                 summary = args.get("summary")
                 if summary is not None:
                     res = self.palace.set_identity(str(summary), scope=scope)

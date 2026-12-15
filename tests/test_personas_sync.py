@@ -117,6 +117,7 @@ class TestPersonaHubAndDynamicAddons(unittest.TestCase):
             "antigravity": {
                 "plugins_dir": str(self.agy_plugins),
                 "slot_plugin": "persona-slot",
+                "slot_mode": "inline",
             },
             "mock_app": {
                 "export_json": str(self.mock_json),
@@ -571,7 +572,7 @@ class TestPersonaHubAndDynamicAddons(unittest.TestCase):
         )
         plugins_dir = self.root / "agy_stable_slot"
         plugins_dir.mkdir(parents=True, exist_ok=True)
-        cfg = {"plugins_dir": str(plugins_dir), "slot_plugin": "Persona-Studio"}
+        cfg = {"plugins_dir": str(plugins_dir), "slot_plugin": "Persona-Studio", "slot_mode": "inline"}
         agy = AntigravityAddon()
 
         self.store.set_default_persona("nova")
@@ -738,7 +739,7 @@ class TestPersonaHubAndDynamicAddons(unittest.TestCase):
         )
         plugins_dir = self.root / "agy_hooks_plugins"
         plugins_dir.mkdir(parents=True, exist_ok=True)
-        cfg = {"plugins_dir": str(plugins_dir), "slot_plugin": "Persona-Studio"}
+        cfg = {"plugins_dir": str(plugins_dir), "slot_plugin": "Persona-Studio", "slot_mode": "inline"}
         agy = AntigravityAddon()
 
         # 1. Override guard is injected into both custom-addon and default-addon AGENTS.md without duplication

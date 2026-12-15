@@ -20,6 +20,7 @@ from loci import (
     mask_hub_token,
     slugify_persona_id,
 )
+from loci.prompt_lint import truncate_prompt_by_sections
 
 HUB_API_VERSION = "v1"
 ADGUARD_WFP_HINT = (
@@ -160,14 +161,28 @@ class HubRouter:
                 f"and respond strictly in {display_name}'s voice."
             )
 
+        prompt_truncation_meta: Optional[Dict[str, Any]] = None
         if include_prompt and origin_mode in ("rp_guest", "pure_ooc", "hybrid_ooc"):
             raw_composed = store.compose_prompt(resolved_pid, "risuai").replace("\r\n", "\n").replace("\r", "\n")
             # Collapse bloated 3+ blank lines so persona speech rules fit cleanly without truncation
             while "\n\n\n" in raw_composed:
                 raw_composed = raw_composed.replace("\n\n\n", "\n\n")
-            composed = raw_composed.strip()
-            if len(composed) > max_prompt_chars:
-                composed = composed[: max_prompt_chars - 1].rstrip() + "…"
+            composed_raw = raw_composed.strip()
+            # Heading-aware section truncation + dynamic tail re-attachment of `# Style Reminder`
+            trunc_res = truncate_prompt_by_sections(
+                composed_raw,
+                max_prompt_chars,
+                preserve_reminder=True,
+            )
+            composed = trunc_res["text"]
+            if trunc_res["truncated"]:
+                prompt_truncation_meta = {
+                    "truncated": True,
+                    "original_chars": trunc_res["original_chars"],
+                    "final_chars": trunc_res["final_chars"],
+                    "dropped_sections": trunc_res["dropped_sections"],
+                    "reminder_reattached": trunc_res["reminder_reattached"],
+                }
 
             if origin_mode == "rp_guest":
                 sections.append(
@@ -245,6 +260,7 @@ class HubRouter:
             "context_text": "\n\n".join(s for s in sections if s),
             "wakeup_chars": int(wake.get("char_count") or 0),
             "recall_count": len(recall_rows),
+            "prompt_truncation": prompt_truncation_meta,
             "available_personas": available_personas,
         }
 

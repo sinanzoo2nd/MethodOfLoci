@@ -128,7 +128,7 @@ class TestAgyFlashSuppression(unittest.TestCase):
 
 class TestStudioUpdaterCore(unittest.TestCase):
     def test_version_ssot_and_semver_comparison(self) -> None:
-        self.assertEqual(__version__, "4.2.0")
+        self.assertEqual(__version__, "4.3.0")
         self.assertEqual(DEFAULT_GITHUB_REPO, "sinanzoo2nd/MethodOfLoci")
         self.assertIsNotNone(parse_semver("v4.2.0"))
         self.assertTrue(is_newer_version("4.1.0", "v4.2.0"))
@@ -254,10 +254,10 @@ class TestStudioUpdateUiIntegration(unittest.TestCase):
 
         def _fetcher(_url: str, _headers: Dict[str, str], _timeout: float) -> Tuple[int, Dict[str, str], bytes]:
             payload = {
-                "tag_name": "v4.3.0",
-                "name": "v4.3.0",
+                "tag_name": "v4.4.0",
+                "name": "v4.4.0",
                 "body": "릴리스 테스트",
-                "html_url": "https://github.com/sinanzoo2nd/MethodOfLoci/releases/tag/v4.3.0",
+                "html_url": "https://github.com/sinanzoo2nd/MethodOfLoci/releases/tag/v4.4.0",
             }
             return 200, {}, json.dumps(payload).encode("utf-8")
 
@@ -276,7 +276,7 @@ class TestStudioUpdateUiIntegration(unittest.TestCase):
             store.set_default_persona("angela")
 
             checker = StudioUpdateChecker(
-                current_version="4.2.0",
+                current_version="4.3.0",
                 cache_path=db_path.parent / ".studio_update_cache.json",
                 fetcher=_fetcher,
             )
@@ -300,15 +300,15 @@ class TestStudioUpdateUiIntegration(unittest.TestCase):
                 )
                 root.update_idletasks()
                 assert app.version_pill is not None
-                self.assertEqual(app.version_pill._text, "v4.2.0")
+                self.assertEqual(app.version_pill._text, "v4.3.0")
 
-                # Simulate finding v4.3.0 while in tray
+                # Simulate finding v4.4.0 while in tray
                 app._in_tray = True
                 res = checker.check(force=True)
                 app._apply_update_result_ui(res, notify_tray=True, update_status=True)
-                self.assertIn("v4.3.0", app.version_pill._text)
+                self.assertIn("v4.4.0", app.version_pill._text)
                 self.assertEqual(len(tray.balloons), 1)
-                self.assertIn("v4.3.0", tray.balloons[0][1])
+                self.assertIn("v4.4.0", tray.balloons[0][1])
 
                 # Same version does not spam duplicate balloons
                 app._apply_update_result_ui(res, notify_tray=True, update_status=False)
@@ -316,7 +316,7 @@ class TestStudioUpdateUiIntegration(unittest.TestCase):
 
                 # Tray menu shows update alert label
                 menu_labels = [item.label for item in app._build_tray_menu_items()]
-                self.assertTrue(any("업데이트 알림 (v4.3.0)" in lbl for lbl in menu_labels))
+                self.assertTrue(any("업데이트 알림 (v4.4.0)" in lbl for lbl in menu_labels))
 
                 # Modal opens cleanly
                 win = app._open_update_modal()

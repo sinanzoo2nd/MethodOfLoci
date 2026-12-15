@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from loci.contracts import TurnExecutionError
+from loci.prompt_privacy import build_locked_persona_env
 from loci.registry import (
     DEFAULT_COUNCIL_EFFORT,
     DEFAULT_COUNCIL_MODEL,
@@ -37,14 +38,29 @@ class AgyTurnError(TurnExecutionError):
     """Typed error for `agy` CLI turn failures."""
 
 
-def build_agy_subprocess_env() -> Dict[str, str]:
-    """Returns env for non-interactive `agy` calls with background auto-updater disabled.
+def build_agy_subprocess_env(
+    *,
+    locked_persona: Optional[str] = None,
+    persona_secret: Optional[str] = None,
+    isolated_worker: bool = False,
+) -> Dict[str, str]:
+    """Returns env for non-interactive `agy` calls with background auto-updater disabled
+    and optional immutable orchestrator-bound persona identity.
 
     Must be the literal string ``"true"`` (numeric ``"1"`` still spawns ``agy --bg-updater``
     which launches ``agy --version`` without ``CREATE_NO_WINDOW`` and flashes a console window).
     """
     env = dict(os.environ)
     env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
+    if locked_persona:
+        env = build_locked_persona_env(
+            locked_persona,
+            base_env=env,
+            secret=persona_secret,
+            isolated_worker=isolated_worker,
+        )
+    elif isolated_worker:
+        env["LOCI_ISOLATED_WORKER"] = "1"
     return env
 
 
@@ -470,6 +486,9 @@ async def _exec_agy_once_async(
     cwd: Optional[Path | str],
     readonly: bool,
     timeout_seconds: int,
+    locked_persona: Optional[str] = None,
+    persona_secret: Optional[str] = None,
+    isolated_worker: bool = False,
 ) -> Tuple[int, str, str]:
     cmd: List[str] = [exe]
     if resume_id:
@@ -493,7 +512,11 @@ async def _exec_agy_once_async(
     kwargs: Dict[str, Any] = {
         "stdout": asyncio.subprocess.PIPE,
         "stderr": asyncio.subprocess.PIPE,
-        "env": build_agy_subprocess_env(),
+        "env": build_agy_subprocess_env(
+            locked_persona=locked_persona,
+            persona_secret=persona_secret,
+            isolated_worker=isolated_worker,
+        ),
     }
     if cwd:
         kwargs["cwd"] = str(cwd)
@@ -536,6 +559,9 @@ async def run_agy_turn_async(
     max_retries: int = 1,
     retry_backoff_sec: float = DEFAULT_RETRY_BACKOFF_SEC,
     on_retry: Optional[Callable[[int, str], None]] = None,
+    locked_persona: Optional[str] = None,
+    persona_secret: Optional[str] = None,
+    isolated_worker: bool = False,
 ) -> Dict[str, Any]:
     """Executes one non-interactive `agy -p` turn asynchronously with 1-shot exponential backoff recovery."""
     exe = agy_bin or resolve_agy_executable()
@@ -565,6 +591,9 @@ async def run_agy_turn_async(
                 cwd=cwd,
                 readonly=readonly,
                 timeout_seconds=timeout_seconds,
+                locked_persona=locked_persona,
+                persona_secret=persona_secret,
+                isolated_worker=isolated_worker,
             )
             if rc != 0:
                 env = _extract_json_object_from_text(stdout_text)
@@ -582,6 +611,9 @@ async def run_agy_turn_async(
                         cwd=cwd,
                         readonly=readonly,
                         timeout_seconds=timeout_seconds,
+                        locked_persona=locked_persona,
+                        persona_secret=persona_secret,
+                        isolated_worker=isolated_worker,
                     )
                     if rc2 == 0:
                         return parse_agy_json_output(stdout2, stderr2)
@@ -672,6 +704,9 @@ class AgyTurnRunner:
         max_retries: int = 1,
         retry_backoff_sec: float = DEFAULT_RETRY_BACKOFF_SEC,
         on_retry: Optional[Callable[[int, str], None]] = None,
+        locked_persona: Optional[str] = None,
+        persona_secret: Optional[str] = None,
+        isolated_worker: bool = False,
     ) -> Dict[str, Any]:
         return await run_agy_turn_async(
             prompt,
@@ -687,6 +722,9 @@ class AgyTurnRunner:
             max_retries=max_retries,
             retry_backoff_sec=retry_backoff_sec,
             on_retry=on_retry,
+            locked_persona=locked_persona,
+            persona_secret=persona_secret,
+            isolated_worker=isolated_worker,
         )
 
 

@@ -629,6 +629,22 @@ class PersonaStore:
         avatar_path = self.get_avatar_path(pid)
         raw_visuals = meta.get("visuals")
         visuals_meta = dict(raw_visuals) if isinstance(raw_visuals, dict) else {}
+        raw_relations = meta.get("relations")
+        relations_meta: Dict[str, Dict[str, str]] = {}
+        if isinstance(raw_relations, dict):
+            for tid, entry in raw_relations.items():
+                clean_tid = slugify_persona_id(str(tid or ""))
+                if not clean_tid or clean_tid == "default":
+                    continue
+                if isinstance(entry, dict):
+                    addr = str(entry.get("address_as") or entry.get("address") or "").strip()[:32]
+                    note = str(entry.get("relation_note") or entry.get("note") or "").strip()[:40]
+                    if addr or note:
+                        relations_meta[clean_tid] = {"address_as": addr, "relation_note": note}
+                elif isinstance(entry, str) and entry.strip():
+                    relations_meta[clean_tid] = {"address_as": entry.strip()[:32], "relation_note": ""}
+        raw_style_lint = meta.get("style_lint")
+        style_lint_meta = dict(raw_style_lint) if isinstance(raw_style_lint, dict) else {}
         return {
             "id": pid,
             "display_name": str(meta.get("display_name") or pid),
@@ -641,6 +657,8 @@ class PersonaStore:
             "targets": list(meta.get("targets") or ["loci_db"]),
             "addon_meta": _extract_addon_meta(meta),
             "visuals": visuals_meta,
+            "relations": relations_meta,
+            "style_lint": style_lint_meta,
             "prompt": prompt,
             "addons": addons_prompts,
             "avatar_path": str(avatar_path) if avatar_path else "",
@@ -795,6 +813,8 @@ class PersonaStore:
         targets: Optional[List[str]] = None,
         addon_meta: Optional[Dict[str, Dict[str, Any]]] = None,
         addons: Optional[Dict[str, str]] = None,
+        relations: Optional[Dict[str, Any]] = None,
+        style_lint: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         self.ensure_initialized()
         pid = slugify_persona_id(persona_id)
@@ -837,6 +857,23 @@ class PersonaStore:
             clean_targets.insert(0, "loci_db")
 
         merged_visuals: Dict[str, Any] = dict((existing or {}).get("visuals") or {})
+        raw_rel_src = relations if relations is not None else ((existing or {}).get("relations") or {})
+        merged_relations: Dict[str, Dict[str, str]] = {}
+        if isinstance(raw_rel_src, dict):
+            for tid, entry in raw_rel_src.items():
+                clean_tid = slugify_persona_id(str(tid or ""))
+                if not clean_tid or clean_tid == "default":
+                    continue
+                if isinstance(entry, dict):
+                    addr = str(entry.get("address_as") or entry.get("address") or "").strip()[:32]
+                    note = str(entry.get("relation_note") or entry.get("note") or "").strip()[:40]
+                    if addr or note:
+                        merged_relations[clean_tid] = {"address_as": addr, "relation_note": note}
+                elif isinstance(entry, str) and entry.strip():
+                    merged_relations[clean_tid] = {"address_as": entry.strip()[:32], "relation_note": ""}
+        merged_style_lint: Dict[str, Any] = dict(
+            style_lint if style_lint is not None else ((existing or {}).get("style_lint") or {})
+        )
         clean_specialty = (
             str(specialty).strip()
             if specialty is not None
@@ -866,6 +903,10 @@ class PersonaStore:
         }
         if merged_visuals:
             meta["visuals"] = merged_visuals
+        if merged_relations:
+            meta["relations"] = merged_relations
+        if merged_style_lint:
+            meta["style_lint"] = merged_style_lint
         _atomic_write_json(pdir / "meta.json", meta)
         _atomic_write_text(pdir / "prompt.md", str(prompt or "").rstrip() + ("\n" if str(prompt or "").strip() else ""))
 

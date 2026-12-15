@@ -34,6 +34,11 @@ from adapters.studio_hub_presenter import (
     DEFAULT_CLIPBOARD_CLEAR_SEC,
     StudioHubQuarantinePresenter,
 )
+from adapters.studio_prompt_versions import (
+    StudioVersionsTab,
+    compute_prompt_lint_badge,
+    record_studio_save_snapshot,
+)
 from adapters.studio_system import (
     DEFAULT_STARTUP_VALUE_NAME,
     IS_WINDOWS,
@@ -1319,6 +1324,7 @@ class PersonaStudioApp:
             ("prompt", "02  코어 프롬프트  prompt.md"),
             ("addons", f"03  앱별 애드온  addons/ ({len(self.addons)})"),
             ("visuals", "04  비주얼 · 스테이지  live2d / puppet"),
+            ("versions", "05  버전 · 백업  versions/"),
         ]
         for key, label in tabs_spec:
             wrap = tk.Frame(tab_bar, bg=VoltTheme.CANVAS, cursor="hand2")
@@ -1341,6 +1347,7 @@ class PersonaStudioApp:
             "prompt": self._build_prompt_tab(self.tab_host),
             "addons": self._build_addons_tab(self.tab_host),
             "visuals": self._build_visuals_tab(self.tab_host),
+            "versions": self._build_versions_tab(self.tab_host),
         }
         self._switch_tab("meta")
 
@@ -2313,9 +2320,56 @@ class PersonaStudioApp:
             font=self.f_sm,
         ).pack(side=tk.LEFT)
 
+        VoltButton(
+            hdr,
+            text="버전 히스토리 · 복원",
+            command=lambda: self._switch_tab("versions"),
+            variant="outline",
+            font=self.f_mono_sm,
+            padx=10,
+            pady=2,
+        ).pack(side=tk.RIGHT, padx=(8, 0))
+
+        self.lbl_prompt_lint = tk.Label(
+            hdr,
+            text="1a 린트 대기",
+            bg=VoltTheme.CANVAS_SOFT,
+            fg=VoltTheme.MUTE,
+            font=self.f_mono_sm,
+            padx=8,
+            pady=2,
+        )
+        self.lbl_prompt_lint.pack(side=tk.RIGHT)
+
         self.txt_prompt = self._make_code_editor(page, height=20, font=self.f_body)
         self.txt_prompt.bind("<KeyRelease>", self._update_counters)
         return page
+
+    def _build_versions_tab(self, parent: tk.Misc) -> tk.Frame:
+        self.versions_tab = StudioVersionsTab(
+            parent,
+            personas_dir=self.store.personas_dir,
+            theme=VoltTheme,
+            button_cls=VoltButton,
+            fonts={
+                "sm": self.f_sm,
+                "sm_bold": self.f_sm_bold,
+                "mono": self.f_mono,
+                "mono_sm": self.f_mono_sm,
+                "body": self.f_body,
+            },
+            on_restored=self._on_version_restored,
+            on_status=self._set_status,
+            on_alert=self._volt_alert,
+            on_confirm=self._volt_confirm,
+            apply_dark_titlebar=_apply_win_dark_titlebar,
+            center_over_parent=_center_over_parent,
+        )
+        return self.versions_tab.frame
+
+    def _on_version_restored(self, persona_id: str) -> None:
+        self.load_persona(persona_id)
+        self._sync_external_baseline()
 
     def _build_addons_tab(self, parent: tk.Misc) -> tk.Frame:
         page = tk.Frame(parent, bg=VoltTheme.CANVAS)
@@ -2962,6 +3016,8 @@ class PersonaStudioApp:
             else:
                 lbl.configure(fg=VoltTheme.MUTE)
                 bar.configure(bg=VoltTheme.CANVAS)
+        if key == "versions" and hasattr(self, "versions_tab"):
+            self.versions_tab.refresh(self.current_id)
 
     def _bind_shortcuts(self) -> None:
         self.root.bind("<Control-s>", lambda _e: self.save_current())
@@ -2979,6 +3035,31 @@ class PersonaStudioApp:
             text=f"{l0_len} / 300 chars",
             fg=VoltTheme.PRIMARY_SOFT if l0_len <= 320 else VoltTheme.DANGER_TEXT,
         )
+        if hasattr(self, "lbl_prompt_lint"):
+            addon_texts = {
+                aid: editor.get("1.0", tk.END).strip()
+                for aid, editor in getattr(self, "addon_editors", {}).items()
+            }
+            puppet_path = (
+                self.store.persona_dir(self.current_id) / "puppet" / "puppet.json"
+                if self.current_id
+                else None
+            )
+            badge = compute_prompt_lint_badge(
+                text,
+                addon_texts=addon_texts or None,
+                puppet_json_path=puppet_path if (puppet_path and puppet_path.is_file()) else None,
+            )
+            fg_map = {
+                "ok": VoltTheme.PRIMARY_SOFT,
+                "info": VoltTheme.MUTE,
+                "warn": VoltTheme.WARN,
+                "err": VoltTheme.DANGER_TEXT,
+            }
+            self.lbl_prompt_lint.configure(
+                text=badge["label"],
+                fg=fg_map.get(badge["level"], VoltTheme.MUTE),
+            )
 
     def _insert_default_addon(self, addon: AddonPlugin) -> None:
         editor = self.addon_editors.get(addon.id)
@@ -3157,6 +3238,8 @@ class PersonaStudioApp:
         self._rebuild_sidebar_rows()
         self._refresh_portrait(record, auto_play=True)
         self._refresh_visuals_tab()
+        if hasattr(self, "versions_tab"):
+            self.versions_tab.refresh(record["id"])
         self._loaded_editor_snapshot = self._capture_editor_snapshot()
 
     # =====================================================================
@@ -3214,11 +3297,22 @@ class PersonaStudioApp:
             prompt=self.txt_prompt.get("1.0", tk.END).strip(),
             addons=addons_prompts if addons_prompts else None,
         )
+        snap_res = record_studio_save_snapshot(
+            self.store.personas_dir,
+            self.current_id,
+            reason="Persona Studio 편집 저장",
+        )
         self.lbl_title.configure(text=name)
         self._rebuild_sidebar_rows()
+        if hasattr(self, "versions_tab"):
+            self.versions_tab.refresh(self.current_id, select_version_id=snap_res.get("version_id"))
         self._loaded_editor_snapshot = self._capture_editor_snapshot()
         self._sync_external_baseline()
-        self._set_status(f"SAVED — personas/{self.current_id}/ 저장 완료")
+        ver_note = ""
+        if snap_res.get("ok") and snap_res.get("version_id"):
+            vid = snap_res["version_id"]
+            ver_note = f" · 스냅샷 {vid}" + (" (변경 없음)" if snap_res.get("deduplicated") else " 생성")
+        self._set_status(f"SAVED — personas/{self.current_id}/ 저장 완료{ver_note}")
         if play_portrait:
             self._play_portrait(restart=True)
         return True

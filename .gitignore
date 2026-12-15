@@ -16,6 +16,8 @@ data/.loci_persona_hook.json
 data/remote_gateway.json
 data/local_hub.json
 data/risuai_exports/
+data/privacy_audit.jsonl
+data/privacy_audit.jsonl.lock
 
 # Personal persona SSOT & generated compatibility registry (keep personas.example/ tracked)
 personas/
@@ -39,6 +41,7 @@ sidecars/loci_stage/vendor/*.js
 
 # Backups, local promo drafts & error logs
 docs/arca_*.html
+*.locienc
 *.bak
 *_error.log
 

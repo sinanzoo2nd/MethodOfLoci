@@ -16,13 +16,18 @@ from loci.addons import (
     _atomic_write_text,
     backup_if_changed,
 )
+from loci.prompt_privacy import PRIVACY_GUARD_RULE_MD, SLOT_POINTER_MARKER
 from loci.registry import BASE_DIR, PersonaStore, slugify_persona_id
 
 MCP_SERVER_NAME = "method-of-loci"
 SIDECAR_FOLDER_NAME = "loci-stage"
 HOOK_NAME = "loci-persona-switch-guard"
-COUNCIL_SKILL_NAME = "persona-council"
+PRIVACY_HOOK_NAME = "loci-privacy-guard"
 PERSONA_OVERRIDE_MARKER = "[LOCI_PERSONA_OVERRIDE]"
+DEFAULT_SLOT_MODE = "pointer"
+VALID_SLOT_MODES = ("pointer", "inline")
+
+COUNCIL_SKILL_NAME = "persona-council"
 
 DEFAULT_MULTIPERSONA_OVERRIDE_GUARD = """# 멀티-페르소나 위임 및 원탁 회의 예외 규칙
 
@@ -41,7 +46,7 @@ DEFAULT_ANTIGRAVITY_MEMORY_ADDON = """# Method of Loci — 기억 궁전 연동 
 - 사실 갱신: 기존 기억이 바뀌었으면 중복 저장 대신 `loci_supersede`로 구 서랍을 만료 처리한다.
 - 스코프 분리: 객관 프로필, 프로젝트 구조, 공용 라운지는 `scope="shared"`에, 현재 페르소나만의 1대1 에피소드와 관계 맥락은 전용 스코프에 저장한다.
 - 실시간 표정 연출: 감정이 뚜렷한 대화 분기점에서는 `loci_mood`로 현재 표정(`smug`, `scorn`, `happy_closed`, `flustered`, `annoyed`, `serious`, `dead_eyes`, `teasing`, `shocked`, `gentle`)과 포즈를 가볍게 갱신해 Persona Stage에 실시간 반영한다.
-- 보안 금지: API 키, 비밀번호, OAuth 토큰 등 민감 자격 증명은 절대 저장하지 않는다.
+- 보안 규칙: API 키, 비밀번호, OAuth 토큰, 백업 패스프레이즈 원문은 절대 저장하지 않는다. 단, 보관 금고·경로 위치와 사용자 본인만 알아보는 암호 힌트 같은 비민감 메타 정보는 저장할 수 있다.
 """
 
 
@@ -123,10 +128,12 @@ def build_plugin_hooks_config(
     base_dir: Path = BASE_DIR,
     personas_dir: Optional[Path] = None,
     python_executable: Optional[str] = None,
+    include_privacy_guard: bool = True,
 ) -> Dict[str, Any]:
-    """Builds plugin-root `hooks.json` for SessionStart/PreInvocation persona-switch inertia guard."""
+    """Builds plugin-root `hooks.json` with persona-switch/pointer injection and PreToolUse privacy guard."""
     root = Path(base_dir).resolve()
     hook_script = root / "addons" / "antigravity" / "persona_switch_hook.py"
+    privacy_script = root / "addons" / "antigravity" / "privacy_guard_hook.py"
     pdir = Path(personas_dir).resolve() if personas_dir is not None else (root / "personas")
     py_exe = _resolve_python_executable(python_executable)
     # End command with unquoted `--hook` so Windows `cmd /c` never strips outer quotes around paths
@@ -136,12 +143,29 @@ def build_plugin_hooks_config(
         "command": cmd,
         "timeout": 5,
     }
-    return {
+    cfg: Dict[str, Any] = {
         HOOK_NAME: {
             "SessionStart": [dict(handler)],
             "PreInvocation": [dict(handler)],
         }
     }
+    if include_privacy_guard and privacy_script.is_file():
+        privacy_cmd = f'"{py_exe}" "{privacy_script}" --personas-dir "{pdir}" --hook'
+        cfg[PRIVACY_HOOK_NAME] = {
+            "PreToolUse": [
+                {
+                    "matcher": "*",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": privacy_cmd,
+                            "timeout": 5,
+                        }
+                    ],
+                }
+            ]
+        }
+    return cfg
 
 
 def build_council_skill_md(*, base_dir: Path = BASE_DIR) -> str:
@@ -279,10 +303,44 @@ class AntigravityAddon(AddonPlugin):
                 default="Persona-Studio",
                 placeholder="Persona-Studio",
             ),
+            FieldSpec(
+                key="slot_mode",
+                label="전역 AGENTS.md 모드 (pointer: 본문 비노출 훅 주입 기본 / inline: 레거시 본문 직접 기록)",
+                kind="text",
+                default=DEFAULT_SLOT_MODE,
+                placeholder="pointer",
+            ),
         ]
 
+    @staticmethod
+    def resolve_slot_mode(addon_cfg: Optional[Dict[str, Any]] = None) -> str:
+        raw = str((addon_cfg or {}).get("slot_mode") or DEFAULT_SLOT_MODE).strip().lower()
+        return raw if raw in VALID_SLOT_MODES else DEFAULT_SLOT_MODE
+
+    def compose_slot_pointer(self, store: PersonaStore, persona_id: str) -> str:
+        """Builds a zero-body global slot pointer AGENTS.md (1b P0 isolation: 0 bytes of persona prompt)."""
+        record = store.get_persona(persona_id)
+        if not record:
+            raise ValueError(f"Persona '{persona_id}' not found")
+        pid = record["id"]
+        parts: List[str] = [
+            f"{SLOT_POINTER_MARKER} active_persona={pid} mode=pointer",
+            "",
+            "# Method of Loci — 전역 슬롯 포인터 (페르소나 본문 비주입)",
+            "",
+            f"- 현재 활성 슬롯 ID: `{pid}`",
+            "- 이 전역 규칙 파일에는 프라이버시 격리 원칙에 따라 어떠한 페르소나의 프롬프트 본문도 포함하지 않는다.",
+            "- 일반 1대1 대화에서는 `PreInvocation` 훅이 현재 활성 슬롯 페르소나의 프롬프트 본문을 첫 턴에 자동 주입한다.",
+            "- `[LOCI_PERSONA_OVERRIDE]` 위임·원탁·격리 워커 세션에서는 훅 주입이 생략되며 오직 지정된 위임 페르소나 원형만 로드된다.",
+            "",
+            PRIVACY_GUARD_RULE_MD.strip(),
+            "",
+            DEFAULT_MULTIPERSONA_OVERRIDE_GUARD.strip(),
+        ]
+        return "\n".join(parts).rstrip() + "\n"
+
     def compose_prompt(self, store: PersonaStore, persona_id: str) -> str:
-        """Composes core prompt.md + addons/antigravity.md (or default memory protocol) + override guard."""
+        """Composes core prompt.md + addons/antigravity.md (or default memory protocol) + privacy/override guard."""
         record = store.get_persona(persona_id)
         if not record:
             raise ValueError(f"Persona '{persona_id}' not found")
@@ -292,7 +350,10 @@ class AntigravityAddon(AddonPlugin):
             parts.append(core)
         agy_addon = (record.get("addons") or {}).get(self.id, "").strip()
         parts.append(agy_addon if agy_addon else self.default_prompt_addon.strip())
-        if PERSONA_OVERRIDE_MARKER not in "\n\n".join(parts):
+        joined = "\n\n".join(parts)
+        if "타 페르소나 프롬프트 열람 금지" not in joined:
+            parts.append(PRIVACY_GUARD_RULE_MD.strip())
+        if PERSONA_OVERRIDE_MARKER not in joined:
             parts.append(DEFAULT_MULTIPERSONA_OVERRIDE_GUARD.strip())
         return "\n\n".join(parts).rstrip() + "\n"
 
@@ -334,11 +395,16 @@ class AntigravityAddon(AddonPlugin):
             except OSError:
                 exists = False
 
+        slot_mode = self.resolve_slot_mode(addon_cfg)
         synced = False
         detected_persona = ""
         if exists and active_id and store.get_persona(active_id):
             try:
-                expected = self.compose_prompt(store, active_id)
+                expected = (
+                    self.compose_slot_pointer(store, active_id)
+                    if slot_mode == "pointer"
+                    else self.compose_prompt(store, active_id)
+                )
                 if current_text == expected:
                     synced = True
                     detected_persona = active_id
@@ -349,7 +415,10 @@ class AntigravityAddon(AddonPlugin):
             for rec in store.list_all():
                 pid = rec["id"]
                 try:
-                    if current_text == self.compose_prompt(store, pid):
+                    if current_text in (
+                        self.compose_slot_pointer(store, pid),
+                        self.compose_prompt(store, pid),
+                    ):
                         detected_persona = pid
                         break
                 except Exception:
@@ -358,6 +427,7 @@ class AntigravityAddon(AddonPlugin):
         return {
             "configured": True,
             "slot_plugin": slot_name,
+            "slot_mode": slot_mode,
             "agents_md": str(agents_path),
             "exists": exists,
             "active_persona": active_id,
@@ -391,6 +461,7 @@ class AntigravityAddon(AddonPlugin):
         bundle_hooks: bool = True,
         bundle_skills: bool = True,
         update_logo: bool = False,
+        slot_mode: str = DEFAULT_SLOT_MODE,
     ) -> Dict[str, Any]:
         rules_dir = plugin_dir / "rules"
         rules_dir.mkdir(parents=True, exist_ok=True)
@@ -419,7 +490,12 @@ class AntigravityAddon(AddonPlugin):
             plugin_meta["logo"] = "assets/logo.png"
         _write_json_if_changed(plugin_json_path, plugin_meta)
 
-        agents_md = self.compose_prompt(store, record["id"])
+        effective_mode = slot_mode if slot_mode in VALID_SLOT_MODES else DEFAULT_SLOT_MODE
+        agents_md = (
+            self.compose_slot_pointer(store, record["id"])
+            if effective_mode == "pointer"
+            else self.compose_prompt(store, record["id"])
+        )
         agents_path = rules_dir / "AGENTS.md"
         backed_up = backup_if_changed(agents_path, agents_md)
         changed_agents = True
@@ -487,6 +563,7 @@ class AntigravityAddon(AddonPlugin):
         return {
             "id": record["id"],
             "plugin": plugin_name,
+            "slot_mode": effective_mode,
             "agents_md": str(agents_path),
             "backed_up": backed_up,
             "agents_changed": changed_agents,
@@ -537,6 +614,7 @@ class AntigravityAddon(AddonPlugin):
             }
 
         slot_name = str(addon_cfg.get("slot_plugin") or "Persona-Studio").strip() or "Persona-Studio"
+        slot_mode = self.resolve_slot_mode(addon_cfg)
         slot_dir = plugins_dir / slot_name
         bundle_mcp = not has_global_loci_mcp(plugins_dir)
         entry = self._write_slot_plugin(
@@ -547,6 +625,7 @@ class AntigravityAddon(AddonPlugin):
             display_title="Method of Loci — Persona Studio 단일 핫스왑 슬롯",
             bundle_mcp=bundle_mcp,
             update_logo=False,
+            slot_mode=slot_mode,
         )
 
         if auto_detected:
@@ -560,6 +639,7 @@ class AntigravityAddon(AddonPlugin):
             "ok": True,
             "mode": "single_slot",
             "slot_plugin": slot_name,
+            "slot_mode": slot_mode,
             "active_persona": record["id"],
             "mcp_bundled": bundle_mcp,
             "sidecar_bundled": bool(entry.get("sidecar_bundled")),
@@ -594,6 +674,7 @@ class AntigravityAddon(AddonPlugin):
             bundle_hooks=False,
             bundle_skills=False,
             update_logo=True,
+            slot_mode="inline",
         )
 
 

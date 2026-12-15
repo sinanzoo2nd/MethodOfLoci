@@ -50,17 +50,18 @@ v4.0~v4.2에서 코어 커널과 외부 앱 결합 경계를 [docs/ARCHITECTURE.
 - MCP 출처 동적 판별 및 호스트 중립 Stage: 표준 stdio MCP 서버(`adapters/mcp_server.py`)는 `--source-app` > `LOCI_SOURCE_APP` > 정규화 및 제네릭 SDK 필터링된 `initialize` `clientInfo.name` > `unknown` 4단 우선순위로 기억 출처를 세션 단위에 바인딩합니다. Persona Stage는 `runtime.host_capabilities`에 따라 텔레메트리·할당량·새 채팅 UI를 동적 렌더링하며, 환경변수는 명시적 CLI 인자 > 호스트 런타임 주입 변수 > 중립 `LOCI_STAGE_*` > 기본값 순서로 충돌 없이 해석합니다.
 - v4.x 이중 호환 및 v5.0.0 일괄 정리 정책: `host_slot`·`antigravity_slot`, `session_ids`·`agy_conv_ids` 등 신·구 키는 `v4.x` 전 기간 이중 지원하고, 폐지 파사드(`addons/risuai/card_exporter.py`, `sidecars/loci_stage/telemetry.py`)는 `DeprecationWarning` 스텁으로 유지한 뒤 `v5.0.0`에서 일괄 제거합니다.
 
-## 훅 정책 및 프라이버시 경계 (v2.0 -> v3.0 변경 안내)
+## 훅 정책 및 프라이버시 경계 (v4.3 변경 안내)
 
-v2.0까지는 플러그인에 `hooks.json`을 생성하지 않는 완전 0-훅 구조였으나, v3.0에서는 무재기동 세션 중 페르소나 전환과 Stage 원탁 리모컨 자동 발동을 위해 Antigravity 플러그인에 초경량 단일 `PreInvocation` 훅(`addons/antigravity/persona_switch_hook.py`) 1개를 도입했습니다. 사이드카(`sidecars/loci_stage/`) 자체는 여전히 0-훅 · 읽기 전용 구조를 유지합니다.
+v2.0까지는 플러그인에 `hooks.json`을 생성하지 않는 완전 0-훅 구조였으며, v3.0에서 무재기동 핫스왑과 원탁 리모컨을 위한 `PreInvocation` 훅을 도입했고, v4.3에서 타 페르소나 프롬프트 원문 열람을 차단하는 `PreToolUse` 프라이버시 격리 훅과 `slot_mode="pointer"` 기본 모드를 추가했습니다. 사이드카(`sidecars/loci_stage/`) 자체는 여전히 0-훅 · 읽기 전용 구조를 유지합니다.
 
-| 항목 | v3.0 동작 원칙 |
+| 항목 | v4.3 동작 원칙 |
 | :--- | :--- |
-| 훅 범위 | Antigravity 플러그인 `PreInvocation` 1종만 등록 (`SessionStart` · 백그라운드 알림 턴 및 하위 위임 세션에서는 침묵) |
-| 수행 작업 | 세션 중 페르소나 핫스왑 시 말투 전환 지시 주입, Stage `COUNCIL REMOTE` ON 시 `[LOCI_COUNCIL_MODE: ON]` 지시 주입 |
-| 프라이버시 원칙 | AI 내부 사고 독백(`thinking`), 대화 원문, 도구 인자 본문은 일절 읽거나 저장·출력하지 않음 |
-| Fail-Open 안전성 | 어떤 I/O·JSON 파싱 오류가 발생해도 즉시 빈 `{}` 응답과 종료 코드 `0`을 반환해 에이전트 루프를 절대 차단하지 않음 |
-| 비활성화 방법 | 원탁 자동 발동만 끄기: Stage `COUNCIL REMOTE` 스위치 `OFF` / 훅 자체 비활성화: `~/.gemini/config/plugins/Persona-Studio/hooks.json` 삭제 또는 Antigravity Customizations에서 훅 해제 |
+| 훅 범위 | Antigravity 플러그인 `PreInvocation` (`loci-persona-switch-guard`) 및 `PreToolUse` (`loci-privacy-guard`) 2종 등록 |
+| `PreInvocation` 작업 | 기본 `slot_mode="pointer"` 환경에서 일반 1:1 대화 첫 턴 · 핫스왑 · 해시 변경 시 활성 페르소나 본문을 동적 주입하며, `[LOCI_PERSONA_OVERRIDE]` 위임 · 원탁 세션에서는 침묵해 타인 본문 0바이트 노출 유지. Stage `COUNCIL REMOTE` ON 시 `[LOCI_COUNCIL_MODE: ON]` 지시 주입 |
+| `PreToolUse` 작업 | 타 페르소나의 `prompt.md`, `addons/*.md`, `versions/` 아카이브, 타 대화 `transcript.jsonl`, `.locienc` 암호화 백업에 대한 1등급 파일 · 검색 · MCP 도구 접근을 결정론적으로 차단하고, 2등급 쉘 우회 시도는 원문 비노출 메타데이터 감사 로그(`data/privacy_audit.jsonl`)에 기록. `meta.json`, `config.json`, 아바타 · `puppet/` 에셋, 자기 자신의 경로 및 오너 세션(`LOCI_OWNER_SESSION=1`)은 오탐 없이 허용 |
+| 프라이버시 원칙 | AI 내부 사고 독백(`thinking`), 대화 원문, 프롬프트 본문 문장은 감사 로그나 경고 로그에 일절 기록하지 않음 |
+| Fail-Open · Fail-Closed | `PreInvocation`은 I/O 오류 시 즉시 `{}`로 fail-open 동작해 에이전트 루프를 차단하지 않으며, `PreToolUse`는 위변조된 HMAC 서명 신원만 fail-closed 차단 |
+| 비활성화 및 호환 방법 | 원탁 자동 발동만 끄기: Stage `COUNCIL REMOTE` 스위치 `OFF` / 훅을 수동 비활성화해 사용하는 환경은 Antigravity 애드온 설정의 `slot_mode`를 `inline`으로 유지해야 `AGENTS.md` 정적 본문 주입이 계속 적용됨 |
 
 ## Persona Stage 주요 기능
 
@@ -101,7 +102,7 @@ MethodOfLoci\
 - 페르소나 완전 격리 + 공용 라운지: `shared`와 `persona:<id>`를 DB 쿼리 및 단건 조회 레벨에서 엄격히 격리하며, `wing="lounge"`로 크로스 페르소나 공용 채팅방을 지원합니다.
 - 앱 중립 코어 + `addons/` 플러그인 구조: 코어(`loci/`)와 UI(`adapters/persona_studio.py`)에는 특정 외부 앱 로직이 하드코딩되어 있지 않습니다. `addons/<id>/addon.py`를 추가하거나 제거하는 것만으로 Persona Studio의 설정 모달, 동기화 토글, 앱별 프롬프트 탭, 가져오기/핫스왑 UI와 CLI 명령어가 자동 반영됩니다.
 - 무재기동 단일 슬롯 핫스왑과 양방향 동기화: 공식 `addons/antigravity` 애드온은 하나의 활성 플러그인 슬롯에 `rules/AGENTS.md`, `assets/logo.png`, `hooks.json`, `skills/persona-council/SKILL.md`, `sidecars/loci-stage/`를 원자적으로 유지하며, MCP 서버는 `mtime` 감지로 기본 페르소나를 즉시 전환합니다. Persona Stage나 CLI에서 페르소나를 바꿔도 Persona Studio가 외부 변경을 감지해 미저장 편집을 보호하며 자동 동기화합니다.
-- Persona Studio 원탁 모델 카탈로그 · 독립 Hub/격리함 · GitHub 업데이트 알림 · 기억 진단 · 저메모리 트레이: 페르소나 편집 화면에서 `TurnRunner` 동적 모델 카탈로그 비동기 조회와 사고 수준 매핑을 지원하고, `04 비주얼 · 스테이지` 탭에서 Live2D·2.5D 퍼펫·실시간 감정 상태를 관리합니다. 상단 버전 칩(`adapters/studio_updater.py`)에서 GitHub 릴리스·태그 기준 최신 버전을 6시간 캐시·`ETag 304`로 비동기 확인해 업데이트 배지, 트레이 1회 풍선 알림, 릴리스 노트 모달, 버전 건너뛰기 및 `--no-update-check` 옵션을 제공합니다. 하단 `Hub · 격리함` 모달에서 8765 로컬 허브 상태·원클릭 토큰 복사·OOC 격리함 승인/폐기를 독립 제어하며, `기억 진단` 모달(Memory Doctor)과 Windows 자동실행(`winreg`) · 순수 Win32 저메모리 트레이(`--tray`, 8765 허브 자동 호스팅)를 제공합니다.
+- Persona Studio 원탁 모델 카탈로그 · 버전/암호화 백업 · 독립 Hub/격리함 · GitHub 업데이트 알림 · 기억 진단 · 저메모리 트레이: 페르소나 편집 화면에서 `TurnRunner` 동적 모델 카탈로그 비동기 조회와 사고 수준 매핑을 지원하고, `02 코어 프롬프트` 상단의 실시간 1a 린트 배지(구 양식 · 자유 양식 중립 안내 포함)와 저장 시 자동 중복 제거 스냅샷을 제공합니다. `04 비주얼 · 스테이지` 탭에서 Live2D · 2.5D 퍼펫 · 실시간 감정 상태를 관리하고, 제로-팔레스 구조의 `05 버전 · 백업` 탭(`adapters/studio_prompt_versions.py`)에서 불변 번들 스냅샷 열람, 라이브 · 부모 Diff 비교, SHA-256 무결성 검증, 결재 · PIN 관리, 무손실 롤백(`pre_rollback` 자동 보존), 미결재 초안 정리, AES-256-GCM `.locienc` 암호화 오프사이트 백업을 수행합니다. 상단 버전 칩(`adapters/studio_updater.py`)에서 GitHub 릴리스 · 태그 기준 최신 버전을 6시간 캐시 · `ETag 304`로 비동기 확인해 업데이트 배지, 트레이 1회 풍선 알림, 릴리스 노트 모달, 버전 건너뛰기 및 `--no-update-check` 옵션을 제공합니다. 하단 `Hub · 격리함` 모달에서 8765 로컬 허브 상태 · 원클릭 토큰 복사 · OOC 격리함 승인/폐기를 독립 제어하며, `기억 진단` 모달(Memory Doctor)과 Windows 자동실행(`winreg`) · 순수 Win32 저메모리 트레이(`--tray`, 8765 허브 자동 호스팅)를 제공합니다.
 
 ## 사전 요구사항
 
@@ -113,6 +114,7 @@ MethodOfLoci\
 | SQLite3 FTS5 | Python 내장 `sqlite3` FTS5 확장 | Windows · macOS 공식 Python 설치본에 기본 포함 |
 | Tkinter | `Persona Studio` GUI 실행 시 필요 | Windows 기본 포함 / Ubuntu·Debian은 `sudo apt install python3-tk` |
 | Pillow · NumPy (선택) | 2.5D 퍼펫 신규 빌드 · QA 시트 생성 시 필요 | 기본 동봉된 4인 2.5D 퍼펫 실행과 `validate_puppet_bundle` 검증에는 불필요 |
+| `cryptography` (선택) | AES-256-GCM `.locienc` 암호화 오프사이트 백업 · 복원 시 필요 | 지연 import 구조라 미설치 시에도 코어 · Studio · 버전 스냅샷 · 롤백 등 나머지 기능 전체 정상 동작 (`pip install cryptography`) |
 | `agy` CLI (선택) | 페르소나별 정밀 모델/사고 수준 지정 및 5h/주간 이중 할당량 HUD 연동 시 필요 | 미설치 시에도 네이티브 `run_workflow` 티어 원탁과 기본 할당량 HUD로 정상 동작 |
 | OS | Windows 10/11, macOS, Linux | Windows는 `persona_studio.pyw` 더블클릭, 자동실행, 순수 Win32 트레이 지원 |
 | 호스트 AI 앱 (선택) | Google Antigravity 또는 표준 stdio MCP 클라이언트 | Antigravity 사용 시 `addons/antigravity`로 플러그인·MCP·원탁 스킬·Persona Stage 원클릭 자동 연동 |
@@ -208,6 +210,7 @@ py -3 adapters/cli.py compact
 ## 공식 문서 및 확장 가이드
 
 - v4 범용 아키텍처 헌법, 프로토콜 계약 및 v5.0.0 호환 정책은 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)를 참고하십시오.
+- 페르소나 프롬프트 1a 공통 템플릿, 불변 번들 버전 관리, 이원화 롤백, 상시 2단 프라이버시 격리 규격은 [docs/PERSONA_PROMPT_SPEC.md](docs/PERSONA_PROMPT_SPEC.md)를 참고하십시오. 사람 소유자 전용 무-기억 CLI 검수 · 롤백 · 백업 도구는 `adapters/owner_prompt_cli.py`로 실행할 수 있습니다.
 - 외부 앱 연동과 커스텀 `TurnRunner` · `StageHostProvider` 구현 방법은 [addons/README.md](addons/README.md)를 참고하십시오. `addons/<my_app>/addon.py`를 추가하면 즉시 인식되며, `.gitignore`에 의해 개인 애드온은 공개 저장소에 섞이지 않습니다.
 - PocketRisu / RisuAI Windows 네이티브 설정, 보안 고지 및 Docker 가이드는 [addons/risuai/README.md](addons/risuai/README.md)를 참고하십시오.
 - 유저와 AI 에이전트 공용 2.5D 퍼펫 제작 설명서는 [docs/PUPPET_25D_GUIDE.md](docs/PUPPET_25D_GUIDE.md)를 참고하십시오. 스탠딩 원화 한 장에서 좌표 캘리브레이션, 레이어 분리, 다중 표정·포즈 생성 및 정합, 다크 배경 매팅 검수, `puppet.json` 자동 검증, 타 AI 모델 원샷 제작 프롬프트까지 전 과정을 다룹니다.
@@ -226,6 +229,7 @@ echo {} | py -3 addons/antigravity/persona_switch_hook.py --personas-dir persona
 
 ## 최근 업데이트 내역
 
+- v4.3 페르소나 프롬프트 불변 번들 버전 관리, 상시 2단 프라이버시 격리 및 Persona Studio `05 버전 · 백업` UI: `loci/prompt_privacy.py`, `addons/antigravity/privacy_guard_hook.py`, `adapters/mcp_server.py`에 불변 호출자 신원 바인딩(`LOCI_LOCKED_PERSONA` + HMAC)과 `PreToolUse` 1등급 결정론 차단 · 2등급 감사 로그를 도입하고, `addons/antigravity/addon.py` 기본 슬롯을 `slot_mode="pointer"`로 전환해 원탁 · 위임 세션의 타인 프롬프트 본문 0바이트 노출을 보장했습니다. `loci/prompt_lint.py`로 역피라미드 1a 템플릿 린터, 헤딩 단위 트렁케이션, 참석자 필터링 `relations` 주입 및 RisuAI 8000자 하단 리마인더 동적 보존을 구현하고, `loci/prompt_versions.py`로 LF-SHA256 불변 번들 스냅샷, `max(10개, 30일)` 보존 정책, 이원화 무손실 롤백, AES-256-GCM `.locienc` 암호화 오프사이트 백업을 구축했습니다. `loci/isolated_worker.py`와 `loci/prompt_qa.py`로 무도구 직결 API 격리 워커와 QA 8종 · 레드팀 회귀 하네스를 추가했으며, 제로-팔레스 `adapters/owner_prompt_cli.py`와 Persona Studio `05 버전 · 백업` 탭(`adapters/studio_prompt_versions.py`), 실시간 1a 린트 배지(구 양식 · 자유 양식 중립 안내 지원), 저장 시 자동 스냅샷을 통합했습니다.
 - v4.2 Windows 15분 주기 `agy` 콘솔 깜빡임 근본 차단 및 Persona Studio GitHub 업데이트 알림: 야간 WinEventHook 실측으로 15분마다 터미널 창이 포커스를 빼앗으며 깜빡이던 원인이 `agy.EXE usage` 내부의 `--bg-updater` → `agy.EXE --version` 콘솔 스폰임을 특정하고, `addons/antigravity/telemetry.py`, `runner.py`, `addon.py` 사이드카 설정 전 경로에 공식 환경변수 `AGY_CLI_DISABLE_AUTO_UPDATE=true`를 강제 주입해 원천 차단했습니다. 함께 `loci/__init__.py`에 `__version__ = "4.2.0"` SSOT와 무의존성 `adapters/studio_updater.py`를 추가해 Persona Studio 상단 버전 칩, GitHub 릴리스·태그 자동 폴백 확인(`ETag 304` · 6시간 캐시 · Fail-Quiet), 트레이 풍선 알림, 다크 업데이트 모달, 이 버전 건너뛰기 및 자동 확인 설정 토글을 통합하고 총 87개 단위 테스트를 전량 통과했습니다.
 - v4.1 범용 아키텍처 헌법 완전 정렬 및 Persona Studio 독립 Hub · 격리함 UI: `adapters/mcp_server.py`에 4단 `source_app` 세션 바인딩과 제네릭 SDK 필터를 도입하고 Layer 1 기본값을 `'unknown'`으로 중립화했습니다. `sidecars/loci_stage/server.py`와 웹 UI에서 Antigravity 환경변수·슬롯 결합을 애드온으로 이전해 `runtime.host_capabilities` 기반 동적 렌더링과 B안 절충형 환경변수 우선순위(`CLI > 호스트 주입 > LOCI_STAGE_* > 기본값`)를 구축했습니다. 원탁 오케스트레이터의 `agy CLI` 프롬프트 하드코딩을 제거하고 `session_ids` 이중 키 및 백엔드별 `model_catalog_cache/<runner_id>.json` 분리를 적용했으며, `adapters/studio_hub_presenter.py` 기반 Persona Studio 독립 `Hub · 격리함` 모달(오프라인 DB 직접 관리, 중복 클릭 락, 45초 클립보드 자동 정리)과 라쳇 기반 AST 경계 테스트를 완성했습니다.
 - v4.0.1 안정화 및 PocketRisu v2.1.0 번들 단일화: `loci/sync_ledger.py`의 커밋·격리 경로를 `PalaceStorage._write_lock`으로 원자화하고, Chromium·Edge Private Network Access 프리플라이트 CORS 조건부 허용과 포켓리스 오프라인 재접속 3턴 룩백 복구 및 채팅 직렬 실행 큐를 추가했습니다.
@@ -243,5 +247,5 @@ echo {} | py -3 addons/antigravity/persona_switch_hook.py --personas-dir persona
   - 헬레나(`personas.example/helena/`, `assets/helena_live2d_target.png`): 원작자의 허락을 받아 포함되었으며 `CC BY-NC-SA 4.0` 국제 라이선스가 적용됩니다. 출처: https://arca.live/b/characterai/189109290
   - 소피아(`personas.example/sophia/`, `assets/sophia_live2d_target.png`): `WTFPL` 라이선스가 적용됩니다.
 - Persona Stage 사이드카의 Antigravity 네이티브 `AUX_PANE` 연동과 컨텍스트 압축 · KV 캐시 · Fail-Closed 할당량 HUD 컨셉은 `AGY SUITE`(제작자 `BBsouS`)에서 영감을 받아 Python 표준 라이브러리 기반 사고 독백 비출력 구조로 독자 구현했습니다. 출처: https://github.com/BBsouS/agy-suite
-- `data/palace.db`, `data/local_hub.json`, `data/persona_mood.json`, `data/council_state.json`, `data/casual_sessions.json`, `data/council_replays/`, `data/model_catalog_cache/`, `data/remote_gateway.json`, `personas/`, `personas.json`, 그리고 공식 애드온(`addons/antigravity/`, `addons/risuai/`)을 제외한 `addons/*`는 `.gitignore`로 제외되어 개인 기억, 커스텀 페르소나, 원탁 리플레이 로그, 허브·원격 토큰, 개인 앱 연동 코드가 저장소에 유출되지 않습니다.
+- `data/palace.db`, `data/local_hub.json`, `data/persona_mood.json`, `data/council_state.json`, `data/casual_sessions.json`, `data/council_replays/`, `data/model_catalog_cache/`, `data/remote_gateway.json`, `data/privacy_audit.jsonl`, `*.locienc`, `personas/`, `personas.json`, 그리고 공식 애드온(`addons/antigravity/`, `addons/risuai/`)을 제외한 `addons/*`는 `.gitignore`로 제외되어 개인 기억, 커스텀 페르소나, 원탁 리플레이 로그, 프라이버시 감사 로그, 암호화 백업, 허브·원격 토큰, 개인 앱 연동 코드가 저장소에 유출되지 않습니다.
 - 처음 복제한 사용자는 별도 파일 복사 없이 `persona_studio.pyw`만 실행하면 `personas.example/`에서 기본 4인 2.5D 풀팩과 중립 `assistant`가 자동으로 초기화됩니다.

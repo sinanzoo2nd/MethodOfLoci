@@ -17,6 +17,7 @@ Strictly adheres to Antigravity's protojson hook output contract and fails open
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -26,8 +27,23 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 OVERRIDE_MARKER = "[LOCI_PERSONA_OVERRIDE]"
+ACTIVE_PROMPT_MARKER = "[LOCI_ACTIVE_PERSONA_PROMPT]"
 STATE_FILENAME = ".loci_persona_hook.json"
 MAX_FALLBACK_CONVERSATIONS = 200
+DEFAULT_SLOT_MODE = "pointer"
+
+DEFAULT_MEMORY_ADDON_FALLBACK = """# Method of Loci — 기억 궁전 연동 규칙
+
+`method-of-loci` MCP 서버가 연결되어 있으면 아래 저토큰 규칙으로 장기 기억(`palace.db`)을 운용한다.
+
+- 세션 부팅: 대화가 실질적으로 시작될 때 `loci_wakeup`을 세션당 1회만 호출해 L0 정체성, L1 핵심 제목, 최근 공용 라운지, 방 지도를 로드한다.
+- 온디맨드 회상: 매 턴 검색하지 않는다. 과거 대화, 사용자 선호, 프로젝트 구조, 타 앱 연동 기록이 실제로 필요할 때만 `loci_recall`을 호출한다. 원문 전체가 꼭 필요할 때만 `loci_get`을 쓴다.
+- 증류 저장: 대화 원문을 통째로 저장하지 않는다. 지속 가치가 있는 사실, 취향, 결정, 에피소드만 3~5문장 이내로 압축해 중요한 분기점이나 세션 마무리 시점에만 `loci_remember`를 호출한다.
+- 사실 갱신: 기존 기억이 바뀌었으면 중복 저장 대신 `loci_supersede`로 구 서랍을 만료 처리한다.
+- 스코프 분리: 객관 프로필, 프로젝트 구조, 공용 라운지는 `scope="shared"`에, 현재 페르소나만의 1대1 에피소드와 관계 맥락은 전용 스코프에 저장한다.
+- 실시간 표정 연출: 감정이 뚜렷한 대화 분기점에서는 `loci_mood`로 현재 표정과 포즈를 가볍게 갱신해 Persona Stage에 실시간 반영한다.
+- 보안 규칙: API 키, 비밀번호, OAuth 토큰, 백업 패스프레이즈 원문은 절대 저장하지 않는다. 단, 보관 금고·경로 위치와 사용자 본인만 알아보는 암호 힌트 같은 비민감 메타 정보는 저장할 수 있다.
+"""
 
 
 def _read_json(path: Path) -> Optional[Dict[str, Any]]:
@@ -59,15 +75,54 @@ def _atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
 
 def _load_active_persona_info(
     personas_dir: Path,
-) -> Tuple[str, Dict[str, Any], Optional[Dict[str, Any]], Dict[str, Any]]:
+) -> Tuple[str, Dict[str, Any], Optional[Dict[str, Any]], Dict[str, Any], str]:
     cfg = _read_json(personas_dir / "config.json") or {}
     active_id = str(cfg.get("default_persona") or "").strip()
     last_switch = cfg.get("last_switch") if isinstance(cfg.get("last_switch"), dict) else None
     council_cfg = cfg.get("council") if isinstance(cfg.get("council"), dict) else {}
+    addons_cfg = cfg.get("addons") if isinstance(cfg.get("addons"), dict) else {}
+    agy_cfg = addons_cfg.get("antigravity") if isinstance(addons_cfg.get("antigravity"), dict) else {}
+    raw_mode = str(agy_cfg.get("slot_mode") or DEFAULT_SLOT_MODE).strip().lower()
+    slot_mode = raw_mode if raw_mode in ("pointer", "inline") else DEFAULT_SLOT_MODE
     if not active_id:
-        return "", {}, last_switch, council_cfg
+        return "", {}, last_switch, council_cfg, slot_mode
     meta = _read_json(personas_dir / active_id / "meta.json") or {}
-    return active_id, meta, last_switch, council_cfg
+    return active_id, meta, last_switch, council_cfg, slot_mode
+
+
+def _compose_active_persona_prompt(personas_dir: Path, pid: str) -> Tuple[str, str]:
+    """Reads only `personas/<pid>/prompt.md` + `addons/antigravity.md` for 1:1 pointer-mode injection."""
+    pdir = personas_dir / pid
+    parts: list[str] = []
+    prompt_path = pdir / "prompt.md"
+    if prompt_path.is_file():
+        try:
+            core = prompt_path.read_text(encoding="utf-8").strip()
+            if core:
+                parts.append(core)
+        except OSError:
+            pass
+    addon_path = pdir / "addons" / "antigravity.md"
+    addon_text = ""
+    if addon_path.is_file():
+        try:
+            addon_text = addon_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            addon_text = ""
+    parts.append(addon_text or DEFAULT_MEMORY_ADDON_FALLBACK.strip())
+    body = "\n\n".join(parts).strip()
+    digest = hashlib.sha256(body.replace("\r\n", "\n").encode("utf-8")).hexdigest()[:16] if body else ""
+    return body, digest
+
+
+def _build_pointer_prompt_message(personas_dir: Path, pid: str, body: str) -> str:
+    disp, _ = _load_persona_display(personas_dir, pid)
+    return (
+        f"{ACTIVE_PROMPT_MARKER} persona={pid} display_name={disp}\n"
+        f"현재 1대1 세션의 활성 페르소나 '{disp}'(id={pid}) 본문을 동적 슬롯 로더로 주입합니다. "
+        f"아래 페르소나 정의와 말투 규칙을 최우선으로 따르십시오.\n\n"
+        f"{body}"
+    )
 
 
 def _existing_persona_ids(personas_dir: Path) -> set[str]:
@@ -228,6 +283,8 @@ def _write_conv_state(
     *,
     switched_from: str = "",
     council_meta: Optional[Dict[str, Any]] = None,
+    injected_persona: Optional[str] = None,
+    injected_prompt_hash: Optional[str] = None,
 ) -> None:
     now = round(time.time(), 3)
     prev_entry = _read_conv_state(state_path, per_conv, conv_id)
@@ -243,6 +300,14 @@ def _write_conv_state(
         merged["council_last"] = council_meta
     elif isinstance(prev_entry.get("council_last"), dict):
         merged["council_last"] = prev_entry["council_last"]
+    if injected_persona is not None:
+        merged["injected_persona"] = injected_persona
+    elif prev_entry.get("injected_persona"):
+        merged["injected_persona"] = prev_entry["injected_persona"]
+    if injected_prompt_hash is not None:
+        merged["injected_prompt_hash"] = injected_prompt_hash
+    elif prev_entry.get("injected_prompt_hash"):
+        merged["injected_prompt_hash"] = prev_entry["injected_prompt_hash"]
 
     if per_conv:
         payload: Dict[str, Any] = {
@@ -434,12 +499,16 @@ def handle_hook_event(
     conv_id = str(payload.get("conversationId") or "").strip()
     artifact_dir = str(payload.get("artifactDirectoryPath") or "").strip()
 
-    curr_pid, _curr_meta, last_switch, council_cfg = _load_active_persona_info(personas_dir)
+    curr_pid, _curr_meta, last_switch, council_cfg, slot_mode = _load_active_persona_info(personas_dir)
     if not curr_pid:
         return {}
 
     state_path, per_conv = _resolve_state_file(artifact_dir, personas_dir, fallback_state_path)
     state_key = conv_id or "default"
+
+    # Never inject active slot persona into locked/isolated multi-persona workers
+    if os.environ.get("LOCI_ISOLATED_WORKER") == "1" or str(os.environ.get("LOCI_LOCKED_PERSONA") or "").strip():
+        return {}
 
     if event_name == "SessionStart":
         _write_last_persona(state_path, per_conv, state_key, curr_pid)
@@ -462,7 +531,8 @@ def handle_hook_event(
         return {}
 
     messages: list[str] = []
-    prev_pid = _read_last_persona(state_path, per_conv, state_key)
+    conv_state_before = _read_conv_state(state_path, per_conv, state_key)
+    prev_pid = str(conv_state_before.get("persona") or "").strip()
 
     if not prev_pid:
         _write_last_persona(state_path, per_conv, state_key, curr_pid)
@@ -486,6 +556,23 @@ def handle_hook_event(
     elif prev_pid != curr_pid:
         _write_last_persona(state_path, per_conv, state_key, curr_pid, switched_from=prev_pid)
         messages.append(_build_switch_message(personas_dir, prev_pid=prev_pid, curr_pid=curr_pid))
+
+    # Pointer slot mode (1b P0 isolation): dynamically inject ONLY the active persona's prompt once per
+    # 1:1 session (or upon hotswap / prompt hash change), leaving council/override sessions 0-byte clean.
+    if slot_mode == "pointer":
+        body, digest = _compose_active_persona_prompt(personas_dir, curr_pid)
+        prev_inj_pid = str(conv_state_before.get("injected_persona") or "").strip()
+        prev_inj_hash = str(conv_state_before.get("injected_prompt_hash") or "").strip()
+        if body and (prev_inj_pid != curr_pid or prev_inj_hash != digest):
+            messages.append(_build_pointer_prompt_message(personas_dir, curr_pid, body))
+            _write_conv_state(
+                state_path,
+                per_conv,
+                state_key,
+                curr_pid,
+                injected_persona=curr_pid,
+                injected_prompt_hash=digest,
+            )
 
     # Stage Council Remote Control: auto-trigger Persona Council on fresh user turns only
     # (never re-trigger on background task wakeup/notification turns or while a council is already active)
