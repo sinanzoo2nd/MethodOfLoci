@@ -128,7 +128,7 @@ class TestAgyFlashSuppression(unittest.TestCase):
 
 class TestStudioUpdaterCore(unittest.TestCase):
     def test_version_ssot_and_semver_comparison(self) -> None:
-        self.assertEqual(__version__, "4.4.0")
+        self.assertEqual(__version__, "4.4.1")
         self.assertEqual(DEFAULT_GITHUB_REPO, "sinanzoo2nd/MethodOfLoci")
         self.assertIsNotNone(parse_semver("v4.2.0"))
         self.assertTrue(is_newer_version("4.1.0", "v4.2.0"))
