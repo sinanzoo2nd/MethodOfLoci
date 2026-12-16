@@ -6,7 +6,7 @@ import difflib
 import re
 import sqlite3
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .registry import DEFAULT_PERSONAS_DIR, DEFAULT_PERSONAS_PATH, PersonaRegistry, PersonaStore
 from .search import (
@@ -30,7 +30,47 @@ from .storage import (
 VALID_HALLS = {"fact", "preference", "decision", "episode", "chat", "emotion", "rule"}
 NON_DEDUPE_HALLS = {"chat", "episode", "emotion"}
 DEFAULT_SOURCE_APP = "unknown"
+DEFAULT_WAKEUP_MAX_CHARS = 1800
+DEFAULT_MAX_SHARED_PINNED = 3
+DEFAULT_MAX_PRIVATE_PINNED = 3
+DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS = 100
 DEDUPE_MAJOR_CHANGE_RATIO_THRESHOLD = 0.55
+
+
+def _resolve_pin_limits(
+    *,
+    max_shared_pinned: Optional[int] = None,
+    max_private_pinned: Optional[int] = None,
+    max_pinned: Optional[int] = None,
+) -> Tuple[bool, int, int, int]:
+    """Resolves split shared/private pin caps with legacy total `max_pinned` compatibility.
+
+    Returns `(legacy_total_mode, eff_shared_cap, eff_private_cap, eff_total_cap)`.
+    - Explicit split caps always take precedence over legacy `max_pinned`.
+    - Passing only legacy `max_pinned` preserves total-pin cap behavior for older callers.
+    - Default (all None) uses independent 3 + 3 caps (`shared <= 3`, `private <= 3`).
+    """
+    legacy_mode = (
+        max_shared_pinned is None
+        and max_private_pinned is None
+        and max_pinned is not None
+    )
+    eff_shared = max(
+        0,
+        int(DEFAULT_MAX_SHARED_PINNED if max_shared_pinned is None else max_shared_pinned),
+    )
+    eff_private = max(
+        0,
+        int(DEFAULT_MAX_PRIVATE_PINNED if max_private_pinned is None else max_private_pinned),
+    )
+    eff_total = max(0, int(max_pinned)) if legacy_mode else (eff_shared + eff_private)
+    return legacy_mode, eff_shared, eff_private, eff_total
+
+
+def _format_l1_entry(line: str, *, is_pinned: bool, pin_line_max_chars: int) -> str:
+    if is_pinned and pin_line_max_chars > 0 and len(line) > pin_line_max_chars:
+        return trim_text(line, pin_line_max_chars)
+    return line
 
 
 def _normalize_tags(tags: Any) -> str:
@@ -544,6 +584,118 @@ class MemoryPalace:
                 "updated_at": ts,
             }
 
+    def reprioritize_drawer(
+        self,
+        drawer_id: int,
+        *,
+        persona: Optional[str] = None,
+        importance: Optional[int] = None,
+        pinned: Optional[bool] = None,
+        reason: str = "",
+        confirm_shared: bool = False,
+        allow_cross_scope: bool = False,
+        enforce_shared_guard: bool = True,
+    ) -> Dict[str, Any]:
+        """Non-destructively updates L1 wakeup priority (importance/pinned) without touching body or timestamps.
+
+        Two-stage shared guardrail (when `enforce_shared_guard=True` and target drawer is `shared`):
+        - Every shared priority change requires a non-empty `reason`.
+        - High-impact shared changes (involving `pinned=True` or `importance=5`) additionally
+          require `confirm_shared=True` (following council consensus or owner emergency approval).
+        - Persona-private drawers remain fully self-managed with zero extra friction.
+        """
+        if importance is None and pinned is None:
+            raise ValueError("At least one of importance or pinned must be provided")
+        if importance is not None and isinstance(importance, bool):
+            raise ValueError("importance must be an integer between 1 and 5")
+
+        allowed = self.registry.allowed_scopes(persona, "default")
+        clean_reason = str(reason or "").strip()
+        with self.storage.write_tx() as conn:
+            row = conn.execute(
+                "SELECT id, scope, wing, room, title, importance, pinned, status, updated_at FROM drawers WHERE id = ?",
+                (int(drawer_id),),
+            ).fetchone()
+            if not row:
+                raise ValueError(f"Drawer #{drawer_id} not found")
+            if not allow_cross_scope and row["scope"] not in allowed:
+                raise PermissionError(f"Access denied for drawer #{drawer_id} in scope {row['scope']}")
+            if row["status"] != "active":
+                raise ValueError(
+                    f"Drawer #{drawer_id} is {row['status']}; only active drawers can be reprioritized"
+                )
+
+            old_imp = int(row["importance"])
+            old_pin = int(row["pinned"])
+            new_imp = max(1, min(5, int(importance))) if importance is not None else old_imp
+            new_pin = (1 if pinned else 0) if pinned is not None else old_pin
+            rid = int(row["id"])
+
+            if new_imp == old_imp and new_pin == old_pin:
+                return {
+                    "ok": True,
+                    "changed": False,
+                    "id": rid,
+                    "scope": row["scope"],
+                    "wing": row["wing"],
+                    "room": row["room"],
+                    "title": row["title"],
+                    "old_importance": old_imp,
+                    "importance": new_imp,
+                    "old_pinned": bool(old_pin),
+                    "pinned": bool(new_pin),
+                    "reason": clean_reason,
+                    "status": row["status"],
+                    "updated_at": row["updated_at"],
+                }
+
+            if enforce_shared_guard and row["scope"] == self.registry.shared_scope:
+                if not clean_reason:
+                    raise ValueError(
+                        "Shared drawer reprioritization requires a non-empty reason."
+                    )
+                is_high_impact = (
+                    old_pin == 1
+                    or new_pin == 1
+                    or old_imp == 5
+                    or new_imp == 5
+                )
+                if is_high_impact and not confirm_shared:
+                    raise ValueError(
+                        "Reprioritizing pinned or importance=5 shared drawers requires "
+                        "confirm_shared=True (after persona consensus or owner approval)."
+                    )
+
+            upd = conn.execute(
+                """
+                UPDATE drawers
+                SET importance = ?, pinned = ?
+                WHERE id = ? AND status = 'active'
+                """,
+                (new_imp, new_pin, rid),
+            )
+            if upd.rowcount != 1:
+                raise ValueError(
+                    f"Drawer #{drawer_id} state changed concurrently; reprioritize aborted"
+                )
+
+            return {
+                "ok": True,
+                "changed": True,
+                "id": rid,
+                "scope": row["scope"],
+                "wing": row["wing"],
+                "room": row["room"],
+                "title": row["title"],
+                "old_importance": old_imp,
+                "importance": new_imp,
+                "old_pinned": bool(old_pin),
+                "pinned": bool(new_pin),
+                "reason": clean_reason,
+                "status": row["status"],
+                "updated_at": row["updated_at"],
+            }
+
     # ------------------------------------------------------------------
     # L0 + L1 Wakeup & L1.5 Map
     # ------------------------------------------------------------------
@@ -611,11 +763,16 @@ class MemoryPalace:
         self,
         *,
         persona: Optional[str] = None,
-        max_chars: int = 1400,
+        max_chars: int = DEFAULT_WAKEUP_MAX_CHARS,
         max_highlights: int = 12,
+        max_shared_pinned: Optional[int] = None,
+        max_private_pinned: Optional[int] = None,
+        max_pinned: Optional[int] = None,
         lounge_limit: int = 3,
         private_limit: int = 4,
+        pin_line_max_chars: int = DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS,
         include_map: bool = True,
+        include_health_signal: bool = True,
     ) -> Dict[str, Any]:
         pid = self.registry.resolve_persona_id(persona)
         p_scope = None if pid == self.registry.shared_scope else f"persona:{pid}"
@@ -657,6 +814,72 @@ class MemoryPalace:
             (*scopes, max_highlights),
         ).fetchall()
 
+        density_rows = self.storage.conn.execute(
+            f"""
+            SELECT
+              scope,
+              COUNT(*) AS total_anchors,
+              SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END) AS pinned_count
+            FROM drawers
+            WHERE scope IN ({placeholders})
+              AND status = 'active'
+              AND wing != 'lounge'
+              AND (pinned = 1 OR importance >= 4)
+            GROUP BY scope
+            """,
+            scopes,
+        ).fetchall()
+        shared_anchors = 0
+        private_anchors = 0
+        shared_pinned = 0
+        private_pinned = 0
+        for dr in density_rows:
+            cnt = int(dr["total_anchors"] or 0)
+            pins = int(dr["pinned_count"] or 0)
+            if dr["scope"] == self.registry.shared_scope:
+                shared_anchors += cnt
+                shared_pinned += pins
+            else:
+                private_anchors += cnt
+                private_pinned += pins
+        total_anchors = shared_anchors + private_anchors
+        pinned_count = shared_pinned + private_pinned
+        safe_max_highlights = max(0, int(max_highlights))
+        legacy_pin_mode, eff_shared_pin_cap, eff_private_pin_cap, eff_total_pin_cap = _resolve_pin_limits(
+            max_shared_pinned=max_shared_pinned,
+            max_private_pinned=max_private_pinned,
+            max_pinned=max_pinned,
+        )
+        anchor_overflow = max(0, total_anchors - safe_max_highlights)
+        shared_pinned_overflow = max(0, shared_pinned - eff_shared_pin_cap)
+        private_pinned_overflow = max(0, private_pinned - eff_private_pin_cap)
+        if legacy_pin_mode:
+            pinned_overflow = max(0, pinned_count - eff_total_pin_cap)
+        else:
+            pinned_overflow = shared_pinned_overflow + private_pinned_overflow
+
+        health_parts: List[str] = []
+        if anchor_overflow > 0:
+            health_parts.append(
+                f"anchors={total_anchors}/{safe_max_highlights} [S:{shared_anchors} P:{private_anchors}]"
+            )
+        if legacy_pin_mode:
+            if pinned_overflow > 0:
+                health_parts.append(
+                    f"pinned={pinned_count}/{eff_total_pin_cap} [S:{shared_pinned} P:{private_pinned}]"
+                )
+        else:
+            if shared_pinned_overflow > 0:
+                health_parts.append(f"S_pin={shared_pinned}/{eff_shared_pin_cap}")
+            if private_pinned_overflow > 0:
+                health_parts.append(f"P_pin={private_pinned}/{eff_private_pin_cap}")
+        health_warning = (
+            f"HEALTH[crowded]: {', '.join(health_parts)} (S:council/P:self)"
+            if health_parts
+            else ""
+        )
+        health_line = health_warning if include_health_signal else ""
+
         recent_lounge = (
             self.storage.conn.execute(
                 """
@@ -685,12 +908,21 @@ class MemoryPalace:
             f"- #{m['id']}[{m['room']}|{m['author']}] {m['title']}"
             for m in recent_lounge
         ]
+        safe_pin_line_cap = max(0, int(pin_line_max_chars))
         private_items = [
-            f"- #{p['id']}[P{'*' if p['pinned'] else ''}|{p['wing']}/{p['room']}] {p['title']}"
+            _format_l1_entry(
+                f"- #{p['id']}[P{'*' if p['pinned'] else ''}|{p['wing']}/{p['room']}] {p['title']}",
+                is_pinned=bool(p["pinned"]),
+                pin_line_max_chars=safe_pin_line_cap,
+            )
             for p in private_rows
         ]
         anchor_items = [
-            f"- #{h['id']}[{'S' if h['scope'] == self.registry.shared_scope else 'P'}{'*' if h['pinned'] else ''}|{h['wing']}/{h['room']}] {h['title']}"
+            _format_l1_entry(
+                f"- #{h['id']}[{'S' if h['scope'] == self.registry.shared_scope else 'P'}{'*' if h['pinned'] else ''}|{h['wing']}/{h['room']}] {h['title']}",
+                is_pinned=bool(h["pinned"]),
+                pin_line_max_chars=safe_pin_line_cap,
+            )
             for h in highlights
             if int(h["id"]) not in private_ids
         ]
@@ -711,6 +943,8 @@ class MemoryPalace:
             full_sections.append("L1[anchors]:\n" + "\n".join(anchor_items))
         if map_line:
             full_sections.append(map_line)
+        if health_line:
+            full_sections.append(health_line)
         full_text = "\n".join(full_sections)
 
         if max_chars <= 0 or len(full_text) <= max_chars:
@@ -769,16 +1003,31 @@ class MemoryPalace:
                         used_chars += 1 + len(sec_p)
 
                 rem_for_anchors = max_chars - used_chars - 1
-                if has_anchors and rem_for_anchors > 24:
-                    map_reserve = (1 + len(map_line)) if (map_line and rem_for_anchors > len(map_line) + 140) else 0
-                    sec_a = self._pack_section("L1[anchors]:", anchor_items, rem_for_anchors - map_reserve)
+                health_reserve = (
+                    (1 + len(health_line))
+                    if (health_line and rem_for_anchors > len(health_line) + 90)
+                    else 0
+                )
+                if has_anchors and (rem_for_anchors - health_reserve) > 24:
+                    avail_for_a_and_map = rem_for_anchors - health_reserve
+                    map_reserve = (
+                        (1 + len(map_line))
+                        if (map_line and avail_for_a_and_map > len(map_line) + 140)
+                        else 0
+                    )
+                    sec_a = self._pack_section("L1[anchors]:", anchor_items, avail_for_a_and_map - map_reserve)
                     if sec_a:
                         packed_sections.append(sec_a)
                         used_chars += 1 + len(sec_a)
 
-                if map_line and used_chars + 1 + len(map_line) <= max_chars:
+                health_tail_reserve = (1 + len(health_line)) if health_reserve > 0 else 0
+                if map_line and used_chars + 1 + len(map_line) + health_tail_reserve <= max_chars:
                     packed_sections.append(map_line)
                     used_chars += 1 + len(map_line)
+
+                if health_line and used_chars + 1 + len(health_line) <= max_chars:
+                    packed_sections.append(health_line)
+                    used_chars += 1 + len(health_line)
 
                 text = "\n".join(packed_sections)
                 if len(text) > max_chars:
@@ -794,6 +1043,20 @@ class MemoryPalace:
             "private_count": len(private_rows),
             "lounge_count": len(recent_lounge),
             "room_count": len(rooms),
+            "anchor_total": total_anchors,
+            "anchor_overflow": anchor_overflow,
+            "shared_anchor_count": shared_anchors,
+            "private_anchor_count": private_anchors,
+            "pinned_count": pinned_count,
+            "shared_pinned_count": shared_pinned,
+            "private_pinned_count": private_pinned,
+            "max_shared_pinned": eff_shared_pin_cap,
+            "max_private_pinned": eff_private_pin_cap,
+            "shared_pinned_overflow": shared_pinned_overflow,
+            "private_pinned_overflow": private_pinned_overflow,
+            "pinned_overflow": pinned_overflow,
+            "health_warning": health_warning,
+            "health_signal_included": bool(health_line and health_line in text),
         }
 
     # ------------------------------------------------------------------
@@ -1107,9 +1370,11 @@ class MemoryPalace:
         self,
         *,
         persona: Optional[str] = None,
-        max_chars: int = 1400,
+        max_chars: int = DEFAULT_WAKEUP_MAX_CHARS,
         max_highlights: int = 12,
-        max_pinned: int = 5,
+        max_shared_pinned: Optional[int] = None,
+        max_private_pinned: Optional[int] = None,
+        max_pinned: Optional[int] = None,
         max_rooms: int = 20,
         body_scan_limit: int = 300,
     ) -> Dict[str, Any]:
@@ -1220,8 +1485,19 @@ class MemoryPalace:
             """,
             scopes,
         ).fetchall()
-        pinned_count = sum(1 for r in anchor_rows if int(r["pinned"]) == 1)
+        shared_pinned_count = sum(
+            1 for r in anchor_rows if int(r["pinned"]) == 1 and r["scope"] == self.registry.shared_scope
+        )
+        private_pinned_count = sum(
+            1 for r in anchor_rows if int(r["pinned"]) == 1 and r["scope"] != self.registry.shared_scope
+        )
+        pinned_count = shared_pinned_count + private_pinned_count
         high_imp_count = len(anchor_rows)
+        legacy_pin_mode, eff_shared_pin_cap, eff_private_pin_cap, eff_total_pin_cap = _resolve_pin_limits(
+            max_shared_pinned=max_shared_pinned,
+            max_private_pinned=max_private_pinned,
+            max_pinned=max_pinned,
+        )
         overflow_anchors = [
             {
                 "id": int(r["id"]),
@@ -1233,15 +1509,35 @@ class MemoryPalace:
             for r in anchor_rows[max_highlights:]
         ]
 
-        if pinned_count > max_pinned:
-            findings.append(
-                {
-                    "level": "warn",
-                    "code": "pinned_overload",
-                    "message": f"고정(pinned) 서랍이 {pinned_count}건으로 권장 한도({max_pinned}건)를 초과했습니다.",
-                    "hint": "영구 핵심 3~5건만 pinned로 유지하고 나머지는 중요도 3~4로 낮추십시오.",
-                }
-            )
+        if legacy_pin_mode:
+            if pinned_count > eff_total_pin_cap:
+                findings.append(
+                    {
+                        "level": "warn",
+                        "code": "pinned_overload",
+                        "message": f"고정(pinned) 서랍이 {pinned_count}건으로 권장 한도({eff_total_pin_cap}건)를 초과했습니다.",
+                        "hint": "영구 핵심 서랍만 pinned로 유지하고 나머지는 중요도 3~4로 낮추십시오.",
+                    }
+                )
+        else:
+            if shared_pinned_count > eff_shared_pin_cap:
+                findings.append(
+                    {
+                        "level": "warn",
+                        "code": "shared_pinned_overload",
+                        "message": f"공용 고정(shared pinned) 서랍이 {shared_pinned_count}건으로 권장 한도({eff_shared_pin_cap}건)를 초과했습니다.",
+                        "hint": "공용 고정 서랍은 전원 합의(비상 시 주인님 승인) 후 핵심 3건 이내로 유지하십시오.",
+                    }
+                )
+            if private_pinned_count > eff_private_pin_cap:
+                findings.append(
+                    {
+                        "level": "warn",
+                        "code": "private_pinned_overload",
+                        "message": f"사적 고정(private pinned) 서랍이 {private_pinned_count}건으로 권장 한도({eff_private_pin_cap}건)를 초과했습니다.",
+                        "hint": "private/bond·profile은 감쇠 면제로 보호되므로 최신성 여백 1칸을 남겨 3건 이내로 자율 조율하십시오.",
+                    }
+                )
         if overflow_anchors:
             findings.append(
                 {
@@ -1251,7 +1547,7 @@ class MemoryPalace:
                         f"고중요도/고정 서랍이 {high_imp_count}건으로 wakeup 앵커 한도({max_highlights}건)를 "
                         f"{len(overflow_anchors)}건 초과해 일부가 부팅 시 가려집니다."
                     ),
-                    "hint": "오래된 결정 서랍은 supersede로 갱신하거나 archive로 정리하십시오.",
+                    "hint": "오래된 결정 서랍은 supersede로 갱신하거나 reprioritize로 정리하십시오.",
                 }
             )
 
@@ -1260,6 +1556,9 @@ class MemoryPalace:
             persona=pid,
             max_chars=1_000_000,
             max_highlights=max_highlights,
+            max_shared_pinned=max_shared_pinned,
+            max_private_pinned=max_private_pinned,
+            max_pinned=max_pinned,
         )
         raw_chars = len(raw_wakeup["text"])
         usage_pct = round((raw_chars / max(1, max_chars)) * 100.0, 1)
@@ -1403,7 +1702,12 @@ class MemoryPalace:
             },
             "l1_anchors": {
                 "pinned_count": pinned_count,
-                "max_pinned": max_pinned,
+                "max_pinned": eff_total_pin_cap,
+                "shared_pinned_count": shared_pinned_count,
+                "max_shared_pinned": eff_shared_pin_cap,
+                "private_pinned_count": private_pinned_count,
+                "max_private_pinned": eff_private_pin_cap,
+                "pin_limit_mode": "legacy_total" if legacy_pin_mode else "split",
                 "high_importance_count": high_imp_count,
                 "max_highlights": max_highlights,
                 "overflow_count": len(overflow_anchors),

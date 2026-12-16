@@ -1,6 +1,6 @@
 """Method of Loci — Zero-dependency app-neutral memory palace & persona hub."""
 
-__version__ = "4.3.0"
+__version__ = "4.4.0"
 DEFAULT_GITHUB_REPO = "sinanzoo2nd/MethodOfLoci"
 
 from .addons import (
@@ -115,7 +115,15 @@ from .mood import (
     normalize_mood,
     normalize_pose,
 )
-from .palace import DEFAULT_SOURCE_APP, MemoryPalace, VALID_HALLS
+from .palace import (
+    DEFAULT_MAX_PRIVATE_PINNED,
+    DEFAULT_MAX_SHARED_PINNED,
+    DEFAULT_SOURCE_APP,
+    DEFAULT_WAKEUP_MAX_CHARS,
+    DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS,
+    MemoryPalace,
+    VALID_HALLS,
+)
 from .prompt_lint import (
     ADDON_HARD_CAP_CHARS,
     ADDON_RECOMMENDED_CHARS,
@@ -442,6 +450,10 @@ __all__ = [
     "DEFAULT_MAX_UNAPPROVED_DAYS",
     "DEFAULT_MAX_UNAPPROVED_DRAFTS",
     "DEFAULT_WEEKLY_BACKUP_DAYS",
+    "DEFAULT_MAX_PRIVATE_PINNED",
+    "DEFAULT_MAX_SHARED_PINNED",
+    "DEFAULT_WAKEUP_MAX_CHARS",
+    "DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS",
     "DirectLLMProvider",
     "EMPTY_TEMPLATE_SKELETON",
     "ENCRYPTED_ARCHIVE_MAGIC",

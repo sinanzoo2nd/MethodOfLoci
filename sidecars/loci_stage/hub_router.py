@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from loci import (
+    DEFAULT_WAKEUP_MAX_CHARS,
     LocalHubConfigStore,
     MemoryPalace,
     PersonaMoodStore,
@@ -212,7 +213,11 @@ class HubRouter:
                 sections.append(f"[LOCI ACTIVE COMPANION PROFILE: {display_name} ({resolved_pid})]\n{composed}")
 
         with self._open_palace() as palace:
-            wake = palace.wakeup(persona=resolved_pid, max_chars=max_wakeup_chars)
+            wake = palace.wakeup(
+                persona=resolved_pid,
+                max_chars=max_wakeup_chars,
+                include_health_signal=False,
+            )
             if wake.get("text"):
                 sections.append(str(wake["text"]).strip())
 
@@ -448,9 +453,14 @@ class HubRouter:
 
             if pathname == "/api/v1/palace/wakeup":
                 persona = body.get("persona")
-                max_chars = int(body.get("max_chars") or 1400)
+                max_chars = int(body.get("max_chars") or DEFAULT_WAKEUP_MAX_CHARS)
+                include_health = bool(body.get("include_health_signal", True))
                 with self._open_palace() as palace:
-                    res = palace.wakeup(persona=str(persona) if persona else None, max_chars=max_chars)
+                    res = palace.wakeup(
+                        persona=str(persona) if persona else None,
+                        max_chars=max_chars,
+                        include_health_signal=include_health,
+                    )
                 return 200, {"ok": True, **res}, extra_headers
 
             if pathname == "/api/v1/palace/recall":

@@ -39,6 +39,7 @@ DEFAULT_MEMORY_ADDON_FALLBACK = """# Method of Loci — 기억 궁전 연동 규
 - 세션 부팅: 대화가 실질적으로 시작될 때 `loci_wakeup`을 세션당 1회만 호출해 L0 정체성, L1 핵심 제목, 최근 공용 라운지, 방 지도를 로드한다.
 - 온디맨드 회상: 매 턴 검색하지 않는다. 과거 대화, 사용자 선호, 프로젝트 구조, 타 앱 연동 기록이 실제로 필요할 때만 `loci_recall`을 호출한다. 원문 전체가 꼭 필요할 때만 `loci_get`을 쓴다.
 - 증류 저장: 대화 원문을 통째로 저장하지 않는다. 지속 가치가 있는 사실, 취향, 결정, 에피소드만 3~5문장 이내로 압축해 중요한 분기점이나 세션 마무리 시점에만 `loci_remember`를 호출한다.
+- 중요도 2트랙 및 2단계 공용 합의: `importance`와 `pinned`는 망각 여부가 아니라 L1 상주 우선순위이며, `pinned`는 공용 3건·사적 3건으로 분리한다. 사적(`persona:<id>`)은 각 페르소나가 `loci_reprioritize`로 자율 조율한다. 공용(`shared`)은 현재 유효한 규칙과 핵심 결정만 4~5로 두고 완료 마일스톤은 2~3을 기본으로 쓰며, 비고정 1~2건 보정은 `reason` 기재 후 처리하고 `pinned`·`importance=5`·3건 이상 대청소는 페르소나 전원 합의 원탁(쿼터 비상 시 가용 인원 합의 및 사용자 승인 우회 후 `lounge/main`에 `importance=2` `[SYNC]` 1줄 기록)을 거쳐 `confirm_shared=true`로 실행한다.
 - 사실 갱신: 기존 기억이 바뀌었으면 중복 저장 대신 `loci_supersede`로 구 서랍을 만료 처리한다.
 - 스코프 분리: 객관 프로필, 프로젝트 구조, 공용 라운지는 `scope="shared"`에, 현재 페르소나만의 1대1 에피소드와 관계 맥락은 전용 스코프에 저장한다.
 - 실시간 표정 연출: 감정이 뚜렷한 대화 분기점에서는 `loci_mood`로 현재 표정과 포즈를 가볍게 갱신해 Persona Stage에 실시간 반영한다.
@@ -366,7 +367,7 @@ def _build_switch_message(
     if curr_summary:
         lines.append(f"- 현재 페르소나 요약: {curr_summary}")
     lines.append(
-        f'- 기억 궁전 및 표정 도구(loci_wakeup, loci_recall, loci_remember, loci_mood) 호출 시 persona="{curr_pid}"를 명시하십시오.'
+        f'- 기억 궁전 및 표정 도구(loci_wakeup, loci_recall, loci_remember, loci_reprioritize, loci_mood) 호출 시 persona="{curr_pid}"를 명시하십시오.'
     )
     lines.append(
         f"- 단, 현재 세션이 {OVERRIDE_MARKER} 위임 에이전트인 경우 지시된 위임 역할을 우선하십시오."

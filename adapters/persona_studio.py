@@ -4183,9 +4183,15 @@ class PersonaStudioApp:
                 ),
                 (
                     "L1 부팅 앵커",
-                    f"고정 {a['pinned_count']}/{a['max_pinned']} · 고중요 {a['high_importance_count']}/{a['max_highlights']}",
-                    f"가려짐 {a['overflow_count']}건",
-                    VoltTheme.WARN if (a["overflow_count"] > 0 or a["pinned_count"] > a["max_pinned"]) else VoltTheme.INK_STRONG,
+                    f"고정 S:{a.get('shared_pinned_count', 0)}/{a.get('max_shared_pinned', 3)} · P:{a.get('private_pinned_count', 0)}/{a.get('max_private_pinned', 3)}",
+                    f"고중요 {a['high_importance_count']}/{a['max_highlights']} · 가려짐 {a['overflow_count']}건",
+                    VoltTheme.WARN
+                    if (
+                        a["overflow_count"] > 0
+                        or a.get("shared_pinned_count", 0) > a.get("max_shared_pinned", 3)
+                        or a.get("private_pinned_count", 0) > a.get("max_private_pinned", 3)
+                    )
+                    else VoltTheme.INK_STRONG,
                 ),
                 (
                     "방 지도 (MAP)",

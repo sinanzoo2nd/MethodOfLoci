@@ -1,7 +1,7 @@
 """Zero-dependency JSON-RPC 2.0 stdio MCP server for Method of Loci.
 
 Designed specifically for low-token tiers (e.g., PRO):
-- Exposes only 6 compact tools to minimize system-prompt schema overhead.
+- Exposes only 8 compact tools to minimize system-prompt schema overhead.
 - Supports both standard MCP newline-delimited JSON and Content-Length framed stdio.
 - Uses pure Python stdlib; shares palace.db safely across apps via SQLite WAL.
 """
@@ -20,7 +20,7 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
-from loci import CANONICAL_MOODS, DEFAULT_DB_PATH, MemoryPalace, PersonaMoodStore
+from loci import CANONICAL_MOODS, DEFAULT_DB_PATH, DEFAULT_WAKEUP_MAX_CHARS, MemoryPalace, PersonaMoodStore
 from loci.palace import DEFAULT_SOURCE_APP
 from loci.prompt_privacy import (
     IdentityVerificationError,
@@ -117,7 +117,10 @@ MCP_TOOLS: List[Dict[str, Any]] = [
             "type": "object",
             "properties": {
                 "persona": {"type": "string", "description": "Active persona id/alias (omit to use default_persona)"},
-                "max_chars": {"type": "integer", "description": "Character budget cap (default: 1400)"},
+                "max_chars": {
+                    "type": "integer",
+                    "description": f"Character budget cap (default: {DEFAULT_WAKEUP_MAX_CHARS})",
+                },
             },
         },
     },
@@ -181,8 +184,14 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "hall": {"type": "string", "enum": ["fact", "preference", "decision", "episode", "chat", "emotion", "rule"]},
                 "author": {"type": "string", "description": "Speaker/author (user, assistant, persona id)"},
                 "tags": {"type": "string", "description": "Comma-separated keywords"},
-                "importance": {"type": "integer", "description": "1-5 (4-5 surface in wakeup)"},
-                "pinned": {"type": "boolean", "description": "Pin in L1 wakeup"},
+                "importance": {
+                    "type": "integer",
+                    "description": "1-5 L1 priority (default 3; 4-5 surface in wakeup — shared: active rules/core anchors only, use 2-3 for completed milestones; private: self-judged)",
+                },
+                "pinned": {
+                    "type": "boolean",
+                    "description": "Pin in L1 wakeup (recommended <=3 shared, <=3 private)",
+                },
             },
             "required": ["title"],
         },
@@ -204,9 +213,44 @@ MCP_TOOLS: List[Dict[str, Any]] = [
                 "body": {"type": "string", "description": "Updated fact content"},
                 "persona": {"type": "string", "description": "Active persona id/alias (omit to use default_persona)"},
                 "tags": {"type": "string", "description": "Updated tags (optional)"},
-                "importance": {"type": "integer", "description": "Updated importance 1-5 (optional)"},
+                "importance": {"type": "integer", "description": "Updated L1 priority 1-5 (optional)"},
+                "pinned": {"type": "boolean", "description": "Updated L1 pin flag (optional)"},
             },
             "required": ["old_id", "body"],
+        },
+    },
+    {
+        "name": "loci_reprioritize",
+        "description": (
+            "Non-destructively adjust L1 wakeup priority (importance/pinned) of an active drawer without altering body or timestamps. "
+            "Private drawers: fully self-managed. Shared drawers: always require reason; changing pinned or importance=5 also requires confirm_shared=true after persona consensus (or owner emergency approval)."
+        ),
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "integer", "description": "Active drawer ID"},
+                "importance": {
+                    "type": "integer",
+                    "description": "New L1 priority 1-5 (optional; 4-5 surface in wakeup, 2-3 library)",
+                },
+                "pinned": {"type": "boolean", "description": "Pin/unpin in L1 wakeup (optional)"},
+                "reason": {
+                    "type": "string",
+                    "description": "Brief reason (required for shared drawers; optional for private)",
+                },
+                "confirm_shared": {
+                    "type": "boolean",
+                    "description": "Set true after persona consensus (or owner emergency approval) when changing pinned or importance=5 shared drawers",
+                },
+                "persona": {"type": "string", "description": "Active persona id/alias (omit to use default_persona)"},
+            },
+            "required": ["id"],
         },
     },
     {
@@ -265,6 +309,30 @@ MCP_TOOLS: List[Dict[str, Any]] = [
         },
     },
 ]
+
+
+def _parse_optional_bool(val: Any, *, field_name: str = "pinned") -> Optional[bool]:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int) and val in (0, 1):
+        return bool(val)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in ("true", "1", "yes", "on"):
+            return True
+        if low in ("false", "0", "no", "off"):
+            return False
+    raise ValueError(f"{field_name} must be a boolean")
+
+
+def _parse_optional_int(val: Any, *, field_name: str = "importance") -> Optional[int]:
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise ValueError(f"{field_name} must be an integer")
+    return int(val)
 
 
 def _format_recall_compact(rows: List[Dict[str, Any]]) -> str:
@@ -377,7 +445,7 @@ class LociMCPServer:
             if name == "loci_wakeup":
                 res = self.palace.wakeup(
                     persona=persona,
-                    max_chars=int(args.get("max_chars") or 1400),
+                    max_chars=int(args.get("max_chars") or DEFAULT_WAKEUP_MAX_CHARS),
                 )
                 return res["text"], False
 
@@ -425,8 +493,8 @@ class LociMCPServer:
                     title=str(args["title"]),
                     body=str(args.get("body") or ""),
                     tags=args.get("tags") or "",
-                    importance=int(args.get("importance") or 3),
-                    pinned=bool(args.get("pinned", False)),
+                    importance=_parse_optional_int(args.get("importance"), field_name="importance") or 3,
+                    pinned=bool(_parse_optional_bool(args.get("pinned"), field_name="pinned") or False),
                 )
                 return (
                     f"{res['action']} #{res['id']} [{res['scope']}|{res['wing']}/{res['room']}] {res['title']}",
@@ -440,11 +508,31 @@ class LociMCPServer:
                     title=args.get("title"),
                     body=str(args.get("body") or ""),
                     tags=args.get("tags"),
-                    importance=args.get("importance"),
+                    importance=_parse_optional_int(args.get("importance"), field_name="importance"),
+                    pinned=_parse_optional_bool(args.get("pinned"), field_name="pinned"),
                     source_app=active_source_app,
                 )
                 return (
                     f"superseded #{res['old_id']} -> #{res['new_id']} [{res['scope']}|{res['wing']}/{res['room']}] {res['title']}",
+                    False,
+                )
+
+            if name == "loci_reprioritize":
+                res = self.palace.reprioritize_drawer(
+                    int(args["id"]),
+                    persona=persona,
+                    importance=_parse_optional_int(args.get("importance"), field_name="importance"),
+                    pinned=_parse_optional_bool(args.get("pinned"), field_name="pinned"),
+                    reason=str(args.get("reason") or ""),
+                    confirm_shared=bool(
+                        _parse_optional_bool(args.get("confirm_shared"), field_name="confirm_shared") or False
+                    ),
+                )
+                verb = "reprioritized" if res.get("changed", True) else "unchanged"
+                return (
+                    f"{verb} #{res['id']} [{res['scope']}|{res['wing']}/{res['room']}] "
+                    f"imp={res['old_importance']}->{res['importance']} "
+                    f"pinned={res['old_pinned']}->{res['pinned']} {res['title']}",
                     False,
                 )
 

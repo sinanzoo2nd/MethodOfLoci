@@ -66,7 +66,7 @@ _NUMBERED_HEADING_RE = re.compile(r"^#{1,6}\s+\d+(?:\.\d+)*[\.\)\s]+")
 _BOLD_MD_RE = re.compile(r"\*\*[^*\n]+\*\*")
 _HTML_TAG_RE = re.compile(r"<(?:br|div|span|p|b|i|u|strong|em|hr|table|tr|td|th|details|summary)\b[^>]*>", re.IGNORECASE)
 _APP_BOUND_CORE_PATTERNS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
-    ("mcp_tool_reference", re.compile(r"\b(?:loci_wakeup|loci_recall|loci_get|loci_remember|loci_supersede|loci_mood|palace\.db)\b")),
+    ("mcp_tool_reference", re.compile(r"\b(?:loci_wakeup|loci_recall|loci_get|loci_remember|loci_supersede|loci_reprioritize|loci_mood|palace\.db)\b")),
     ("antigravity_agents_reference", re.compile(r"\bAGENTS\.md\b|\[LOCI_PERSONA_OVERRIDE\]")),
     ("markdown_doc_rule_in_core", re.compile(r"\.md\s*파일.*토큰|마크다운\s*파일\s*작성\s*시")),
 )

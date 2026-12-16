@@ -22,6 +22,8 @@ from loci import (
     DEFAULT_CASUAL_TIMEOUT_SEC,
     DEFAULT_DB_PATH,
     DEFAULT_PERSONAS_DIR,
+    DEFAULT_WAKEUP_MAX_CHARS,
+    DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS,
     MemoryPalace,
     PersonaMoodStore,
     PersonaStore,
@@ -94,11 +96,20 @@ def _format_doctor_report(rep: dict) -> str:
     s = rep["search_hygiene"]
     st = rep["storage"]
 
+    if a.get("pin_limit_mode") == "legacy_total":
+        pin_desc = f"pinned={a['pinned_count']}/{a['max_pinned']}"
+    else:
+        pin_desc = (
+            f"pinned=S:{a.get('shared_pinned_count', 0)}/{a.get('max_shared_pinned', 3)} "
+            f"P:{a.get('private_pinned_count', 0)}/{a.get('max_private_pinned', 3)} "
+            f"(total {a['pinned_count']}/{a['max_pinned']})"
+        )
+
     lines = [
         f"[LOCI DOCTOR | {rep['grade']} | persona={rep['persona']}]",
         f"  SQLite integrity : {rep['sqlite_integrity']} · FTS5: {rep.get('fts_integrity', 'ok')}",
         f"  Drawers          : active={c['active_scoped']} (global active={c['active_global']}, superseded={c['superseded_global']}, archived={c['archived_global']})",
-        f"  L1 anchors       : pinned={a['pinned_count']}/{a['max_pinned']} · high_imp={a['high_importance_count']}/{a['max_highlights']} (overflow={a['overflow_count']})",
+        f"  L1 anchors       : {pin_desc} · high_imp={a['high_importance_count']}/{a['max_highlights']} (overflow={a['overflow_count']})",
         f"  Wakeup budget    : {w['raw_chars']}/{w['max_chars']} chars ({w['usage_pct']}%, ~{w['est_tokens']} tok, truncated={w['truncated']})",
         f"  Room map         : {r['count']}/{r['max_rooms']} rooms (singleton={r['singleton_count']})",
         f"  Search hygiene   : untagged={s['untagged_active_count']} · dup_groups={len(s['duplicate_title_groups'])} · body_scan_overflow={s['body_scan_overflow']}",
@@ -128,10 +139,15 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s_wake = sub.add_parser("wakeup", help="Load compact L0+L1 memory bundle")
-    s_wake.add_argument("--max-chars", type=int, default=1400)
+    s_wake.add_argument("--max-chars", type=int, default=DEFAULT_WAKEUP_MAX_CHARS)
     s_wake.add_argument("--max-highlights", type=int, default=12)
+    s_wake.add_argument("--max-shared-pinned", type=int, default=None)
+    s_wake.add_argument("--max-private-pinned", type=int, default=None)
+    s_wake.add_argument("--max-pinned", type=int, default=None)
+    s_wake.add_argument("--pin-line-max-chars", type=int, default=DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS)
     s_wake.add_argument("--lounge-limit", type=int, default=3)
     s_wake.add_argument("--no-map", action="store_true")
+    s_wake.add_argument("--no-health-signal", action="store_true")
 
     s_map = sub.add_parser("map", help="Show wing/room structure counts")
     s_map.add_argument("--scope-mode", choices=["default", "private", "shared"], default="default")
@@ -187,6 +203,22 @@ def build_parser() -> argparse.ArgumentParser:
     s_sup.add_argument("--importance", type=int, default=None)
     s_sup.add_argument("--pinned", action="store_true", default=None)
 
+    s_rep = sub.add_parser(
+        "reprioritize",
+        help="Non-destructively adjust L1 wakeup priority (importance/pinned) of an active drawer",
+    )
+    s_rep.add_argument("id", type=int)
+    s_rep.add_argument("--importance", "-i", type=int, default=None)
+    rep_pin_group = s_rep.add_mutually_exclusive_group()
+    rep_pin_group.add_argument("--pinned", dest="pinned", action="store_true", default=None)
+    rep_pin_group.add_argument("--unpin", dest="pinned", action="store_false")
+    s_rep.add_argument("--reason", "-r", default="", help="Brief reason (required for shared drawers)")
+    s_rep.add_argument(
+        "--confirm-shared",
+        action="store_true",
+        help="Confirm high-impact shared change (pinned or importance=5) after consensus or owner approval",
+    )
+
     s_arch = sub.add_parser("archive", help="Archive or delete a drawer")
     s_arch.add_argument("id", type=int)
     s_arch.add_argument("--delete", action="store_true")
@@ -230,9 +262,11 @@ def build_parser() -> argparse.ArgumentParser:
     s_rst.add_argument("--no-verify", action="store_true", help="Skip SHA-256 and integrity verification")
 
     s_doc = sub.add_parser("doctor", help="Run read-only memory health & scaling diagnostics")
-    s_doc.add_argument("--max-chars", type=int, default=1400)
+    s_doc.add_argument("--max-chars", type=int, default=DEFAULT_WAKEUP_MAX_CHARS)
     s_doc.add_argument("--max-highlights", type=int, default=12)
-    s_doc.add_argument("--max-pinned", type=int, default=5)
+    s_doc.add_argument("--max-shared-pinned", type=int, default=None)
+    s_doc.add_argument("--max-private-pinned", type=int, default=None)
+    s_doc.add_argument("--max-pinned", type=int, default=None)
     s_doc.add_argument("--max-rooms", type=int, default=20)
     s_doc.add_argument("--strict", action="store_true", help="Exit non-zero on WARN findings as well as CRITICAL")
 
@@ -644,8 +678,13 @@ def main(argv: Optional[List[str]] = None) -> int:
                 persona=args.persona,
                 max_chars=args.max_chars,
                 max_highlights=args.max_highlights,
+                max_shared_pinned=args.max_shared_pinned,
+                max_private_pinned=args.max_private_pinned,
+                max_pinned=args.max_pinned,
                 lounge_limit=args.lounge_limit,
+                pin_line_max_chars=args.pin_line_max_chars,
                 include_map=not args.no_map,
+                include_health_signal=not args.no_health_signal,
             )
             _print_result(res if args.json else res["text"], args.json)
             return 0
@@ -751,6 +790,18 @@ def main(argv: Optional[List[str]] = None) -> int:
             _print_result(res, args.json)
             return 0
 
+        if args.cmd == "reprioritize":
+            res = palace.reprioritize_drawer(
+                args.id,
+                persona=args.persona,
+                importance=args.importance,
+                pinned=args.pinned,
+                reason=args.reason,
+                confirm_shared=args.confirm_shared,
+            )
+            _print_result(res, args.json)
+            return 0
+
         if args.cmd == "archive":
             res = palace.archive(args.id, persona=args.persona, hard_delete=args.delete)
             _print_result(res, args.json)
@@ -809,6 +860,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 persona=args.persona,
                 max_chars=args.max_chars,
                 max_highlights=args.max_highlights,
+                max_shared_pinned=args.max_shared_pinned,
+                max_private_pinned=args.max_private_pinned,
                 max_pinned=args.max_pinned,
                 max_rooms=args.max_rooms,
             )

@@ -204,8 +204,9 @@ class TestMethodOfLoci(unittest.TestCase):
 
             tools_resp = server.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             tool_names = [t["name"] for t in tools_resp["result"]["tools"]]
-            self.assertEqual(len(tool_names), 7)
+            self.assertEqual(len(tool_names), 8)
             self.assertIn("loci_wakeup", tool_names)
+            self.assertIn("loci_reprioritize", tool_names)
             self.assertIn("loci_mood", tool_names)
 
             rem_resp = server.handle_request(
@@ -494,6 +495,358 @@ class TestMethodOfLoci(unittest.TestCase):
         self.assertEqual(str(integrity).lower(), "ok")
         hits = self.palace.recall(query="updated final entry", persona="alpha", limit=10)
         self.assertGreaterEqual(len(hits), 2)
+
+    def test_wakeup_health_signal_crowded_suppression_and_budget_safety(self) -> None:
+        self.palace.set_identity("공용 L0 요약", scope="shared")
+        self.palace.set_identity("알파 L0 요약", scope="persona:alpha")
+
+        # Healthy state -> zero-byte health signal
+        self.palace.remember(
+            scope="shared",
+            wing="master",
+            room="rules",
+            title="활성 핵심 규칙",
+            body="핵심 헌법",
+            tags="rule",
+            importance=5,
+            pinned=True,
+        )
+        wake_ok = self.palace.wakeup(persona="alpha", max_chars=1400)
+        self.assertEqual(wake_ok["health_warning"], "")
+        self.assertFalse(wake_ok["health_signal_included"])
+        self.assertNotIn("HEALTH[crowded]", wake_ok["text"])
+
+        # Push shared anchors (11 total, 4 pinned) + private anchors (3 total, 2 pinned)
+        # Split 3+3 pin limits trigger S_pin=4/3 while private 2/3 stays healthy
+        shared_ids = []
+        for idx in range(10):
+            res = self.palace.remember(
+                scope="shared",
+                wing="projects",
+                room="milestones",
+                hall="decision",
+                title=f"과거 완료 마일스톤 #{idx}",
+                body=f"완료 보고서 {idx}",
+                tags=f"m{idx}",
+                importance=4,
+                pinned=(idx < 3),
+                dedupe=False,
+            )
+            shared_ids.append(res["id"])
+        for idx in range(3):
+            self.palace.remember(
+                persona="alpha",
+                wing="private",
+                room="bond",
+                hall="emotion",
+                title=f"알파 사적 기억 #{idx}",
+                body=f"소중한 기억 {idx}",
+                tags=f"p{idx}",
+                importance=4,
+                pinned=(idx < 2),
+                dedupe=False,
+            )
+
+        wake_crowded = self.palace.wakeup(persona="alpha", max_chars=1400)
+        self.assertEqual(wake_crowded["anchor_total"], 14)
+        self.assertEqual(wake_crowded["anchor_overflow"], 2)
+        self.assertEqual(wake_crowded["shared_anchor_count"], 11)
+        self.assertEqual(wake_crowded["private_anchor_count"], 3)
+        self.assertEqual(wake_crowded["pinned_count"], 6)
+        self.assertEqual(wake_crowded["shared_pinned_count"], 4)
+        self.assertEqual(wake_crowded["private_pinned_count"], 2)
+        self.assertEqual(wake_crowded["max_shared_pinned"], 3)
+        self.assertEqual(wake_crowded["max_private_pinned"], 3)
+        self.assertEqual(wake_crowded["shared_pinned_overflow"], 1)
+        self.assertEqual(wake_crowded["private_pinned_overflow"], 0)
+        self.assertEqual(wake_crowded["pinned_overflow"], 1)
+        self.assertTrue(wake_crowded["health_signal_included"])
+        self.assertLessEqual(len(wake_crowded["text"]), 1400)
+        self.assertIn("HEALTH[crowded]:", wake_crowded["text"])
+        self.assertIn("anchors=14/12 [S:11 P:3]", wake_crowded["text"])
+        self.assertIn("S_pin=4/3", wake_crowded["text"])
+        self.assertNotIn("P_pin=", wake_crowded["text"])
+
+        # Legacy max_pinned fallback stays compatible when explicitly supplied alone
+        wake_legacy = self.palace.wakeup(persona="alpha", max_chars=1400, max_pinned=5)
+        self.assertIn("pinned=6/5 [S:4 P:2]", wake_legacy["text"])
+
+        # Suppressed mode (e.g., RisuAI RP context) keeps metadata but omits line from prompt text
+        wake_muted = self.palace.wakeup(persona="alpha", max_chars=1400, include_health_signal=False)
+        self.assertTrue(bool(wake_muted["health_warning"]))
+        self.assertFalse(wake_muted["health_signal_included"])
+        self.assertNotIn("HEALTH[crowded]", wake_muted["text"])
+
+        # Tight budget invariant must always hold
+        wake_tight = self.palace.wakeup(persona="alpha", max_chars=260)
+        self.assertLessEqual(len(wake_tight["text"]), 260)
+
+        # Default wakeup budget (1800 chars) carries full crowded signal cleanly
+        wake_default = self.palace.wakeup(persona="alpha")
+        self.assertLessEqual(len(wake_default["text"]), 1800)
+        self.assertTrue(wake_default["health_signal_included"])
+
+        # Reprioritizing 3 pinned shared milestones back to library (with 2-stage confirmation) clears warning
+        for did in shared_ids[:3]:
+            self.palace.reprioritize_drawer(
+                did,
+                persona="alpha",
+                importance=2,
+                pinned=False,
+                reason="완료 마일스톤 정리",
+                confirm_shared=True,
+            )
+        # Adding a 3rd private pin (total 3 shared + 3 private = 6 pins) stays HEALTHY under split 3+3 caps!
+        long_pin_title = "초장문 사적 핀 제목 테스트 — " + ("가나다라마바사아자차" * 12)
+        long_pin = self.palace.remember(
+            persona="alpha",
+            wing="private",
+            room="bond",
+            hall="emotion",
+            title=long_pin_title,
+            body="원본 제목 보존 확인",
+            tags="longpin",
+            importance=4,
+            pinned=True,
+            dedupe=False,
+        )
+        wake_split_ok = self.palace.wakeup(persona="alpha")
+        self.assertEqual(wake_split_ok["shared_pinned_count"], 1)
+        self.assertEqual(wake_split_ok["private_pinned_count"], 3)
+        self.assertEqual(wake_split_ok["pinned_overflow"], 0)
+        self.assertEqual(wake_split_ok["health_warning"], "")
+        self.assertNotIn("HEALTH[crowded]", wake_split_ok["text"])
+        # Verify 100-char display cap on pinned lines while preserving full DB title
+        pin_lines = [ln for ln in wake_split_ok["text"].splitlines() if f"#{long_pin['id']}[" in ln]
+        self.assertEqual(len(pin_lines), 1)
+        self.assertLessEqual(len(pin_lines[0]), 100)
+        self.assertTrue(pin_lines[0].endswith("…"))
+        self.assertEqual(self.palace.get_drawer(long_pin["id"], persona="alpha")["title"], long_pin_title)
+
+        # Adding a 4th private pin triggers P_pin=4/3 and doctor private_pinned_overload
+        self.palace.remember(
+            persona="alpha",
+            wing="private",
+            room="bond",
+            hall="emotion",
+            title="네 번째 사적 핀",
+            body="한도 초과 검증",
+            tags="p4",
+            importance=4,
+            pinned=True,
+            dedupe=False,
+        )
+        wake_priv_over = self.palace.wakeup(persona="alpha")
+        self.assertIn("P_pin=4/3", wake_priv_over["text"])
+        doc_priv = self.palace.doctor(persona="alpha")
+        doc_codes = {f["code"] for f in doc_priv["findings"]}
+        self.assertIn("private_pinned_overload", doc_codes)
+        self.assertNotIn("shared_pinned_overload", doc_codes)
+
+    def test_reprioritize_non_destructive_isolation_mcp_cli_and_lint(self) -> None:
+        from loci.prompt_lint import lint_core_prompt
+        from loci.prompt_privacy import build_locked_persona_env
+
+        orig_ts = "2026-01-01T00:00:00.000Z"
+        alpha_d = self.palace.remember(
+            persona="alpha",
+            wing="private",
+            room="notes",
+            title="알파 자율 정리 서랍",
+            body="본문 보존 확인 키워드 오로라77",
+            tags="alpha,aurora",
+            importance=5,
+            pinned=True,
+        )
+        with self.palace.storage.write_tx() as conn:
+            conn.execute(
+                "UPDATE drawers SET created_at = ?, updated_at = ? WHERE id = ?",
+                (orig_ts, orig_ts, alpha_d["id"]),
+            )
+
+        # Non-destructive priority adjustment preserves body, tags, FTS5, and updated_at
+        rep = self.palace.reprioritize_drawer(alpha_d["id"], persona="alpha", importance=2, pinned=False)
+        self.assertTrue(rep["ok"])
+        self.assertTrue(rep["changed"])
+        self.assertEqual(rep["old_importance"], 5)
+        self.assertEqual(rep["importance"], 2)
+        self.assertTrue(rep["old_pinned"])
+        self.assertFalse(rep["pinned"])
+        self.assertEqual(rep["updated_at"], orig_ts)
+
+        # No-op reprioritize reports changed=False cleanly without DB write
+        noop = self.palace.reprioritize_drawer(alpha_d["id"], persona="alpha", importance=2, pinned=False)
+        self.assertTrue(noop["ok"])
+        self.assertFalse(noop["changed"])
+
+        # Two-stage shared guardrail:
+        # Stage 1 (normal non-pinned imp<5 shared drawer): reason required, confirm_shared NOT required
+        sh_normal = self.palace.remember(
+            scope="shared",
+            wing="projects",
+            room="logs",
+            title="일반 공용 마일스톤",
+            body="완료 기록",
+            tags="log",
+            importance=4,
+            pinned=False,
+        )
+        with self.assertRaises(ValueError):
+            self.palace.reprioritize_drawer(sh_normal["id"], persona="alpha", importance=3)
+        sh_ok = self.palace.reprioritize_drawer(
+            sh_normal["id"],
+            persona="alpha",
+            importance=3,
+            reason="완료 마일스톤 하향",
+        )
+        self.assertTrue(sh_ok["ok"])
+        self.assertTrue(sh_ok["changed"])
+        self.assertEqual(sh_ok["importance"], 3)
+
+        # Stage 2 (pinned or importance=5 shared drawer): requires BOTH reason and confirm_shared=True
+        sh_const = self.palace.remember(
+            scope="shared",
+            wing="master",
+            room="rules",
+            title="공용 핵심 헌법",
+            body="핵심 원칙",
+            tags="rule",
+            importance=5,
+            pinned=True,
+        )
+        with self.assertRaises(ValueError):
+            self.palace.reprioritize_drawer(
+                sh_const["id"],
+                persona="alpha",
+                importance=4,
+                reason="사유만 있고 확인 없음",
+            )
+        with self.assertRaises(ValueError):
+            self.palace.reprioritize_drawer(
+                sh_normal["id"],
+                persona="alpha",
+                pinned=True,
+                reason="핀 승격 시도",
+            )
+        sh_high_ok = self.palace.reprioritize_drawer(
+            sh_const["id"],
+            persona="alpha",
+            pinned=False,
+            reason="원탁 합의에 따른 핀 해제",
+            confirm_shared=True,
+        )
+        self.assertTrue(sh_high_ok["ok"])
+        self.assertFalse(sh_high_ok["pinned"])
+
+        after = self.palace.get_drawer(alpha_d["id"], persona="alpha")
+        self.assertIsNotNone(after)
+        self.assertEqual(after["body"], "본문 보존 확인 키워드 오로라77")
+        self.assertEqual(after["tags"], "alpha,aurora")
+        self.assertEqual(after["updated_at"], orig_ts)
+        self.assertEqual([r["id"] for r in self.palace.recall(persona="alpha", query="오로라77")], [alpha_d["id"]])
+
+        # Cross-persona isolation & validation guards
+        with self.assertRaises(PermissionError):
+            self.palace.reprioritize_drawer(alpha_d["id"], persona="beta", importance=1)
+        with self.assertRaises(ValueError):
+            self.palace.reprioritize_drawer(alpha_d["id"], persona="alpha")
+        with self.assertRaises(ValueError):
+            self.palace.reprioritize_drawer(alpha_d["id"], persona="alpha", importance=True)
+
+        # Inactive (archived / superseded) drawers cannot be reprioritized
+        self.palace.archive(alpha_d["id"], persona="alpha")
+        with self.assertRaises(ValueError):
+            self.palace.reprioritize_drawer(alpha_d["id"], persona="alpha", importance=4)
+        self.palace.unarchive(alpha_d["id"], persona="alpha")
+
+        sup = self.palace.supersede(old_id=alpha_d["id"], persona="alpha", body="갱신된 본문 오로라88")
+        with self.assertRaises(ValueError):
+            self.palace.reprioritize_drawer(alpha_d["id"], persona="alpha", importance=3)
+
+        # MCP tool + locked-persona double lock
+        env_locked = build_locked_persona_env("alpha", base_env={}, secret="sec-rep")
+        srv = LociMCPServer(
+            db_path=self.db_path,
+            default_persona="alpha",
+            personas_dir=self.personas_dir,
+            env=env_locked,
+        )
+        try:
+            ok_txt, ok_err = srv.call_tool(
+                "loci_reprioritize",
+                {"id": sup["new_id"], "importance": 3, "pinned": "false", "persona": "alpha"},
+            )
+            self.assertFalse(ok_err)
+            self.assertIn("reprioritized", ok_txt)
+            self.assertIn("imp=2->3", ok_txt)
+            self.assertIn("pinned=False->False", ok_txt)
+
+            # No-op via MCP returns unchanged
+            noop_txt, noop_err = srv.call_tool(
+                "loci_reprioritize",
+                {"id": sup["new_id"], "importance": 3, "persona": "alpha"},
+            )
+            self.assertFalse(noop_err)
+            self.assertIn("unchanged", noop_txt)
+
+            # MCP shared guardrail enforces reason & confirm_shared for pinned/imp=5
+            sh_err_txt, sh_err = srv.call_tool(
+                "loci_reprioritize",
+                {"id": sh_const["id"], "importance": 4, "reason": "미확인 시도", "persona": "alpha"},
+            )
+            self.assertTrue(sh_err)
+            self.assertIn("confirm_shared=True", sh_err_txt)
+
+            sh_ok_txt, sh_ok_err = srv.call_tool(
+                "loci_reprioritize",
+                {
+                    "id": sh_const["id"],
+                    "importance": 4,
+                    "reason": "전원 합의 통과",
+                    "confirm_shared": True,
+                    "persona": "alpha",
+                },
+            )
+            self.assertFalse(sh_ok_err)
+            self.assertIn("imp=5->4", sh_ok_txt)
+
+            deny_txt, deny_err = srv.call_tool(
+                "loci_reprioritize",
+                {"id": sup["new_id"], "importance": 1, "persona": "beta"},
+            )
+            self.assertTrue(deny_err)
+            self.assertIn("caller_persona_id mismatch", deny_txt)
+        finally:
+            srv.close()
+
+        # CLI reprioritize command
+        rc = cli_main(
+            [
+                "--db",
+                str(self.db_path),
+                "--personas-dir",
+                str(self.personas_dir),
+                "-p",
+                "alpha",
+                "reprioritize",
+                str(sup["new_id"]),
+                "-i",
+                "4",
+                "--pinned",
+            ]
+        )
+        self.assertEqual(rc, 0)
+        cli_checked = self.palace.get_drawer(sup["new_id"], persona="alpha")
+        self.assertEqual(cli_checked["importance"], 4)
+        self.assertTrue(cli_checked["pinned"])
+
+        # Prompt lint catches loci_reprioritize leakage into app-neutral core prompt
+        lint_res = lint_core_prompt(
+            "# Identity\n- Alpha\n\n# Speech Style\n- Formal\n\n# Core Attitude\n- Use loci_reprioritize\n\n# Style Reminder\n- Keep style\n"
+        )
+        self.assertTrue(
+            any(w.get("code") == "core_app_leak_mcp_tool_reference" for w in lint_res.get("warnings", []))
+        )
 
 
 if __name__ == "__main__":

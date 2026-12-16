@@ -948,6 +948,43 @@ class TestLocalHubAndSyncLedger(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_dynamic_context_suppresses_wakeup_health_signal_for_risuai(self) -> None:
+        from loci import PersonaMoodStore
+
+        with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
+            for idx in range(15):
+                palace.remember(
+                    scope="shared",
+                    wing="projects",
+                    room="crowd",
+                    hall="decision",
+                    title=f"과밀 앵커 테스트 #{idx}",
+                    body=f"내용 {idx}",
+                    importance=4,
+                    pinned=(idx < 6),
+                    dedupe=False,
+                )
+            direct_wake = palace.wakeup(persona="angela", max_chars=1400)
+            self.assertIn("HEALTH[crowded]:", direct_wake["text"])
+
+        router = HubRouter(
+            db_path=self.db_path,
+            personas_dir=self.personas_dir,
+            mood_store=PersonaMoodStore(self.root / "data" / "persona_mood.json", personas_dir=self.personas_dir),
+            auth_store=LocalHubConfigStore(self.root / "data" / "hub.json"),
+        )
+        ctx = router._build_dynamic_context(
+            {
+                "persona": "angela",
+                "origin_mode": "rp_guest",
+                "include_prompt": False,
+                "max_wakeup_chars": 1400,
+            }
+        )
+        ctx_text = str(ctx.get("context_text") or "")
+        self.assertIn("[LOCI WAKEUP", ctx_text)
+        self.assertNotIn("HEALTH[crowded]", ctx_text)
+
 
 if __name__ == "__main__":
     unittest.main()
