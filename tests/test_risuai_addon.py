@@ -36,6 +36,8 @@ from addons.risuai.module_builder import (
     MODULE_NAMESPACE,
     MODULE_VERSION,
     STUDIO_SYNC_LABEL,
+    TOGGLE_HIDE_TAGS,
+    build_loci_module_dict,
     decode_risum_bytes,
 )
 from addons.risuai.plugin_builder import PLUGIN_VERSION
@@ -138,6 +140,8 @@ class TestRisuAiPocketRisuAddon(unittest.TestCase):
         self.assertEqual(sorted(x["id"] for x in res["synced"]), ["angela", "helena"])
         self.assertTrue(res["module_bundled"])
         self.assertTrue(res["plugin_bundled"])
+        self.assertIn(f"v{MODULE_VERSION}", raw_mod_desc := build_loci_module_dict(self.store.list_all())["description"])
+        self.assertNotIn("v2.0.0", raw_mod_desc)
 
         # Verify Persona Studio sync summary formatter accepts risuai result dicts cleanly
         from adapters.persona_studio import PersonaStudioApp
@@ -720,6 +724,149 @@ main().catch((e) => {{ console.error(e); process.exit(1); }});
         res = _run_node_json(node_script, timeout=45.0)
         self.assertEqual(res["blocked"], 0)
         self.assertEqual(res["errors"], 0)
+
+    def test_v220_editdisplay_pipeline_multiline_cbs_blank_lines_and_redos_in_node(self) -> None:
+        """Regression test for v2.2.0 editdisplay pipeline:
+        - Single-line CBS wrapper class toggle keeps $2 outside `#when` (immune to multiline `{{:else}}`,
+          `}}`, `::`, `{{/when}}`, and 2x body duplication from #127-#130).
+        - `<order>` priority strips `<loci_mood>` before wrapping and trims leading/trailing newlines.
+        - Scoped blank-line replacement converts `\n\n` -> `\n<br>` ONLY inside OOC card bodies without
+          touching RP prose or leaking temporary sentinel markers.
+        - 5,000+ char unclosed streaming `<loci_ooc>` completes well under ReDoS budget.
+        """
+        mod_dict = build_loci_module_dict(
+            [
+                {"id": "angela", "display_name": "안젤라", "description": ""},
+                {"id": "helena", "display_name": "헬레나", "description": ""},
+            ]
+        )
+        self.assertIn(f"v{MODULE_VERSION}", mod_dict["description"])
+        self.assertNotIn("v2.0.0", mod_dict["description"])
+        self.assertIn(f"{TOGGLE_HIDE_TAGS}=OOC 카드 UI 표시 (OFF: 원문 노출)", mod_dict["customModuleToggle"])
+        self.assertIn(".loci-ooc-card", mod_dict["backgroundEmbedding"])
+        self.assertIn(".loci-ooc-raw", mod_dict["backgroundEmbedding"])
+        self.assertNotIn("\n\n", mod_dict["backgroundEmbedding"])
+        self.assertIn("single paragraph without blank lines", mod_dict["lorebook"][0]["content"])
+
+        regex_json = json.dumps(mod_dict["regex"], ensure_ascii=False)
+        node_script = (
+            r"""
+const regexList = __REGEX_JSON__;
+
+function parseOrder(flag) {
+  const m = /<order\s+(-?\d+)>/i.exec(String(flag || ""));
+  return m ? Number.parseInt(m[1], 10) : 0;
+}
+function stripSpecialFlags(flag) {
+  return String(flag || "").replace(/<[^>]+>/g, "");
+}
+function hasNoEndNl(flag) {
+  return /<no_end_nl>/i.test(String(flag || ""));
+}
+
+// Mirrors RisuAI CBS `#when` parser rule: multiline `#when` ONLY splits on standalone-line `{{:else}}`.
+function evalRisuCbs(text, toggleOn) {
+  return text.replace(/\{\{#when::toggle::loci_hide_ooc_tags\}\}([\s\S]*?)\{\{\/when\}\}/g, (_, inner) => {
+    if (inner.includes("\n")) {
+      const lines = inner.split("\n");
+      const elseIdx = lines.findIndex((l) => l.trim() === "{{:else}}");
+      if (elseIdx === -1) {
+        return toggleOn ? inner : "";
+      }
+      return toggleOn ? lines.slice(0, elseIdx).join("\n") : lines.slice(elseIdx + 1).join("\n");
+    }
+    const parts = inner.split("{{:else}}");
+    if (parts.length === 1) return toggleOn ? parts[0] : "";
+    return toggleOn ? parts[0] : parts.slice(1).join("{{:else}}");
+  });
+}
+
+function runEditDisplay(input, toggleOn) {
+  const displayRules = regexList
+    .filter((r) => r.type === "editdisplay")
+    .slice()
+    .sort((a, b) => parseOrder(b.flag) - parseOrder(a.flag));
+
+  let cur = input;
+  for (const r of displayRules) {
+    const flags = stripSpecialFlags(r.flag) || "g";
+    const re = new RegExp(r.in, flags);
+    let out = String(r.out || "");
+    if (!hasNoEndNl(r.flag) && out.endsWith(">")) {
+      out += "\n";
+    }
+    const next = cur.replace(re, out);
+    cur = evalRisuCbs(next, toggleOn);
+  }
+  return cur;
+}
+
+const turn127 = '스카이라운지 공주님 안기 장면!\n\n두 번째 문단\n<loci_ooc companion="helena"><loci_mood>excited</loci_mood>\n에엣, 스카이라운지 허공 한복판에 소환돼서 깜짝 놀랐다구!\n</loci_ooc>';
+const turn129 = '드레스 룸 장면\n<loci_ooc companion="helena"><loci_mood>happy</loci_mood>한 줄 소감은 원래 깔끔했지!</loci_ooc>';
+const multiSpecial = 'RP 앞문단1\n\nRP 앞문단2\n<loci_ooc companion="helena">첫 줄 `}}` `{{/when}}` `{{:else}}` `::`\n\n둘째 문단!\n\n셋째 문단!\n</loci_ooc>\n\nRP 뒷문단1\n\nRP 뒷문단2';
+const twoBlocks = 'A\n\nB\n<loci_ooc companion="helena">1-a\n\n1-b</loci_ooc>\n\nMID1\n\nMID2\n<loci_ooc companion="angela">2-a\n\n2-b</loci_ooc>\n\nTAIL1\n\nTAIL2';
+
+const unclosed5k = 'RP\n\n'.repeat(100) + '<loci_ooc companion="helena">' + ('가나다라 마바사아\n\n').repeat(500);
+const closed5k = 'RP\n\n'.repeat(100) + '<loci_ooc companion="helena">' + ('가나다라 마바사아\n\n').repeat(500) + '</loci_ooc>' + '\n\nRP'.repeat(100);
+
+// Warm up V8 JIT once, then measure
+runEditDisplay(turn127, true);
+const t0 = performance.now();
+const unclosedOut = runEditDisplay(unclosed5k, true);
+const unclosedMs = performance.now() - t0;
+const t1 = performance.now();
+const closedOut = runEditDisplay(closed5k, true);
+const closedMs = performance.now() - t1;
+
+console.log(JSON.stringify({
+  t127On: runEditDisplay(turn127, true),
+  t127Off: runEditDisplay(turn127, false),
+  t129On: runEditDisplay(turn129, true),
+  multiOn: runEditDisplay(multiSpecial, true),
+  multiOff: runEditDisplay(multiSpecial, false),
+  twoOn: runEditDisplay(twoBlocks, true),
+  unclosedMs,
+  closedMs,
+  unclosedClean: !unclosedOut.includes("loci-ooc-card") && !unclosedOut.includes("<!--loci-ooc-"),
+  closedClean: closedOut.includes("loci-ooc-card") && !closedOut.includes("<!--loci-ooc-"),
+}));
+""".replace("__REGEX_JSON__", regex_json)
+        )
+        out = _run_node_json(node_script)
+
+        # 1. #127 multiline mood+newline: ON shows single styled card, no mood tag, no leading newline, no duplicate
+        self.assertIn('<div class="loci-ooc-card"><div class="loci-ooc-head">LOCI OOC · helena</div><div class="loci-ooc-body">에엣, 스카이라운지', out["t127On"])
+        self.assertEqual(out["t127On"].count("스카이라운지 허공 한복판"), 1)
+        self.assertNotIn("<loci_mood>", out["t127On"])
+        self.assertNotIn("{{:else}}", out["t127On"])
+        self.assertNotIn("<!--loci-ooc-", out["t127On"])
+
+        # 2. #127 OFF: raw wrapper class, preserves mood tag, still zero duplication or vanishing
+        self.assertIn('<div class="loci-ooc-raw">', out["t127Off"])
+        self.assertIn("<loci_mood>excited</loci_mood>", out["t127Off"])
+        self.assertEqual(out["t127Off"].count("스카이라운지 허공 한복판"), 1)
+        self.assertNotIn("{{:else}}", out["t127Off"])
+
+        # 3. #129 single-line remains intact
+        self.assertIn('<div class="loci-ooc-body">한 줄 소감은 원래 깔끔했지!</div></div>', out["t129On"])
+
+        # 4. Multi-paragraph + CBS special chars (::, }}, {{/when}}, {{:else}})
+        self.assertIn("`}}` `{{/when}}` `{{:else}}` `::`\n<br>둘째 문단!\n<br>셋째 문단!</div></div>", out["multiOn"])
+        self.assertIn("RP 앞문단1\n\nRP 앞문단2", out["multiOn"])
+        self.assertIn("RP 뒷문단1\n\nRP 뒷문단2", out["multiOn"])
+        self.assertNotIn("<!--loci-ooc-", out["multiOn"])
+        self.assertIn('<div class="loci-ooc-raw">', out["multiOff"])
+        self.assertEqual(out["multiOff"].count("둘째 문단!"), 1)
+
+        # 5. Two OOC blocks: only interior blank lines replaced; middle & outer RP blank lines untouched
+        self.assertIn("1-a\n<br>1-b</div></div>\n\nMID1\n\nMID2\n<div class=\"loci-ooc-card\">", out["twoOn"])
+        self.assertIn("2-a\n<br>2-b</div></div>\n\nTAIL1\n\nTAIL2", out["twoOn"])
+
+        # 6. 5,000+ char unclosed & closed ReDoS budget
+        self.assertTrue(out["unclosedClean"])
+        self.assertTrue(out["closedClean"])
+        self.assertLess(out["unclosedMs"], 50.0, f"Unclosed 5k ReDoS regression: {out['unclosedMs']}ms")
+        self.assertLess(out["closedMs"], 50.0, f"Closed 5k perf regression: {out['closedMs']}ms")
 
 
 if __name__ == "__main__":

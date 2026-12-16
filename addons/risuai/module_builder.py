@@ -1,4 +1,4 @@
-"""Official Method of Loci RisuAI Module builder (`.module.charx`, v2.0.0).
+"""Official Method of Loci RisuAI Module builder (`.module.charx`, v2.2.0).
 
 Plugin + Module unified architecture:
 - Immutable namespace `method_of_loci` (`{{moduleenabled::method_of_loci}}` opt-in preset contract).
@@ -57,7 +57,7 @@ def build_custom_module_toggle(companions: Sequence[Dict[str, Any]]) -> str:
         f"{TOGGLE_MEMORY_ENABLED}=기억의 궁전 회상 주입",
         f"{TOGGLE_OOC_MODE}=Loci 동료 모드=select=꺼짐 - 기억 연동 비활성,RP 직접 참가 - 동료가 장면에 함께 등장,순수 OOC - 동료와 단둘이 대화",
         f"{TOGGLE_COMPANION}=Loci 동료 선택=select={companion_select}",
-        f"{TOGGLE_HIDE_TAGS}=OOC 및 표정 태그 정리",
+        f"{TOGGLE_HIDE_TAGS}=OOC 카드 UI 표시 (OFF: 원문 노출)",
     ]
     return "\n".join(lines)
 
@@ -83,7 +83,7 @@ def build_module_lorebooks(companions: Sequence[Dict[str, Any]]) -> List[Dict[st
         "- At the end of your response, add a brief 1-2 sentence reflection from the companion strictly inside "
         f'`<loci_ooc companion="{active_cid_expr}">...</loci_ooc>` (use the exact companion id given in `<loci:memory>` when `{active_cid_expr}` is `active`).\n'
         "- Do NOT paste RP prose inside `<loci_ooc>` and do NOT omit `</loci_ooc>`.\n"
-        "- Optionally include `<loci_mood>mood_id</loci_mood>` inside `<loci_ooc>` for live Persona Stage sync.\n"
+        "- Keep `<loci_ooc>` concise in a single paragraph without blank lines (`\\n\\n`); place optional `<loci_mood>mood_id</loci_mood>` inline right before the reflection text without inserting a newline.\n"
         f"{{{{/when}}}}\n"
         f"{{{{#when::{TOGGLE_OOC_MODE}::tis::2}}}}\n"
         "[Method of Loci — Pure OOC Direct Conversation Protocol]\n"
@@ -110,31 +110,67 @@ def build_module_lorebooks(companions: Sequence[Dict[str, Any]]) -> List[Dict[st
 
 
 def build_module_regex_scripts() -> List[Dict[str, Any]]:
-    """Builds display & prompt cleanup regex scripts (using RisuAI's singular `flag` field)."""
+    """Builds ordered display & prompt cleanup regex scripts (using RisuAI's singular `flag` field).
+
+    Display pipeline order (higher `<order N>` runs first):
+    - 30: Hide raw `<loci_mood>` tags when toggle is ON (guaranteed single-line `#when`, no newlines/braces).
+    - 20: Wrap `<loci_ooc>` in a `<div>` card whose wrapper class switches via single-line CBS
+          (`loci-ooc-card` vs `loci-ooc-raw`), keeping `$2` outside `#when` so multiline text,
+          `}}`, `::`, or `{{/when}}` can never break CBS branching or duplicate output.
+    - 15: Trim trailing newlines inside the wrapped OOC body.
+    - 10: Replace blank lines (`\n\n`) strictly inside the OOC body scope with `\n<br>` so CommonMark
+          HTML block Type 6 never breaks the `<div>` structure mid-card.
+    -  5: Remove temporary start/end sentinel comments cleanly before Markdown/DOMPurify.
+    """
     return [
         {
-            "comment": "Method of Loci · Render OOC Block",
-            "in": r"<loci[_-]ooc\s+(?:companion|persona)=[\"']([^\"']+)[\"']\s*>([\s\S]*?)</loci[_-]ooc>",
-            "out": (
-                f"{{{{#when::toggle::{TOGGLE_HIDE_TAGS}}}}}"
-                '<div class="loci-ooc-card"><div class="loci-ooc-head">LOCI OOC · $1</div><div class="loci-ooc-body">$2</div></div>'
-                "{{:else}}$&{{/when}}"
-            ),
+            "comment": "Method of Loci · Hide Raw Mood Tag on Display",
+            "in": r"<loci[_-]mood>\s*[a-zA-Z0-9_-]{1,48}\s*</loci[_-]mood>",
+            "out": f"{{{{#when::toggle::{TOGGLE_HIDE_TAGS}}}}}{{{{:else}}}}$&{{{{/when}}}}",
             "type": "editdisplay",
-            "flag": "gi",
+            "flag": "gi<order 30><no_end_nl>",
             "ableFlag": True,
         },
         {
-            "comment": "Method of Loci · Hide Raw Mood Tag on Display",
-            "in": r"<loci[_-]mood>[^<]{1,64}</loci[_-]mood>",
-            "out": f"{{{{#when::toggle::{TOGGLE_HIDE_TAGS}}}}}{{{{:else}}}}$&{{{{/when}}}}",
+            "comment": "Method of Loci · Render OOC Block",
+            "in": r"<loci[_-]ooc\s+(?:companion|persona)=[\"']([^\"']+)[\"']\s*>(?:[ \t]*\r?\n)*([\s\S]*?)</loci[_-]ooc>",
+            "out": (
+                f'<div class="{{{{#when::toggle::{TOGGLE_HIDE_TAGS}}}}}loci-ooc-card{{{{:else}}}}loci-ooc-raw{{{{/when}}}}">'
+                '<div class="loci-ooc-head">LOCI OOC · $1</div>'
+                '<div class="loci-ooc-body"><!--loci-ooc-start-->$2<!--loci-ooc-end--></div>'
+                "</div>"
+            ),
             "type": "editdisplay",
-            "flag": "gi",
+            "flag": "gi<order 20><no_end_nl>",
+            "ableFlag": True,
+        },
+        {
+            "comment": "Method of Loci · Trim Trailing Newlines Inside OOC Card",
+            "in": r"(?:[ \t]*\r?\n)+(?=<!--loci-ooc-end-->)",
+            "out": "",
+            "type": "editdisplay",
+            "flag": "g<order 15><no_end_nl>",
+            "ableFlag": True,
+        },
+        {
+            "comment": "Method of Loci · Preserve Blank Lines Inside OOC Card",
+            "in": r"\r?\n(?:[ \t]*\r?\n)+(?=[^<]*(?:<(?!!--loci-ooc-(?:start|end)-->)[^<]*)*<!--loci-ooc-end-->)",
+            "out": "\n<br>",
+            "type": "editdisplay",
+            "flag": "g<order 10><no_end_nl>",
+            "ableFlag": True,
+        },
+        {
+            "comment": "Method of Loci · Cleanup OOC Card Markers",
+            "in": r"<!--loci-ooc-(?:start|end)-->",
+            "out": "",
+            "type": "editdisplay",
+            "flag": "g<order 5><no_end_nl>",
             "ableFlag": True,
         },
         {
             "comment": "Method of Loci · Strip Mood Tag Before Next Request",
-            "in": r"<loci[_-]mood>[^<]{1,64}</loci[_-]mood>",
+            "in": r"<loci[_-]mood>\s*[a-zA-Z0-9_-]{1,48}\s*</loci[_-]mood>\s*",
             "out": "",
             "type": "editprocess",
             "flag": "gi",
@@ -149,7 +185,7 @@ def build_loci_module_dict(companions: Sequence[Dict[str, Any]]) -> Dict[str, An
     return {
         "name": MODULE_NAME,
         "description": (
-            "Method of Loci 기억의 궁전 연동 모듈 v2.0.0 (UI 토글, 불변 네임스페이스 method_of_loci, "
+            f"Method of Loci 기억의 궁전 연동 모듈 v{MODULE_VERSION} (UI 토글, 불변 네임스페이스 method_of_loci, "
             "스튜디오 활성 페르소나 실시간 추종 · RP 직접 참가 · 순수 OOC 지침). "
             "실제 페르소나 프롬프트와 기억은 플러그인이 로컬 허브에서 매 턴 동적으로 불러옵니다."
         ),
@@ -166,8 +202,11 @@ def build_loci_module_dict(companions: Sequence[Dict[str, Any]]) -> Dict[str, An
             "<style>"
             ".loci-ooc-card{margin:10px 0;padding:10px 12px;border-radius:8px;"
             "border:1px solid rgba(0,217,146,0.45);background:rgba(14,15,18,0.82);}"
-            ".loci-ooc-head{font-size:11px;font-weight:700;letter-spacing:0.06em;color:#00d992;margin-bottom:5px;}"
-            ".loci-ooc-body{font-size:13px;line-height:1.55;white-space:pre-wrap;}"
+            ".loci-ooc-card .loci-ooc-head{font-size:11px;font-weight:700;letter-spacing:0.06em;color:#00d992;margin-bottom:5px;}"
+            ".loci-ooc-card .loci-ooc-body{font-size:13px;line-height:1.55;white-space:pre-wrap;}"
+            ".loci-ooc-raw{margin:0;padding:0;border:none;background:transparent;}"
+            ".loci-ooc-raw .loci-ooc-head{display:none;}"
+            ".loci-ooc-raw .loci-ooc-body{white-space:pre-wrap;}"
             "</style>"
         ),
         "_loci_companion_order": companion_ids,

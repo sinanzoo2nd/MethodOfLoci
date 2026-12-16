@@ -11,11 +11,11 @@
 
 ## Generated Bundle
 
-Persona Studio 또는 CLI에서 `risuai` 애드온 동기화를 실행하면 페르소나별 캐릭터 카드 분리 없이 지정한 `export_dir`에 통합 플러그인, 범용 모듈, 규약 문서만 단일 버전(`RISUAI_BUNDLE_VERSION = 2.1.0`)으로 생성됩니다.
+Persona Studio 또는 CLI에서 `risuai` 애드온 동기화를 실행하면 페르소나별 캐릭터 카드 분리 없이 지정한 `export_dir`에 통합 플러그인, 범용 모듈, 규약 문서만 단일 버전(`RISUAI_BUNDLE_VERSION = 2.2.0`)으로 생성됩니다.
 
-- `method_of_loci_hub.js`: RisuAI Plugin API v3 플러그인 v2.1.0, 로컬 HTTP Hub 실시간 페르소나 프롬프트·기억 동적 주입, 원본 `chat.message` 쿼리 추출, 채팅별 직렬 실행 큐(`runSerializedForChat`), 지연 N-1 커밋 및 오프라인 재접속 최대 3턴 룩백 복구 전담
-- `method_of_loci.risum`: 포켓리스 및 RisuAI 모듈 메뉴에서 바로 가져올 수 있는 독립 모듈 번들 v2.1.0
-- `method_of_loci.module.charx`: 불변 네임스페이스 `method_of_loci`, 내장 `module.risum`, 커스텀 토글 UI, RP 직접 참가 및 순수 OOC 프레임 규약, 표시 정리 정규식을 담은 범용 모듈 아카이브 v2.1.0
+- `method_of_loci_hub.js`: RisuAI Plugin API v3 플러그인 v2.2.0, 로컬 HTTP Hub 실시간 페르소나 프롬프트·기억 동적 주입, 원본 `chat.message` 쿼리 추출, 채팅별 직렬 실행 큐(`runSerializedForChat`), 지연 N-1 커밋 및 오프라인 재접속 최대 3턴 룩백 복구 전담
+- `method_of_loci.risum`: 포켓리스 및 RisuAI 모듈 메뉴에서 바로 가져올 수 있는 독립 모듈 번들 v2.2.0
+- `method_of_loci.module.charx`: 불변 네임스페이스 `method_of_loci`, 내장 `module.risum`, 커스텀 토글 UI, RP 직접 참가 및 순수 OOC 프레임 규약, `<order>` 우선순위·CSS 토글 기반 표시 정리 정규식을 담은 범용 모듈 아카이브 v2.2.0
 - `PRESET_AUTHOR_CONTRACT.md`: 프리셋 제작자용 3줄 `moduleenabled` 협력 규약 문서
 
 ## Windows Native Node Portable Setup

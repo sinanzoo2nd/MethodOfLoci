@@ -1052,6 +1052,246 @@ class TestLocalHubAndSyncLedger(unittest.TestCase):
         self.assertIn("underlying RP card's fictional calendar", ooc_text)
         self.assertIn("- [2026-12-09] 기억의 궁전 개장 기념일:", ooc_text)
 
+    def test_pure_ooc_whitelist_quarantine_and_meta_bypass(self) -> None:
+        """Regression test for #130/#131 pure_ooc over-quarantine fix:
+        - Inline backticks (`<loci_ooc>`), double backticks, fenced code blocks (even referencing
+          another companion), unclosed tags, and placeholder attributes bypass quarantine into
+          `fallback_full` with lightweight `fallback_bypass:<reason>` metadata.
+        - Only an explicit live-tag `companion_mismatch` outside code spans is quarantined in `pure_ooc`.
+        - `rp_guest` retains strict quarantine to preserve 0% RP contamination.
+        """
+        with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
+            svc = SyncLedgerService(palace)
+
+            # 1. #131 repro: inline backtick `<loci_ooc>` mention in pure_ooc -> committed fallback_full (no quarantine)
+            svc.stage_turn(
+                source_app="risuai",
+                chat_id="pure-meta-1",
+                turn_index=1,
+                origin_mode="pure_ooc",
+                ooc_companion_id="helena",
+            )
+            r_inline = svc.commit_turn(
+                source_app="risuai",
+                chat_id="pure-meta-1",
+                turn_index=1,
+                raw_text="2. **`<loci_ooc>` 멀티라인 정규식과 개행 간섭 정제 처리**가 핵심이야!",
+            )
+            self.assertEqual(r_inline["action"], "committed")
+            self.assertEqual(r_inline["parse_status"], "fallback_full")
+            self.assertEqual(r_inline.get("fallback_reason"), "inside_inline_code")
+            d_inline = palace.get_drawer(r_inline["items"][0]["drawer_id"], persona="helena")
+            self.assertIn("fallback_bypass:inside_inline_code", d_inline["tags"])
+            self.assertEqual(svc.pending_quarantine_count(), 0)
+
+            # 2. #130 repro: unclosed `<loci_ooc companion="helena">` explanation in pure_ooc -> fallback_full
+            svc.stage_turn(
+                source_app="risuai",
+                chat_id="pure-meta-1",
+                turn_index=2,
+                origin_mode="pure_ooc",
+                ooc_companion_id="helena",
+            )
+            r_unclosed = svc.commit_turn(
+                source_app="risuai",
+                chat_id="pure-meta-1",
+                turn_index=2,
+                raw_text='1·2화처럼 <loci_ooc companion="helena"> 여는 태그 직후에 빈 줄이 들어가면 깨지거든!',
+            )
+            self.assertEqual(r_unclosed["action"], "committed")
+            self.assertEqual(r_unclosed["parse_status"], "fallback_full")
+            self.assertEqual(r_unclosed.get("fallback_reason"), "unclosed_tag")
+            d_unclosed = palace.get_drawer(r_unclosed["items"][0]["drawer_id"], persona="helena")
+            self.assertIn("fallback_bypass:unclosed_tag", d_unclosed["tags"])
+            self.assertEqual(svc.pending_quarantine_count(), 0)
+
+            # 3. Code span masking precedence: other-companion example inside inline/double backtick or fence -> NOT quarantined!
+            code_span_samples = [
+                (3, '예시로 `<loci_ooc companion="angela">가짜 예시</loci_ooc>` 처럼 쓰면 돼.', "inside_inline_code"),
+                (4, '이중 백틱 `` `<loci_ooc companion="angela">예시</loci_ooc>` `` 도 안전해.', "inside_inline_code"),
+                (5, '```xml\n<loci_ooc companion="angela">코드 펜스 예시</loci_ooc>\n```', "inside_code_fence"),
+                (6, '속성 없는 <loci_ooc>설명 예시</loci_ooc> 나 <loci_ooc companion="...">플레이스홀더</loci_ooc>도 통과!', "companion_mismatch"),
+            ]
+            for tidx, text, expected_reason in code_span_samples:
+                svc.stage_turn(
+                    source_app="risuai",
+                    chat_id="pure-meta-1",
+                    turn_index=tidx,
+                    origin_mode="pure_ooc",
+                    ooc_companion_id="helena",
+                )
+                res = svc.commit_turn(
+                    source_app="risuai",
+                    chat_id="pure-meta-1",
+                    turn_index=tidx,
+                    raw_text=text,
+                )
+                self.assertEqual(res["action"], "committed", f"turn {tidx} should bypass quarantine: {res}")
+                self.assertEqual(res["parse_status"], "fallback_full")
+                self.assertEqual(res.get("fallback_reason"), expected_reason)
+            self.assertEqual(svc.pending_quarantine_count(), 0)
+
+            # 4. Explicit live-tag companion_mismatch OUTSIDE code spans -> STILL quarantined in pure_ooc!
+            svc.stage_turn(
+                source_app="risuai",
+                chat_id="pure-meta-1",
+                turn_index=7,
+                origin_mode="pure_ooc",
+                ooc_companion_id="helena",
+            )
+            r_mismatch = svc.commit_turn(
+                source_app="risuai",
+                chat_id="pure-meta-1",
+                turn_index=7,
+                raw_text='<loci_ooc companion="angela">이건 실제로 안젤라 태그가 잘못 찍힌 턴입니다.</loci_ooc>',
+            )
+            self.assertEqual(r_mismatch["action"], "quarantined")
+            self.assertEqual(r_mismatch["reason"], "companion_mismatch")
+            self.assertEqual(svc.pending_quarantine_count(), 1)
+
+            # 5. rp_guest STILL strictly quarantines inline-code-only / unclosed tags (0% RP contamination invariant)
+            svc.stage_turn(
+                source_app="risuai",
+                chat_id="rp-strict-1",
+                turn_index=1,
+                origin_mode="rp_guest",
+                ooc_companion_id="helena",
+            )
+            r_rp = svc.commit_turn(
+                source_app="risuai",
+                chat_id="rp-strict-1",
+                turn_index=1,
+                raw_text="기사단이 성문을 넘었다. `<loci_ooc>` 태그만 코드로 언급됨.",
+            )
+            self.assertEqual(r_rp["action"], "quarantined")
+            self.assertEqual(r_rp["reason"], "inside_inline_code")
+            self.assertEqual(svc.pending_quarantine_count(), 2)
+
+    def test_strip_mood_tags_in_saved_bodies_preserving_code_and_raw_hash(self) -> None:
+        from loci.sync_ledger import strip_mood_tags
+
+        # 1. Direct helper behavior: prefix, prefix+newline, suffix, inline spacing, code spans
+        self.assertEqual(
+            strip_mood_tags("<loci_mood>happy</loci_mood>별빛 노천탕 최고!"),
+            "별빛 노천탕 최고!",
+        )
+        self.assertEqual(
+            strip_mood_tags("<loci_mood>excited</loci_mood>\n에엣, 공주님 안기라니!"),
+            "에엣, 공주님 안기라니!",
+        )
+        self.assertEqual(
+            strip_mood_tags("꽤 유쾌했습니다.<loci_mood>smug</loci_mood>"),
+            "꽤 유쾌했습니다.",
+        )
+        self.assertEqual(
+            strip_mood_tags("앞문장<loci_mood>happy</loci_mood> 뒷문장"),
+            "앞문장 뒷문장",
+        )
+        self.assertEqual(
+            strip_mood_tags(
+                "예시로 `<loci_mood>smug</loci_mood>`를 언급했어!\n"
+                "```xml\n<loci_mood>excited</loci_mood>\n```\n"
+                "<loci_mood>happy</loci_mood>라이브 태그만 제거!"
+            ),
+            "예시로 `<loci_mood>smug</loci_mood>`를 언급했어!\n"
+            "```xml\n<loci_mood>excited</loci_mood>\n```\n"
+            "라이브 태그만 제거!",
+        )
+
+        with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
+            svc = SyncLedgerService(palace)
+
+            # 2. rp_guest: body and title strip live <loci_mood>, raw hash idempotency intact
+            svc.stage_turn(
+                source_app="risuai",
+                chat_id="mood-strip-chat",
+                turn_index=1,
+                origin_mode="rp_guest",
+                ooc_companion_id="helena",
+            )
+            rp_raw = (
+                "별빛이 쏟아지는 노천탕이었다.\n"
+                '<loci_ooc companion="helena"><loci_mood>happy</loci_mood>온천욕으로 피로를 싹 풀었어!</loci_ooc>'
+            )
+            r_rp = svc.commit_turn(
+                source_app="risuai",
+                chat_id="mood-strip-chat",
+                turn_index=1,
+                raw_text=rp_raw,
+            )
+            self.assertEqual(r_rp["action"], "committed")
+            d_rp = palace.get_drawer(r_rp["items"][0]["drawer_id"], persona="helena")
+            self.assertNotIn("<loci_mood>", d_rp["title"])
+            self.assertNotIn("<loci_mood>", d_rp["body"])
+            self.assertIn("온천욕으로 피로를 싹 풀었어!", d_rp["body"])
+
+            # Exact replay stays noop (raw hash is still computed from pre-strip raw segment)
+            r_rp_dup = svc.commit_turn(
+                source_app="risuai",
+                chat_id="mood-strip-chat",
+                turn_index=1,
+                raw_text=rp_raw,
+            )
+            self.assertEqual(r_rp_dup["action"], "noop")
+
+            # 3. pure_ooc: strips live <loci_mood> while preserving inline-code mention
+            svc.stage_turn(
+                source_app="risuai",
+                chat_id="mood-strip-chat",
+                turn_index=2,
+                origin_mode="pure_ooc",
+                ooc_companion_id="helena",
+            )
+            r_pure = svc.commit_turn(
+                source_app="risuai",
+                chat_id="mood-strip-chat",
+                turn_index=2,
+                user_input_text="무드 태그 확인해줘",
+                raw_text="<loci_mood>excited</loci_mood>\n본문의 `<loci_mood>happy</loci_mood>` 예시는 보존돼!",
+            )
+            self.assertEqual(r_pure["action"], "committed")
+            d_pure = palace.get_drawer(r_pure["items"][0]["drawer_id"], persona="helena")
+            self.assertNotIn("<loci_mood>excited</loci_mood>", d_pure["body"])
+            self.assertIn("`<loci_mood>happy</loci_mood>`", d_pure["body"])
+
+            # 4. companion_card: strips live <loci_mood>
+            r_card = svc.commit_turn(
+                source_app="risuai",
+                chat_id="mood-strip-card",
+                turn_index=1,
+                origin_mode="companion_card",
+                card_companion_id="angela",
+                raw_text="<loci_mood>gentle</loci_mood>주인님, 차를 준비했습니다.",
+            )
+            self.assertEqual(r_card["action"], "committed")
+            d_card = palace.get_drawer(r_card["items"][0]["drawer_id"], persona="angela")
+            self.assertNotIn("<loci_mood>", d_card["body"])
+            self.assertEqual(d_card["body"], "주인님, 차를 준비했습니다.")
+
+            # 5. resolve_quarantine(approve): strips live <loci_mood>
+            svc.stage_turn(
+                source_app="risuai",
+                chat_id="mood-strip-q",
+                turn_index=1,
+                origin_mode="rp_guest",
+                ooc_companion_id="helena",
+            )
+            r_q = svc.commit_turn(
+                source_app="risuai",
+                chat_id="mood-strip-q",
+                turn_index=1,
+                raw_text="<loci_mood>happy</loci_mood>여는 태그 누락</loci_ooc>",
+            )
+            self.assertEqual(r_q["action"], "quarantined")
+            res_q = svc.resolve_quarantine(
+                r_q["quarantine_id"],
+                action="approve",
+                edited_text="<loci_mood>happy</loci_mood>승인된 소감 본문!",
+            )
+            d_q = palace.get_drawer(res_q["drawer_id"], persona="helena")
+            self.assertNotIn("<loci_mood>", d_q["body"])
+            self.assertIn("승인된 소감 본문!", d_q["body"])
+
 
 if __name__ == "__main__":
     unittest.main()

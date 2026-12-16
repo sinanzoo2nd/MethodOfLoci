@@ -27,7 +27,7 @@ from .storage import compress_text, decompress_text, now_iso
 VALID_ORIGIN_MODES = ("companion_card", "pure_ooc", "rp_guest", "hybrid_ooc", "rp_only")
 
 _FENCE_BLOCK_RE = re.compile(r"```[\s\S]*?```|~~~[\s\S]*?~~~")
-_INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+_INLINE_CODE_RE = re.compile(r"``(?:[^`\n]|`(?!`))+``|`[^`\n]+`")
 _MOOD_TAG_STRIP_RE = re.compile(r"<loci[_-]mood>\s*[a-zA-Z0-9_-]{1,48}\s*</loci[_-]mood>\s*", re.IGNORECASE)
 _OOC_TAG_TOKEN_RE = re.compile(
     r"<(?P<close>/)?loci[_-]ooc(?P<attrs>(?:\s+[^<>]*)?)\s*>",
@@ -138,6 +138,44 @@ def _extract_companion_attr(attrs: str) -> str:
     return slugify_persona_id(val)
 
 
+def _find_code_ranges(
+    text: str,
+) -> Tuple[List[Tuple[int, int]], List[Tuple[int, int]], List[Tuple[int, int]]]:
+    fence_ranges = [(m.start(), m.end()) for m in _FENCE_BLOCK_RE.finditer(text)]
+    inline_ranges = [
+        (m.start(), m.end())
+        for m in _INLINE_CODE_RE.finditer(text)
+        if not _in_ranges(m.start(), fence_ranges)
+    ]
+    return fence_ranges, inline_ranges, fence_ranges + inline_ranges
+
+
+def strip_mood_tags(text: Any) -> str:
+    """Strips live `<loci_mood>...</loci_mood>` tags outside code fences and inline backticks.
+
+    Preserves tag mentions inside Markdown code blocks/inline code while cleanly removing live
+    mood control tags from saved memory titles and bodies without altering raw hashing inputs.
+    """
+    s = str(text or "")
+    if not s or "<" not in s:
+        return s.strip()
+    _, _, code_ranges = _find_code_ranges(s)
+
+    def _replace(match: re.Match[str]) -> str:
+        start, end = match.start(), match.end()
+        if _in_ranges(start, code_ranges):
+            return match.group(0)
+        matched = match.group(0)
+        had_trailing_ws = bool(matched) and matched[-1].isspace()
+        prev_char = s[start - 1] if start > 0 else ""
+        next_char = s[end] if end < len(s) else ""
+        if had_trailing_ws and prev_char and not prev_char.isspace() and next_char and not next_char.isspace():
+            return " "
+        return ""
+
+    return _MOOD_TAG_STRIP_RE.sub(_replace, s).strip()
+
+
 def extract_ooc_segments(
     raw_text: str,
     *,
@@ -152,13 +190,7 @@ def extract_ooc_segments(
     """
     text = normalize_raw_text(raw_text)
     expected = slugify_persona_id(expected_companion_id)
-    fence_ranges = [(m.start(), m.end()) for m in _FENCE_BLOCK_RE.finditer(text)]
-    inline_ranges = [
-        (m.start(), m.end())
-        for m in _INLINE_CODE_RE.finditer(text)
-        if not _in_ranges(m.start(), fence_ranges)
-    ]
-    code_ranges = fence_ranges + inline_ranges
+    fence_ranges, _, code_ranges = _find_code_ranges(text)
 
     all_tokens = list(_OOC_TAG_TOKEN_RE.finditer(text))
     if not all_tokens:
@@ -187,7 +219,12 @@ def extract_ooc_segments(
                 return {"status": "quarantine", "reason": "unmatched_close_tag", "segments": []}
             declared = _extract_companion_attr(open_tok.group("attrs") or "")
             if not declared or (expected and declared != expected):
-                return {"status": "quarantine", "reason": "companion_mismatch", "segments": []}
+                return {
+                    "status": "quarantine",
+                    "reason": "companion_mismatch",
+                    "declared_companion": declared,
+                    "segments": [],
+                }
             inner = text[open_tok.end() : tok.start()].strip()
             if inner:
                 segments.append(inner)
@@ -203,7 +240,7 @@ def extract_ooc_segments(
 
 
 def _make_memory_title(prefix: str, body: str, max_len: int = 72) -> str:
-    cleaned = _MOOD_TAG_STRIP_RE.sub("", str(body or ""))
+    cleaned = strip_mood_tags(body)
     first_line = ""
     for line in cleaned.splitlines():
         cand = line.strip()
@@ -644,7 +681,8 @@ class SyncLedgerService:
 
         # 2. Official Loci Companion Card (verified via CCv3 extensions.loci.companion_id)
         if eff_card_cid and eff_mode == "companion_card":
-            body = f"User: {clean_user}\n{eff_card_cid}: {clean_raw}" if clean_user else clean_raw
+            clean_body_text = strip_mood_tags(clean_raw) or clean_raw
+            body = f"User: {clean_user}\n{eff_card_cid}: {clean_body_text}" if clean_user else clean_body_text
             item = self._commit_segment(
                 source_app=app,
                 chat_id=cid,
@@ -673,10 +711,21 @@ class SyncLedgerService:
                 "items": [item],
             }
 
-        # 3. Module Pure OOC Turn -> 100% captured (tags if present, else fallback_full)
+        # 3. Module Pure OOC Turn -> 100% captured (tags if present, else fallback_full).
+        #    RP contamination risk is 0% in pure_ooc, so only an explicit live-tag
+        #    `companion_mismatch` outside code fences/inline backticks is quarantined;
+        #    syntax/meta mentions (`inside_inline_code`, `inside_code_fence`, `unclosed_tag`, etc.)
+        #    fall back cleanly to full-turn capture with a lightweight bypass metadata tag.
         if eff_mode == "pure_ooc" and eff_ooc_cid:
             parsed = extract_ooc_segments(clean_raw, expected_companion_id=eff_ooc_cid)
-            if parsed["status"] == "quarantine":
+            declared_comp = str(parsed.get("declared_companion") or "").strip()
+            is_explicit_target_mismatch = (
+                parsed["status"] == "quarantine"
+                and parsed.get("reason") == "companion_mismatch"
+                and bool(declared_comp)
+                and declared_comp != eff_ooc_cid
+            )
+            if is_explicit_target_mismatch:
                 qid, created_q = self._enqueue_quarantine(
                     source_app=app,
                     chat_id=cid,
@@ -699,11 +748,22 @@ class SyncLedgerService:
                     "items": [],
                 }
 
+            bypass_reason = str(parsed.get("reason") or "") if parsed["status"] == "quarantine" else ""
             segs = parsed["segments"] if parsed["status"] == "ok" else [clean_raw]
             pstatus = "ok" if parsed["status"] == "ok" else "fallback_full"
+            tag_parts = ["ooc", app, "pure_ooc"]
+            if bypass_reason:
+                tag_parts.append(f"fallback_bypass:{bypass_reason}")
+            tag_parts.append(f"chat:{cid[:24]}")
+            tag_str = ",".join(tag_parts)
             items = []
             for sidx, seg in enumerate(segs):
-                body = f"[OOC] User: {clean_user}\n{eff_ooc_cid}: {seg}" if (clean_user and sidx == 0) else f"[OOC] {seg}"
+                clean_seg = strip_mood_tags(seg) or seg
+                body = (
+                    f"[OOC] User: {clean_user}\n{eff_ooc_cid}: {clean_seg}"
+                    if (clean_user and sidx == 0)
+                    else f"[OOC] {clean_seg}"
+                )
                 seg_hash = compute_raw_hash(seg) if len(segs) > 1 else raw_hash
                 items.append(
                     self._commit_segment(
@@ -722,12 +782,12 @@ class SyncLedgerService:
                         room="ooc",
                         title=_make_memory_title("OOC", seg),
                         body=body,
-                        tags=f"ooc,{app},pure_ooc,chat:{cid[:24]}",
+                        tags=tag_str,
                         author=author or eff_ooc_cid,
                         parse_status=pstatus,
                     )
                 )
-            return {
+            result: Dict[str, Any] = {
                 "ok": True,
                 "action": items[0]["action"] if items else "noop",
                 "used_stamp": used_stamp,
@@ -735,6 +795,9 @@ class SyncLedgerService:
                 "parse_status": pstatus,
                 "items": items,
             }
+            if bypass_reason:
+                result["fallback_reason"] = bypass_reason
+            return result
 
         # 4. Module RP Guest Participation (`rp_guest`) or legacy Hybrid OOC (`hybrid_ooc`)
         #    Strict `<loci_ooc>` extraction (quarantine on failure -> zero loss, zero RP contamination)
@@ -774,7 +837,8 @@ class SyncLedgerService:
 
             items = []
             for sidx, seg in enumerate(parsed["segments"]):
-                body = f"[{body_label} chat={cid[:16]} turn={tidx}] {seg}"
+                clean_seg = strip_mood_tags(seg) or seg
+                body = f"[{body_label} chat={cid[:16]} turn={tidx}] {clean_seg}"
                 seg_hash = compute_raw_hash(seg)
                 items.append(
                     self._commit_segment(
@@ -819,6 +883,7 @@ class SyncLedgerService:
 
         char_slug = slugify_persona_id(eff_speaker) or "unknown"
         rp_scope = f"app:{app}/char:{char_slug}"
+        clean_rp_body = strip_mood_tags(clean_raw) or clean_raw
         item = self._commit_segment(
             source_app=app,
             chat_id=cid,
@@ -834,7 +899,7 @@ class SyncLedgerService:
             wing="rp",
             room=cid[:40],
             title=_make_memory_title(f"RP {char_slug}", clean_raw),
-            body=clean_raw,
+            body=clean_rp_body,
             tags=f"rp,{app},char:{char_slug}",
             author=author or char_slug,
             parse_status="ok",
@@ -1011,13 +1076,14 @@ class SyncLedgerService:
         app = str(row["source_app"] or "risuai")
         cid = str(row["chat_id"] or "")
         tidx = int(row["turn_index"] or 0)
+        clean_final_text = strip_mood_tags(final_text) or final_text
         created = self.palace.remember(
             scope=f"persona:{target_cid}",
             wing=app,
             room="ooc",
             hall="episode",
             title=_make_memory_title("OOC 승인", final_text),
-            body=f"[OOC · approved chat={cid[:16]} turn={tidx}] {final_text}",
+            body=f"[OOC · approved chat={cid[:16]} turn={tidx}] {clean_final_text}",
             author=target_cid,
             source_app=app,
             tags=f"ooc,{app},approved_quarantine,chat:{cid[:24]}",
@@ -1051,4 +1117,5 @@ __all__ = [
     "compute_raw_hash",
     "extract_ooc_segments",
     "normalize_raw_text",
+    "strip_mood_tags",
 ]

@@ -222,7 +222,7 @@ class HubRouter:
                     f"- Interact naturally inside the RP scene while strictly keeping {display_name}'s exact personality, speech style, and Memory Palace continuity.\n"
                     f"- At the very end of your response, append a brief 1-2 sentence out-of-character reflection from {display_name} strictly inside "
                     f'`<loci_ooc companion="{resolved_pid}">...</loci_ooc>` summarizing what {display_name} experienced/felt in this RP turn (do NOT copy RP narration inside the tag).\n'
-                    f"- Optionally include `<loci_mood>mood_id</loci_mood>` inside `<loci_ooc>` to sync Persona Stage expression."
+                    f"- Keep `<loci_ooc>` concise in a single paragraph without blank lines (`\\n\\n`); place optional `<loci_mood>mood_id</loci_mood>` inline right before the reflection text without inserting a newline."
                 )
             elif origin_mode == "pure_ooc":
                 sections.append(

@@ -1,4 +1,4 @@
-"""Official Method of Loci RisuAI Plugin API v3 (`.js`, v2.0.0) builder.
+"""Official Method of Loci RisuAI Plugin API v3 (`.js`, v2.2.0) builder.
 
 Unified Plugin + Module architecture (zero per-persona `.charx` cards):
 - Strictly read-only inside RisuAI (zero `dbWrite` calls); uses `X-Loci-Hub-Token` header to avoid
@@ -46,7 +46,7 @@ def build_loci_plugin_js(
     default_companion: str = "angela",
     timeout_ms: int = DEFAULT_FAIL_OPEN_TIMEOUT_MS,
 ) -> str:
-    """Generates the standalone RisuAI Plugin API v3 `.js` script (v2.0.0)."""
+    """Generates the standalone RisuAI Plugin API v3 `.js` script (v2.2.0)."""
     clean_url = str(hub_url or DEFAULT_HUB_URL).strip().rstrip("/") or DEFAULT_HUB_URL
     clean_order = [slugify_persona_id(c) for c in companion_order if slugify_persona_id(c)]
     if not clean_order:

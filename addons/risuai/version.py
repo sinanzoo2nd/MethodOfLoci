@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
-RISUAI_BUNDLE_VERSION = "2.1.0"
+RISUAI_BUNDLE_VERSION = "2.2.0"
 
 __all__ = ["RISUAI_BUNDLE_VERSION"]
