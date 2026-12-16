@@ -985,6 +985,73 @@ class TestLocalHubAndSyncLedger(unittest.TestCase):
         self.assertIn("[LOCI WAKEUP", ctx_text)
         self.assertNotIn("HEALTH[crowded]", ctx_text)
 
+    def test_dynamic_context_includes_real_world_time_anchor_and_local_recall_dates(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from loci import PersonaMoodStore
+
+        kst = timezone(timedelta(hours=9))
+        fixed_now = datetime(2026, 12, 16, 16, 10, 0, tzinfo=kst)
+
+        with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
+            res = palace.remember(
+                persona="angela",
+                scope="persona:angela",
+                wing="private",
+                room="bond",
+                hall="episode",
+                title="기억의 궁전 개장 기념일",
+                body="주인님이 기억의 궁전을 열어준 날의 기록입니다.",
+                importance=5,
+                dedupe=False,
+            )
+            # 2026-12-08 16:30 UTC == 2026-12-09 01:30 KST (verifies local timezone conversion)
+            palace.storage.conn.execute(
+                "UPDATE drawers SET created_at = ?, updated_at = ? WHERE id = ?",
+                ("2026-12-08T16:30:00Z", "2026-12-08T16:30:00Z", int(res["id"])),
+            )
+            palace.storage.conn.commit()
+
+        router = HubRouter(
+            db_path=self.db_path,
+            personas_dir=self.personas_dir,
+            mood_store=PersonaMoodStore(self.root / "data" / "persona_mood.json", personas_dir=self.personas_dir),
+            auth_store=LocalHubConfigStore(self.root / "data" / "hub.json"),
+            now_provider=lambda: fixed_now,
+        )
+
+        rp_ctx = router._build_dynamic_context(
+            {
+                "persona": "angela",
+                "origin_mode": "rp_guest",
+                "query": "기억의 궁전 개장",
+                "include_prompt": False,
+                "max_wakeup_chars": 1100,
+            }
+        )
+        self.assertEqual(rp_ctx["real_world_time"], "2026-12-16 16:10 UTC+09:00")
+        rp_text = str(rp_ctx["context_text"])
+        anchor_pos = rp_text.find("[LOCI REAL-WORLD TIME ANCHOR: 2026-12-16 16:10 UTC+09:00]")
+        wakeup_pos = rp_text.find("[LOCI WAKEUP")
+        self.assertGreaterEqual(anchor_pos, 0)
+        self.assertGreater(wakeup_pos, anchor_pos)
+        self.assertIn("today is 2026-12-16", rp_text)
+        self.assertIn("NEVER subtract or bridge the RP world's fictional date", rp_text)
+        self.assertIn("- [2026-12-09] 기억의 궁전 개장 기념일:", rp_text)
+
+        ooc_ctx = router._build_dynamic_context(
+            {
+                "persona": "angela",
+                "origin_mode": "pure_ooc",
+                "query": "기억의 궁전 개장",
+                "include_prompt": False,
+                "max_wakeup_chars": 1100,
+            }
+        )
+        ooc_text = str(ooc_ctx["context_text"])
+        self.assertIn("[LOCI REAL-WORLD TIME ANCHOR: 2026-12-16 16:10 UTC+09:00]", ooc_text)
+        self.assertIn("underlying RP card's fictional calendar", ooc_text)
+        self.assertIn("- [2026-12-09] 기억의 궁전 개장 기념일:", ooc_text)
+
 
 if __name__ == "__main__":
     unittest.main()

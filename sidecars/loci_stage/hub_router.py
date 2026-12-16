@@ -8,6 +8,7 @@ Layer 2 Feature Module:
 
 from __future__ import annotations
 
+from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
@@ -79,6 +80,33 @@ def _annotate_recall_origins(results: List[Dict[str, Any]]) -> List[Dict[str, An
     return annotated
 
 
+def _format_local_now(dt: datetime) -> str:
+    local_dt = dt if dt.tzinfo is not None else dt.astimezone()
+    offset = local_dt.utcoffset()
+    if offset is None:
+        return local_dt.strftime("%Y-%m-%d %H:%M")
+    total_minutes = int(offset.total_seconds() // 60)
+    sign = "+" if total_minutes >= 0 else "-"
+    abs_minutes = abs(total_minutes)
+    hh, mm = divmod(abs_minutes, 60)
+    return f"{local_dt.strftime('%Y-%m-%d %H:%M')} UTC{sign}{hh:02d}:{mm:02d}"
+
+
+def _format_local_date(raw_ts: Any, target_tz: Optional[tzinfo]) -> str:
+    raw = str(raw_ts or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is not None:
+            parsed = parsed.astimezone(target_tz) if target_tz is not None else parsed.astimezone()
+        return parsed.strftime("%Y-%m-%d")
+    except Exception:
+        if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+            return raw[:10]
+        return ""
+
+
 class HubRouter:
     """Isolated `/api/v1/*` request dispatcher for local external app integrations."""
 
@@ -90,6 +118,7 @@ class HubRouter:
         mood_store: PersonaMoodStore,
         auth_store: LocalHubConfigStore,
         palace_factory: Optional[Callable[[], MemoryPalace]] = None,
+        now_provider: Optional[Callable[[], datetime]] = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.personas_dir = Path(personas_dir)
@@ -98,6 +127,7 @@ class HubRouter:
         self._palace_factory = palace_factory or (
             lambda: MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir)
         )
+        self._now_provider = now_provider or (lambda: datetime.now().astimezone())
 
     def _open_palace(self) -> MemoryPalace:
         return self._palace_factory()
@@ -212,6 +242,22 @@ class HubRouter:
             if composed:
                 sections.append(f"[LOCI ACTIVE COMPANION PROFILE: {display_name} ({resolved_pid})]\n{composed}")
 
+        raw_now = self._now_provider()
+        local_now = raw_now if raw_now.tzinfo is not None else raw_now.astimezone()
+        now_stamp_str = _format_local_now(local_now)
+        now_date_str = local_now.strftime("%Y-%m-%d")
+        if origin_mode in ("rp_guest", "hybrid_ooc"):
+            sections.append(
+                f"[LOCI REAL-WORLD TIME ANCHOR: {now_stamp_str}]\n"
+                f"- Memory Palace entries below follow this real-world timeline (today is {now_date_str}), completely separate from the fictional RP scenario calendar.\n"
+                f"- NEVER subtract or bridge the RP world's fictional date against real-world memory dates to invent elapsed durations."
+            )
+        else:
+            sections.append(
+                f"[LOCI REAL-WORLD TIME ANCHOR: {now_stamp_str}]\n"
+                f"- Memory Palace entries below follow this real-world timeline (today is {now_date_str}); do not confuse them with any underlying RP card's fictional calendar."
+            )
+
         with self._open_palace() as palace:
             wake = palace.wakeup(
                 persona=resolved_pid,
@@ -240,8 +286,10 @@ class HubRouter:
                             prefix = "[OOC] "
                         else:
                             prefix = ""
+                        row_date = _format_local_date(row.get("updated_at") or row.get("created_at"), local_now.tzinfo)
+                        date_tag = f"[{row_date}] " if row_date else ""
                         snippet = " ".join(str(row.get("body") or row.get("title") or "").split())[:260]
-                        r_lines.append(f"- {prefix}{row.get('title') or ''}: {snippet}")
+                        r_lines.append(f"- {date_tag}{prefix}{row.get('title') or ''}: {snippet}")
                     sections.append("\n".join(r_lines))
 
         available_personas = [
@@ -261,6 +309,7 @@ class HubRouter:
             "l0_summary": l0_summary,
             "origin_mode": origin_mode,
             "switched": switched,
+            "real_world_time": now_stamp_str,
             "query_used": query_text[:240],
             "context_text": "\n\n".join(s for s in sections if s),
             "wakeup_chars": int(wake.get("char_count") or 0),
