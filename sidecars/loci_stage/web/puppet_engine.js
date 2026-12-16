@@ -1430,23 +1430,39 @@
       const clamped = Math.min(1.0, blinkVal);
       ctx.save();
       for (const eye of list) {
-        const lidH = eye.ry * 2.15 * clamped;
-        const topY = eye.cy - eye.ry - 6;
-        // Soft skin eyelid curtain sweeping over the expression face's eye
-        ctx.fillStyle = skin;
+        const topY = (typeof eye.lash_y === "number" ? eye.lash_y : eye.cy - eye.ry) - 4;
+        const botY = (typeof eye.close_y === "number" ? eye.close_y : eye.cy + eye.ry * 0.65) + 8;
+        const spanH = Math.max(12, botY - topY);
+        const curY = topY + spanH * clamped;
+
+        // Clip strictly to the almond eye socket so skin curtain never bleeds onto brow, cheek, or hair
+        ctx.save();
         ctx.beginPath();
-        ctx.ellipse(eye.cx, topY + lidH * 0.5, eye.rx + 6, Math.max(2, lidH * 0.55), 0, 0, Math.PI * 2);
-        ctx.fill();
-        // Crisp dark lash edge closing smoothly down
-        if (clamped > 0.35) {
-          const lineY = topY + lidH * 0.92;
-          ctx.strokeStyle = "#2b1618";
-          ctx.lineWidth = 5.5;
+        ctx.ellipse(eye.cx, eye.cy, eye.rx + 7, eye.ry + 7, 0, 0, Math.PI * 2);
+        ctx.clip();
+
+        ctx.fillStyle = skin;
+        ctx.fillRect(eye.cx - eye.rx - 10, topY - 4, (eye.rx + 10) * 2, curY - (topY - 4));
+        if (clamped < 0.92) {
+          ctx.fillStyle = "rgba(140, 100, 115, 0.16)";
+          ctx.fillRect(eye.cx - eye.rx - 10, curY, (eye.rx + 10) * 2, 2.5);
+        }
+        ctx.restore();
+
+        // Sleek curved upper-eyelash arch sweeping smoothly down as eyelid closes
+        if (clamped > 0.25) {
+          const lineAlpha = Math.min(1.0, (clamped - 0.25) / 0.35);
+          const curveSag = -3.0 + clamped * 6.5;
+          ctx.save();
+          ctx.globalAlpha = lineAlpha;
+          ctx.strokeStyle = "#261a24";
+          ctx.lineWidth = Math.max(2.8, Math.min(4.8, eye.ry * 0.24));
           ctx.lineCap = "round";
           ctx.beginPath();
-          ctx.moveTo(eye.cx - eye.rx + 4, lineY - 3);
-          ctx.quadraticCurveTo(eye.cx, lineY + 4, eye.cx + eye.rx - 4, lineY - 3);
+          ctx.moveTo(eye.cx - eye.rx + 2, curY - 2.5);
+          ctx.quadraticCurveTo(eye.cx, curY + curveSag, eye.cx + eye.rx - 2, curY - 2.5);
           ctx.stroke();
+          ctx.restore();
         }
       }
       ctx.restore();
@@ -1777,6 +1793,9 @@
 
       if (totalOverlayAlpha > 0.5 && exp.can_blink !== false && this.blinkVal > 0.08) {
         this._drawOverlayBlink(ctx, this.blinkVal);
+        if (this._hasPart("bangs")) {
+          this._drawPart(ctx, "bangs", 0, 0);
+        }
       }
 
       // 2E. Lightweight Canvas 2D Emotion FX Overlays (gloom, sweat, anger, sparkle)
