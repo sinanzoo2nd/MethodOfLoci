@@ -1,4 +1,4 @@
-"""Official built-in PocketRisu / RisuAI Addon for Method of Loci (v2.2.0).
+"""Official built-in PocketRisu / RisuAI Addon for Method of Loci (v2.3.0).
 
 Unified Plugin + Module architecture (zero per-persona `.charx` card export):
 - `method_of_loci.module.charx`: lightweight UI/toggle/display module (`namespace=method_of_loci`)

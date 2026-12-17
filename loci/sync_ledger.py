@@ -407,6 +407,21 @@ class SyncLedgerService:
                 qid = int(cur.lastrowid)
             return qid, True
 
+    def _discard_pending_quarantine_for_turn(self, *, source_app: str, chat_id: str, turn_index: int) -> int:
+        """Discards stale pending quarantine items for the same turn once a valid reroll/edit commits cleanly."""
+        ts = now_iso()
+        with self.palace.storage._write_lock:
+            with self.palace.storage.write_tx() as conn:
+                cur = conn.execute(
+                    """
+                    UPDATE ooc_quarantine
+                    SET status = 'discarded', updated_at = ?
+                    WHERE source_app = ? AND chat_id = ? AND turn_index = ? AND status = 'pending'
+                    """,
+                    (ts, source_app, chat_id, turn_index),
+                )
+                return int(cur.rowcount or 0)
+
     def _commit_segment(
         self,
         *,
@@ -527,6 +542,105 @@ class SyncLedgerService:
                     "wing": wing,
                     "room": room,
                 }
+
+            # 1.5. Same-slot reroll with regenerated msg_uid -> supersede in place instead of duplicating
+            if parent_raw_hash:
+                slot_existing = self.palace.storage.conn.execute(
+                    """
+                    SELECT id, msg_uid, pre_display_raw_hash, drawer_id, parse_status
+                    FROM sync_ledger
+                    WHERE source_app = ? AND chat_id = ? AND turn_index = ?
+                      AND speaker_char_id = ? AND origin_mode = ?
+                      AND ooc_companion_id = ? AND segment_index = ?
+                      AND parent_raw_hash = ? AND parse_status != 'deleted'
+                    ORDER BY updated_at DESC, id DESC
+                    LIMIT 1
+                    """,
+                    (
+                        source_app,
+                        chat_id,
+                        turn_index,
+                        speaker_char_id,
+                        origin_mode,
+                        ooc_companion_id,
+                        segment_index,
+                        parent_raw_hash,
+                    ),
+                ).fetchone()
+                if slot_existing is not None:
+                    if str(slot_existing["pre_display_raw_hash"]) == pre_display_raw_hash:
+                        return {
+                            "action": "noop",
+                            "segment_index": segment_index,
+                            "identity_key": ident,
+                            "lineage_hash": lineage,
+                            "drawer_id": slot_existing["drawer_id"],
+                            "scope": target_scope,
+                            "wing": wing,
+                            "room": room,
+                        }
+                    old_drawer_id = slot_existing["drawer_id"]
+                    if old_drawer_id is not None:
+                        sup = self.palace.supersede(
+                            old_id=int(old_drawer_id),
+                            persona=ooc_companion_id if target_scope.startswith("persona:") else None,
+                            title=title,
+                            body=body,
+                            tags=tags,
+                            author=author,
+                            source_app=source_app,
+                            allow_cross_scope=target_scope.startswith("app:"),
+                        )
+                        new_drawer_id = int(sup["new_id"])
+                    else:
+                        created = self.palace.remember(
+                            scope=target_scope,
+                            wing=wing,
+                            room=room,
+                            hall="episode",
+                            title=title,
+                            body=body,
+                            author=author,
+                            source_app=source_app,
+                            tags=tags,
+                            importance=3,
+                            dedupe=False,
+                        )
+                        new_drawer_id = int(created["id"])
+
+                    ts = now_iso()
+                    with self.palace.storage.write_tx() as conn:
+                        conn.execute(
+                            """
+                            UPDATE sync_ledger
+                            SET msg_uid = ?, identity_key = ?, pre_display_raw_hash = ?,
+                                parent_raw_hash = ?, lineage_hash = ?, parse_status = ?,
+                                drawer_id = ?, updated_at = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                msg_uid,
+                                ident,
+                                pre_display_raw_hash,
+                                parent_raw_hash,
+                                lineage,
+                                parse_status,
+                                new_drawer_id,
+                                ts,
+                                int(slot_existing["id"]),
+                            ),
+                        )
+                    return {
+                        "action": "superseded",
+                        "segment_index": segment_index,
+                        "identity_key": ident,
+                        "lineage_hash": lineage,
+                        "old_drawer_id": old_drawer_id,
+                        "drawer_id": new_drawer_id,
+                        "scope": target_scope,
+                        "wing": wing,
+                        "room": room,
+                    }
 
             # 2. New identity but matching ancestor lineage_hash -> cloned/forked chat dedupe
             dup_lineage = self.palace.storage.conn.execute(
@@ -787,6 +901,7 @@ class SyncLedgerService:
                         parse_status=pstatus,
                     )
                 )
+            self._discard_pending_quarantine_for_turn(source_app=app, chat_id=cid, turn_index=tidx)
             result: Dict[str, Any] = {
                 "ok": True,
                 "action": items[0]["action"] if items else "noop",
@@ -862,6 +977,7 @@ class SyncLedgerService:
                         parse_status="ok",
                     )
                 )
+            self._discard_pending_quarantine_for_turn(source_app=app, chat_id=cid, turn_index=tidx)
             return {
                 "ok": True,
                 "action": items[0]["action"] if items else "noop",

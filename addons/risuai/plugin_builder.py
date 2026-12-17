@@ -1,10 +1,13 @@
-"""Official Method of Loci RisuAI Plugin API v3 (`.js`, v2.2.0) builder.
+"""Official Method of Loci RisuAI Plugin API v3 (`.js`, v2.3.0) builder.
 
 Unified Plugin + Module architecture (zero per-persona `.charx` cards):
 - Strictly read-only inside RisuAI (zero `dbWrite` calls); uses `X-Loci-Hub-Token` header to avoid
   RisuAI's `Authorization` console warning while passing Firefox CORS preflight cleanly (~12-41ms).
 - Supports live Persona Studio active persona tracking (`studio_sync`, toggle index 0) as well as
   explicit companion pinning (`pinned`, toggle indices 1..N) via `POST /api/v1/palace/context`.
+- Automatically commits the latest completed turn immediately via `output` chat listener (primary)
+  and non-invasive `afterRequest` post-commit observer (fork fallback), while keeping Delayed N-1 +
+  3-turn offline reconnect backfill and the manual instant-commit button as safety reserves.
 - Extracts recall queries primarily from raw `chat.message` user text so third-party preset
   Post-History / CoT user wrappers never hijack memory search.
 - Binds the hub-resolved persona ID into Turn N `turn/stage` so mid-session persona switches never
@@ -46,7 +49,7 @@ def build_loci_plugin_js(
     default_companion: str = "angela",
     timeout_ms: int = DEFAULT_FAIL_OPEN_TIMEOUT_MS,
 ) -> str:
-    """Generates the standalone RisuAI Plugin API v3 `.js` script (v2.2.0)."""
+    """Generates the standalone RisuAI Plugin API v3 `.js` script (v2.3.0)."""
     clean_url = str(hub_url or DEFAULT_HUB_URL).strip().rstrip("/") or DEFAULT_HUB_URL
     clean_order = [slugify_persona_id(c) for c in companion_order if slugify_persona_id(c)]
     if not clean_order:
@@ -81,7 +84,8 @@ def build_loci_plugin_js(
   const EXPLICIT_OOC_TAG_RE = /<loci[_-]ooc\\b[^>]*>[\\s\\S]*?<\\/loci[_-]ooc>/i;
   const LAST_PERSONA_CACHE_KEY = "loci_last_persona_cache_v2";
   const OFFLINE_LOOKBACK_MAX_TURNS = 3;
-  // RisuAI `beforeRequest` passes ModelModeExtended (`"model"` for main chat, `"submodel"`/`"memory"`/`"translate"` etc. for aux).
+  const DEFAULT_AUTO_COMMIT_DELAYS_MS = [350, 900, 1800];
+  // RisuAI `beforeRequest` / `afterRequest` pass ModelModeExtended (`"model"` for main chat, `"submodel"`/`"memory"`/`"translate"` etc. for aux).
   const ALLOWED_MAIN_REQ_TYPES = new Set(["model", "normal", "chat", "continue"]);
 
   function slugifyId(raw) {{
@@ -306,19 +310,31 @@ def build_loci_plugin_js(
 
   function createLociRuntime(api, opts) {{
     const timeoutMs = (opts && opts.timeoutMs) || FAIL_OPEN_TIMEOUT_MS;
+    const autoCommitDelaysMs =
+      opts && Array.isArray(opts.autoCommitDelaysMs) && opts.autoCommitDelaysMs.length > 0
+        ? opts.autoCommitDelaysMs.map((n) => Math.max(0, Number(n) || 0))
+        : DEFAULT_AUTO_COMMIT_DELAYS_MS;
     const committedTurnSignatures = new Map();
     const lastResolvedPersonaByChat = new Map();
     const lastStagedMetaByChat = new Map();
+    const lastSyncedMoodByChat = new Map();
     const inFlightByChat = new Map();
+    const pendingAutoCommitTimers = new Map();
     const uiIds = [];
     let replacerFn = null;
+    let afterRequestFn = null;
     let outputListenerFn = null;
+    let disposed = false;
     const diag = {{
       version: PLUGIN_VERSION,
       replacerPermission: null,
       hookRegistered: false,
+      afterRequestRegistered: false,
       outputRegistered: false,
       beforeRequestCalls: 0,
+      afterRequestCalls: 0,
+      outputEventCalls: 0,
+      autoCommitCount: 0,
       lastReqType: "",
       lastSkippedReqType: "",
       lastOriginMode: "",
@@ -326,12 +342,29 @@ def build_loci_plugin_js(
       lastResolvedPersona: "",
       lastQuery: "",
       lastCommit: "none",
+      lastAutoCommit: "none",
       lastBackfillCount: 0,
       lastStage: "none",
       lastContext: "none",
       lastError: "",
       updatedAt: "",
     }};
+
+    function clearAutoCommitTimer(chatKey) {{
+      const key = String(chatKey || "__global__");
+      const timer = pendingAutoCommitTimers.get(key);
+      if (timer) {{
+        clearTimeout(timer);
+        pendingAutoCommitTimers.delete(key);
+      }}
+    }}
+
+    function clearAllAutoCommitTimers() {{
+      for (const timer of pendingAutoCommitTimers.values()) {{
+        clearTimeout(timer);
+      }}
+      pendingAutoCommitTimers.clear();
+    }}
 
     function runSerializedForChat(chatKey, taskFn) {{
       const key = String(chatKey || "__global__");
@@ -548,40 +581,51 @@ def build_loci_plugin_js(
       }}
     }}
 
+    function buildCharTurnAt(msgs, idx) {{
+      if (!Array.isArray(msgs) || idx < 0 || idx >= msgs.length) return null;
+      const m = msgs[idx];
+      if (!m || m.disabled || m.role !== "char") return null;
+      const rawText = normalizeRawText(m.data);
+      if (!rawText) return null;
+      let userText = "";
+      let parentRawText = "";
+      for (let j = idx - 1; j >= 0; j--) {{
+        const prev = msgs[j];
+        if (!prev || prev.disabled) continue;
+        if (!userText && prev.role === "user") {{
+          userText = normalizeRawText(prev.data);
+        }}
+        if (!parentRawText && normalizeRawText(prev.data)) {{
+          parentRawText = normalizeRawText(prev.data);
+        }}
+        if (userText && parentRawText) break;
+      }}
+      return {{
+        turnIndex: idx,
+        msgUid: String(m.chatId || ""),
+        speakerCharId: String(m.saying || m.name || ""),
+        rawText,
+        userText,
+        parentRawHash: parentRawText ? fnv1aHex(parentRawText) : "",
+      }};
+    }}
+
     function findRecentCharTurns(chat, maxCount = OFFLINE_LOOKBACK_MAX_TURNS) {{
       const msgs = chat && Array.isArray(chat.message) ? chat.message : [];
       const limit = Math.max(1, Number(maxCount || 1));
       const found = [];
       for (let i = msgs.length - 1; i >= 0 && found.length < limit; i--) {{
-        const m = msgs[i];
-        if (!m || m.disabled || m.role !== "char") continue;
-        const rawText = normalizeRawText(m.data);
-        if (!rawText) continue;
-        let userText = "";
-        let parentRawText = "";
-        for (let j = i - 1; j >= 0; j--) {{
-          const prev = msgs[j];
-          if (!prev || prev.disabled) continue;
-          if (!userText && prev.role === "user") {{
-            userText = normalizeRawText(prev.data);
-          }}
-          if (!parentRawText && normalizeRawText(prev.data)) {{
-            parentRawText = normalizeRawText(prev.data);
-          }}
-          if (userText && parentRawText) break;
-        }}
-        found.push({{
-          turnIndex: i,
-          msgUid: String(m.chatId || ""),
-          speakerCharId: String(m.saying || m.name || ""),
-          rawText,
-          userText,
-          parentRawHash: parentRawText ? fnv1aHex(parentRawText) : "",
-        }});
+        const built = buildCharTurnAt(msgs, i);
+        if (built) found.push(built);
       }}
       // Chronological order (oldest -> newest) so backfill preserves natural timeline
       found.reverse();
       return found;
+    }}
+
+    function findCharTurnAt(chat, idx) {{
+      const msgs = chat && Array.isArray(chat.message) ? chat.message : [];
+      return buildCharTurnAt(msgs, Number(idx));
     }}
 
     function findLastCharTurn(chat) {{
@@ -694,33 +738,36 @@ def build_loci_plugin_js(
         return {{ ok: false, error: "no_active_chat" }};
       }}
       const chatId = resolveChatId(ctx);
-      const cardCompanionId = detectCardCompanionId(ctx.character);
-      const modState = await readModuleState(cfg.defaultCompanion);
-      const routing = resolveOriginMode({{
-        cardCompanionId,
-        moduleEnabled: modState.moduleEnabled,
-        oocModeIndex: modState.oocModeIndex,
-        personaMode: modState.personaMode,
-        oocCompanionId: modState.oocCompanionId,
-      }});
-      let resolvedPersona =
-        routing.oocCompanionId || lastResolvedPersonaByChat.get(chatId) || cfg.defaultCompanion;
-      if (routing.personaMode === "studio_sync" && routing.originMode !== "rp_only") {{
-        const pRes = await hubFetchJson("GET", "/api/v1/personas", null, cfg);
-        if (pRes.ok && pRes.data && pRes.data.studio_default) {{
-          resolvedPersona = slugifyId(pRes.data.studio_default) || resolvedPersona;
+      clearAutoCommitTimer(chatId);
+      return await runSerializedForChat(chatId || "__global__", async () => {{
+        const cardCompanionId = detectCardCompanionId(ctx.character);
+        const modState = await readModuleState(cfg.defaultCompanion);
+        const routing = resolveOriginMode({{
+          cardCompanionId,
+          moduleEnabled: modState.moduleEnabled,
+          oocModeIndex: modState.oocModeIndex,
+          personaMode: modState.personaMode,
+          oocCompanionId: modState.oocCompanionId,
+        }});
+        let resolvedPersona =
+          routing.oocCompanionId || lastResolvedPersonaByChat.get(chatId) || cfg.defaultCompanion;
+        if (routing.personaMode === "studio_sync" && routing.originMode !== "rp_only") {{
+          const pRes = await hubFetchJson("GET", "/api/v1/personas", null, cfg);
+          if (pRes.ok && pRes.data && pRes.data.studio_default) {{
+            resolvedPersona = slugifyId(pRes.data.studio_default) || resolvedPersona;
+          }}
         }}
-      }}
-      diag.lastOriginMode = routing.originMode;
-      diag.lastPersonaMode = routing.personaMode;
-      diag.lastResolvedPersona = resolvedPersona;
-      diag.updatedAt = new Date().toISOString();
-      return await commitLastTurnForContext(
-        ctx,
-        cfg,
-        {{ ...routing, resolvedPersona }},
-        {{ force: true }}
-      );
+        diag.lastOriginMode = routing.originMode;
+        diag.lastPersonaMode = routing.personaMode;
+        diag.lastResolvedPersona = resolvedPersona;
+        diag.updatedAt = new Date().toISOString();
+        return await commitLastTurnForContext(
+          ctx,
+          cfg,
+          {{ ...routing, resolvedPersona }},
+          {{ force: true }}
+        );
+      }});
     }}
 
     async function handleBeforeRequestInner(messages, cfg, ctx) {{
@@ -887,6 +934,7 @@ def build_loci_plugin_js(
         }}
         const ctx = await readSafeChatContext();
         const chatKey = resolveChatId(ctx) || "__global__";
+        clearAutoCommitTimer(chatKey);
         return await runSerializedForChat(chatKey, () => handleBeforeRequestInner(messages, cfg, ctx));
       }} catch (err) {{
         diag.lastError = String(err && err.message ? err.message : err);
@@ -895,41 +943,255 @@ def build_loci_plugin_js(
       }}
     }}
 
+    function extractOutputSnapshot(arg) {{
+      let ctxFromArg = null;
+      let messageIndex = -1;
+      let text = "";
+      if (typeof arg === "string") {{
+        text = arg;
+      }} else if (arg && typeof arg === "object") {{
+        if (typeof arg.messageIndex === "number" && Number.isInteger(arg.messageIndex)) {{
+          messageIndex = arg.messageIndex;
+        }}
+        if (arg.chat && typeof arg.chat === "object") {{
+          ctxFromArg = {{
+            charIdx: typeof arg.characterIndex === "number" ? arg.characterIndex : -1,
+            chatIdx: typeof arg.chatIndex === "number" ? arg.chatIndex : -1,
+            character: arg.char || arg.character || null,
+            chat: arg.chat,
+          }};
+          const msgs = Array.isArray(arg.chat.message) ? arg.chat.message : [];
+          if (messageIndex >= 0 && messageIndex < msgs.length && msgs[messageIndex] && msgs[messageIndex].role === "char") {{
+            text = String(msgs[messageIndex].data || "");
+          }} else {{
+            const lastChar = findLastCharTurn(arg.chat);
+            if (lastChar) {{
+              text = lastChar.rawText;
+              if (messageIndex < 0) messageIndex = lastChar.turnIndex;
+            }}
+          }}
+        }}
+        if (!text) {{
+          if (typeof arg.content === "string") text = arg.content;
+          else if (typeof arg.data === "string") text = arg.data;
+        }}
+      }}
+      return {{ ctxFromArg, messageIndex, text }};
+    }}
+
+    async function syncMoodIfPresent(text, ctx, cfg) {{
+      const mood = extractMoodTag(text);
+      if (!mood) return false;
+      const chatId = resolveChatId(ctx);
+      const cardCompanionId = detectCardCompanionId(ctx && ctx.character);
+      const modState = await readModuleState(cfg.defaultCompanion);
+      const targetPersona =
+        (chatId && lastResolvedPersonaByChat.get(chatId)) ||
+        modState.oocCompanionId ||
+        cardCompanionId ||
+        cfg.defaultCompanion;
+      if (!targetPersona) return false;
+      const moodKey = `${{chatId || "__global__"}}::${{targetPersona}}`;
+      const moodSig = `${{mood}}::${{fnv1aHex(text)}}`;
+      if (lastSyncedMoodByChat.get(moodKey) === moodSig) {{
+        return true;
+      }}
+      const res = await hubFetchJson(
+        "POST",
+        "/api/v1/mood",
+        {{
+          persona_id: targetPersona,
+          mood,
+          source_app: "risuai",
+        }},
+        cfg
+      );
+      if (res && res.ok) {{
+        lastSyncedMoodByChat.set(moodKey, moodSig);
+      }}
+      return Boolean(res && res.ok);
+    }}
+
+    async function autoCommitLatestTurn(
+      ctx,
+      cfg,
+      triggerName,
+      {{ expectedText = "", messageIndex = -1, allowMismatchFallback = false }} = {{}}
+    ) {{
+      const chat = ctx && ctx.chat;
+      const chatId = resolveChatId(ctx);
+      if (!chat || !chatId) {{
+        return {{ ok: false, skipped: true, reason: "no_active_chat" }};
+      }}
+      const turnObj =
+        messageIndex >= 0 ? findCharTurnAt(chat, messageIndex) || findLastCharTurn(chat) : findLastCharTurn(chat);
+      if (!turnObj) {{
+        return {{ ok: false, skipped: true, reason: "no_char_message_yet" }};
+      }}
+
+      const expectedNorm = normalizeRawText(expectedText);
+      if (expectedNorm && !allowMismatchFallback && normalizeRawText(turnObj.rawText) !== expectedNorm) {{
+        return {{ ok: false, skipped: true, reason: "awaiting_chat_commit" }};
+      }}
+
+      const sigKey = `${{chatId}}::${{turnObj.msgUid || turnObj.turnIndex}}`;
+      const sigHash = fnv1aHex(turnObj.rawText);
+      if (committedTurnSignatures.get(sigKey) === sigHash) {{
+        return {{ ok: true, skipped: true, reason: "already_committed_in_session" }};
+      }}
+
+      const stagedMeta = lastStagedMetaByChat.get(`${{chatId}}::${{turnObj.turnIndex}}`);
+      let effRouting = null;
+      if (stagedMeta) {{
+        effRouting = {{
+          originMode: stagedMeta.originMode,
+          personaMode: stagedMeta.resolvedPersona ? "pinned" : "studio_sync",
+          oocCompanionId: stagedMeta.resolvedPersona || "",
+          resolvedPersona: stagedMeta.resolvedPersona || "",
+          cardCompanionId: stagedMeta.cardCompanionId || "",
+        }};
+      }} else {{
+        const cardCompanionId = detectCardCompanionId(ctx.character);
+        const modState = await readModuleState(cfg.defaultCompanion);
+        const routing = resolveOriginMode({{
+          cardCompanionId,
+          moduleEnabled: modState.moduleEnabled,
+          oocModeIndex: modState.oocModeIndex,
+          personaMode: modState.personaMode,
+          oocCompanionId: modState.oocCompanionId,
+        }});
+        let resolvedPersona =
+          routing.oocCompanionId || lastResolvedPersonaByChat.get(chatId) || cfg.defaultCompanion;
+        if (routing.personaMode === "studio_sync" && routing.originMode !== "rp_only" && !lastResolvedPersonaByChat.get(chatId)) {{
+          const pRes = await hubFetchJson("GET", "/api/v1/personas", null, cfg);
+          if (pRes.ok && pRes.data && pRes.data.studio_default) {{
+            resolvedPersona = slugifyId(pRes.data.studio_default) || resolvedPersona;
+          }}
+        }}
+        effRouting = {{ ...routing, resolvedPersona }};
+      }}
+
+      if (effRouting.originMode === "rp_only") {{
+        return {{ ok: true, skipped: true, reason: "rp_only_skip" }};
+      }}
+
+      const res = await commitSingleCharTurn(ctx, cfg, effRouting, turnObj, {{
+        force: false,
+        isBackfill: false,
+      }});
+      diag.updatedAt = new Date().toISOString();
+      if (res && res.ok && !res.skipped) {{
+        const action = (res.data && res.data.action) || "ok";
+        diag.autoCommitCount += 1;
+        diag.lastAutoCommit = `${{triggerName}} -> HTTP ${{res.status}} (${{action}})`;
+      }} else if (res && !res.ok && !res.skipped) {{
+        diag.lastAutoCommit = `${{triggerName}} -> FAIL (${{res.error || "HTTP " + res.status}})`;
+      }}
+      return res;
+    }}
+
+    function scheduleAutoCommitPoll(chatKey, expectedText, triggerName) {{
+      if (disposed) return;
+      const key = String(chatKey || "__global__");
+      clearAutoCommitTimer(key);
+
+      const attemptStep = (stepIdx) => {{
+        if (disposed || stepIdx >= autoCommitDelaysMs.length) {{
+          pendingAutoCommitTimers.delete(key);
+          return;
+        }}
+        const delayMs = autoCommitDelaysMs[stepIdx];
+        const timer = setTimeout(() => {{
+          if (pendingAutoCommitTimers.get(key) === timer) {{
+            pendingAutoCommitTimers.delete(key);
+          }}
+          if (disposed) return;
+          void (async () => {{
+            try {{
+              const cfg = await getConfig();
+              if (!cfg.hubToken) return;
+              const liveCtx = await readSafeChatContext();
+              if (!liveCtx || !liveCtx.chat) return;
+              const liveChatId = resolveChatId(liveCtx);
+              if (key !== "__global__" && liveChatId && liveChatId !== key) return;
+              const isFinalStep = stepIdx === autoCommitDelaysMs.length - 1;
+              const res = await runSerializedForChat(liveChatId || key, () =>
+                autoCommitLatestTurn(liveCtx, cfg, triggerName, {{
+                  expectedText,
+                  allowMismatchFallback: isFinalStep,
+                }})
+              );
+              if (res && res.reason === "awaiting_chat_commit" && !isFinalStep && !disposed) {{
+                attemptStep(stepIdx + 1);
+              }}
+            }} catch {{}}
+          }})();
+        }}, delayMs);
+        if (timer && typeof timer.unref === "function") {{
+          timer.unref();
+        }}
+        pendingAutoCommitTimers.set(key, timer);
+      }};
+
+      attemptStep(0);
+    }}
+
     async function handleOutputEvent(arg) {{
+      diag.outputEventCalls += 1;
       try {{
         const cfg = await getConfig();
-        if (!cfg.hubToken) return;
-        const text =
-          typeof arg === "string"
-            ? arg
-            : arg && typeof arg.content === "string"
-              ? arg.content
-              : arg && typeof arg.data === "string"
-                ? arg.data
-                : "";
-        const mood = extractMoodTag(text);
-        if (!mood) return;
-        const ctx = await readSafeChatContext();
+        if (!cfg.hubToken) return {{ ok: false, skipped: true, reason: "hub_token_missing" }};
+        const snap = extractOutputSnapshot(arg);
+        const ctx = snap.ctxFromArg || (await readSafeChatContext());
+        if (snap.text) {{
+          await syncMoodIfPresent(snap.text, ctx, cfg);
+        }}
         const chatId = resolveChatId(ctx);
-        const cardCompanionId = detectCardCompanionId(ctx && ctx.character);
-        const modState = await readModuleState(cfg.defaultCompanion);
-        const targetPersona =
-          (chatId && lastResolvedPersonaByChat.get(chatId)) ||
-          modState.oocCompanionId ||
-          cardCompanionId ||
-          cfg.defaultCompanion;
-        if (!targetPersona) return;
-        await hubFetchJson(
-          "POST",
-          "/api/v1/mood",
-          {{
-            persona_id: targetPersona,
-            mood,
-            source_app: "risuai",
-          }},
-          cfg
+        const chatKey = chatId || "__global__";
+        if (!ctx || !ctx.chat) {{
+          if (snap.text) {{
+            scheduleAutoCommitPoll(chatKey, snap.text, "output_poll");
+          }}
+          return {{ ok: false, skipped: true, reason: "no_active_chat" }};
+        }}
+        clearAutoCommitTimer(chatKey);
+        const res = await runSerializedForChat(chatKey, () =>
+          autoCommitLatestTurn(ctx, cfg, "output", {{
+            expectedText: snap.ctxFromArg ? "" : snap.text,
+            messageIndex: snap.messageIndex,
+          }})
         );
-      }} catch {{}}
+        if (res && res.reason === "awaiting_chat_commit" && snap.text) {{
+          scheduleAutoCommitPoll(chatKey, snap.text, "output_poll");
+        }}
+        return res;
+      }} catch (err) {{
+        diag.lastError = String(err && err.message ? err.message : err);
+        return {{ ok: false, error: diag.lastError }};
+      }}
+    }}
+
+    function handleAfterRequest(content, reqType) {{
+      const normType = String(reqType || "").trim();
+      if (normType && !ALLOWED_MAIN_REQ_TYPES.has(normType)) {{
+        return content;
+      }}
+      diag.afterRequestCalls += 1;
+      const text = typeof content === "string" ? content : "";
+      if (text && !disposed) {{
+        void (async () => {{
+          try {{
+            const cfg = await getConfig();
+            if (!cfg.hubToken) return;
+            const ctx = await readSafeChatContext();
+            await syncMoodIfPresent(text, ctx, cfg);
+            const chatKey = resolveChatId(ctx) || "__global__";
+            scheduleAutoCommitPoll(chatKey, text, "afterRequest");
+          }} catch {{}}
+        }})();
+      }}
+      // Strictly non-invasive: always return the exact original model response text unchanged
+      return content;
     }}
 
     async function renderSettingsPanel() {{
@@ -997,7 +1259,8 @@ def build_loci_plugin_js(
       const hookLine =
         `훅 진단 (v${{diag.version}}): replacer권한=${{diag.replacerPermission === null ? "미확인" : diag.replacerPermission}} · ` +
         `호출=${{diag.beforeRequestCalls}}회 (type=${{diag.lastReqType || "-"}}) · 동료=${{diag.lastResolvedPersona || "-"}} · ` +
-        `context=${{diag.lastContext}} · stage=${{diag.lastStage}} · commit=${{diag.lastCommit}}` +
+        `context=${{diag.lastContext}} · stage=${{diag.lastStage}} · commit=${{diag.lastCommit}} · ` +
+        `auto=${{diag.lastAutoCommit}} (${{diag.autoCommitCount}}건 · out=${{diag.outputRegistered}}/after=${{diag.afterRequestRegistered}})` +
         (diag.lastQuery ? ` · query="${{diag.lastQuery}}"` : "") +
         (diag.lastError ? ` · error=${{diag.lastError}}` : "");
       badge.textContent = `${{modLine}}\\n${{studioLine}}\\n${{hookLine}}`;
@@ -1029,14 +1292,15 @@ def build_loci_plugin_js(
       btnSave.style.cssText =
         "padding:8px 14px;border-radius:6px;border:1px solid #00d992;background:#00d992;color:#0b0d10;font-weight:700;cursor:pointer;";
       const btnCommitNow = document.createElement("button");
-      btnCommitNow.textContent = "현재 마지막 답변 즉시 저장";
+      btnCommitNow.textContent = "현재 마지막 답변 즉시 저장 (예비용)";
       btnCommitNow.style.cssText =
         "padding:8px 14px;border-radius:6px;border:1px solid #475569;background:#14171f;color:#e5e7eb;font-weight:600;cursor:pointer;";
 
       const statusPre = document.createElement("pre");
       statusPre.style.cssText =
         "margin:0;padding:10px;border-radius:8px;border:1px solid #1f2937;background:#111318;color:#d1fae5;font-size:11.5px;white-space:pre-wrap;word-break:break-word;";
-      statusPre.textContent = "저장 및 연결 테스트를 누르면 127.0.0.1 로컬 허브 인증, 스튜디오 활성 페르소나, 격리함 상태를 점검합니다.";
+      statusPre.textContent =
+        "최신 답변은 응답 완료 시 자동 저장되며, 수동 즉시 저장 버튼은 예비·재시도용입니다. 저장 및 연결 테스트를 누르면 127.0.0.1 로컬 허브 인증, 스튜디오 활성 페르소나, 격리함 상태를 점검합니다.";
 
       btnSave.addEventListener("click", async () => {{
         const nextUrl = fUrl.inp.value.trim().replace(/\\/+$/, "") || DEFAULT_HUB_URL;
@@ -1104,9 +1368,19 @@ def build_loci_plugin_js(
       }}
     }}
 
+    function dispose() {{
+      disposed = true;
+      clearAllAutoCommitTimers();
+    }}
+
     async function mount() {{
+      disposed = false;
       replacerFn = (messages, type) => handleBeforeRequest(messages, type);
-      outputListenerFn = (arg) => handleOutputEvent(arg);
+      afterRequestFn = (content, type) => handleAfterRequest(content, type);
+      // Fire-and-forget wrapper keeps RisuAI sequential output listeners non-blocking (0ms UI delay)
+      outputListenerFn = (arg) => {{
+        void handleOutputEvent(arg);
+      }};
 
       try {{
         if (typeof api.requestPluginPermission === "function") {{
@@ -1124,6 +1398,15 @@ def build_loci_plugin_js(
       }} catch (err) {{
         diag.lastError = `beforeRequest unavailable: ${{err}}`;
         if (typeof api.log === "function") await api.log(`beforeRequest unavailable: ${{err}}`);
+      }}
+
+      try {{
+        if (typeof api.addRisuReplacer === "function") {{
+          await api.addRisuReplacer("afterRequest", afterRequestFn);
+          diag.afterRequestRegistered = true;
+        }}
+      }} catch (err) {{
+        if (typeof api.log === "function") await api.log(`afterRequest unavailable: ${{err}}`);
       }}
 
       try {{
@@ -1166,6 +1449,7 @@ def build_loci_plugin_js(
 
       if (typeof api.onUnload === "function") {{
         await api.onUnload(async () => {{
+          dispose();
           for (const id of uiIds) {{
             try {{
               await api.unregisterUIPart(id);
@@ -1174,6 +1458,11 @@ def build_loci_plugin_js(
           if (replacerFn && typeof api.removeRisuReplacer === "function") {{
             try {{
               await api.removeRisuReplacer("beforeRequest", replacerFn);
+            }} catch {{}}
+          }}
+          if (afterRequestFn && typeof api.removeRisuReplacer === "function") {{
+            try {{
+              await api.removeRisuReplacer("afterRequest", afterRequestFn);
             }} catch {{}}
           }}
           if (outputListenerFn && typeof api.removeRisuChatListener === "function") {{
@@ -1187,7 +1476,9 @@ def build_loci_plugin_js(
 
     return {{
       mount,
+      dispose,
       handleBeforeRequest,
+      handleAfterRequest,
       handleOutputEvent,
       commitCurrentTurnNow,
       readSafeChatContext,

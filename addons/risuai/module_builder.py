@@ -1,4 +1,4 @@
-"""Official Method of Loci RisuAI Module builder (`.module.charx`, v2.2.0).
+"""Official Method of Loci RisuAI Module builder (`.module.charx`, v2.3.0).
 
 Plugin + Module unified architecture:
 - Immutable namespace `method_of_loci` (`{{moduleenabled::method_of_loci}}` opt-in preset contract).

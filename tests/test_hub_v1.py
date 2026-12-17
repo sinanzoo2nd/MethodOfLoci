@@ -1292,6 +1292,87 @@ class TestLocalHubAndSyncLedger(unittest.TestCase):
             self.assertNotIn("<loci_mood>", d_q["body"])
             self.assertIn("승인된 소감 본문!", d_q["body"])
 
+    def test_sync_ledger_reroll_with_new_msg_uid_supersedes_and_discards_quarantine(self) -> None:
+        with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
+            svc = SyncLedgerService(palace)
+            parent_h = compute_raw_hash("주인님의 마지막 질문")
+
+            svc.stage_turn(
+                source_app="risuai",
+                chat_id="reroll-slot-1",
+                turn_index=5,
+                origin_mode="rp_guest",
+                ooc_companion_id="angela",
+                parent_raw_hash=parent_h,
+            )
+
+            # 1. Initial auto-commit succeeds with msg_uid = uid-a
+            r1 = svc.commit_turn(
+                source_app="risuai",
+                chat_id="reroll-slot-1",
+                turn_index=5,
+                msg_uid="uid-a",
+                speaker_char_id="bot",
+                parent_raw_hash=parent_h,
+                raw_text='장면 A\n<loci_ooc companion="angela">리롤 전 초안 소감입니다.</loci_ooc>',
+            )
+            self.assertEqual(r1["action"], "committed")
+            d1_id = r1["items"][0]["drawer_id"]
+
+            # 2. Failed intermediate reroll with missing tag -> lands in quarantine
+            r_bad = svc.commit_turn(
+                source_app="risuai",
+                chat_id="reroll-slot-1",
+                turn_index=5,
+                msg_uid="uid-bad",
+                speaker_char_id="bot",
+                parent_raw_hash=parent_h,
+                raw_text="장면 B (태그 누락)",
+            )
+            self.assertEqual(r_bad["action"], "quarantined")
+            self.assertEqual(svc.pending_quarantine_count(), 1)
+
+            # 3. Valid reroll with NEW msg_uid = uid-b -> supersedes d1 in place & discards stale quarantine
+            r2 = svc.commit_turn(
+                source_app="risuai",
+                chat_id="reroll-slot-1",
+                turn_index=5,
+                msg_uid="uid-b",
+                speaker_char_id="bot",
+                parent_raw_hash=parent_h,
+                raw_text='장면 C\n<loci_ooc companion="angela">리롤 후 최종 확정 소감입니다.</loci_ooc>',
+            )
+            self.assertEqual(r2["action"], "superseded")
+            d2_id = r2["items"][0]["drawer_id"]
+            self.assertNotEqual(d2_id, d1_id)
+            self.assertEqual(svc.pending_quarantine_count(), 0)
+
+            old_status = palace.storage.conn.execute("SELECT status FROM drawers WHERE id = ?", (d1_id,)).fetchone()["status"]
+            new_status = palace.storage.conn.execute("SELECT status FROM drawers WHERE id = ?", (d2_id,)).fetchone()["status"]
+            self.assertEqual(old_status, "superseded")
+            self.assertEqual(new_status, "active")
+
+            # 4. Different parent_raw_hash at same turn_index must NOT clobber unrelated slot
+            other_parent_h = compute_raw_hash("완전히 다른 부모 턴")
+            svc.stage_turn(
+                source_app="risuai",
+                chat_id="reroll-slot-1",
+                turn_index=5,
+                origin_mode="rp_guest",
+                ooc_companion_id="angela",
+                parent_raw_hash=other_parent_h,
+            )
+            r_other_parent = svc.commit_turn(
+                source_app="risuai",
+                chat_id="reroll-slot-1",
+                turn_index=5,
+                msg_uid="uid-shifted",
+                speaker_char_id="bot",
+                parent_raw_hash=other_parent_h,
+                raw_text='장면 D\n<loci_ooc companion="angela">다른 부모를 가진 별도 턴 소감입니다.</loci_ooc>',
+            )
+            self.assertEqual(r_other_parent["action"], "committed")
+
 
 if __name__ == "__main__":
     unittest.main()

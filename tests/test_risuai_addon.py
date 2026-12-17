@@ -868,6 +868,219 @@ console.log(JSON.stringify({
         self.assertLess(out["unclosedMs"], 50.0, f"Unclosed 5k ReDoS regression: {out['unclosedMs']}ms")
         self.assertLess(out["closedMs"], 50.0, f"Closed 5k perf regression: {out['closedMs']}ms")
 
+    def test_v230_latest_turn_auto_commit_output_afterrequest_reroll_and_reserve_button_in_node(self) -> None:
+        """Verifies v2.3.0 latest-turn auto-commit without requiring a follow-up turn or manual button:
+        1. Primary `output` listener (ChatOutputListenerArg snapshot) commits the final turn immediately.
+        2. Fallback `afterRequest` replacer stays strictly non-invasive and commits once chat.message updates.
+        3. Reroll on the same turn with a newly generated `msg_uid` supersedes in place (zero duplicate drawers)
+           and discards any stale pending quarantine row for that turn.
+        4. `rp_only` mode stays strictly isolated (zero auto-commit contamination).
+        5. Reserve manual instant-commit button remains functional and idempotent, and `onUnload` cleans up all hooks.
+        """
+        state = SidecarState(
+            personas_dir=self.personas_dir,
+            db_path=self.db_path,
+            addons_dir=self.empty_addons_dir,
+            host_provider=NullStageHostProvider(),
+        )
+        srv, _ = create_server(host="127.0.0.1", port=0, state=state, gateway_mode="sidecar")
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        th.start()
+
+        try:
+            hub_url = f"http://127.0.0.1:{port}"
+            hub_token = state.hub_auth.get_token()
+
+            addon = RisuAiAddon()
+            addon.sync(
+                store=self.store,
+                addon_cfg={"export_dir": str(self.export_dir), "hub_url": hub_url},
+                db_path=self.db_path,
+                legacy_json_path=self.root / "personas.json",
+            )
+            plugin_path = str(self.export_dir / "method_of_loci_hub.js")
+            plugin_text = Path(plugin_path).read_text(encoding="utf-8")
+            self.assertIn("현재 마지막 답변 즉시 저장 (예비용)", plugin_text)
+            self.assertIn('addRisuReplacer("afterRequest"', plugin_text)
+
+            node_script = f"""
+const mod = require({json.dumps(plugin_path)});
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function main() {{
+  const args = {{
+    hub_url: {json.dumps(hub_url)},
+    hub_token: {json.dumps(hub_token)},
+    default_companion: "angela",
+  }};
+  let curCharIdx = 0;
+  let curChatIdx = 0;
+  let curChar = {{ chaId: "final_rp_bot", name: "Final RP Bot", defaultVariables: "" }};
+  let curChat = {{ id: "chat-auto-1", message: [{{ role: "user", data: "마지막 나들이 인사하자!" }}] }};
+  let toggleOocMode = "1"; // rp_guest
+  let toggleCompanion = "1"; // pinned angela
+  const registered = {{ replacers: [], removedReplacers: [], listeners: [], removedListeners: [] }};
+  let unloadCb = null;
+
+  const mockApi = {{
+    async getArgument(k) {{ return args[k] || ""; }},
+    async setArgument(k, v) {{ args[k] = String(v); }},
+    async nativeFetch(url, opts) {{
+      return await fetch(url, {{
+        method: (opts && opts.method) || "POST",
+        headers: Object.assign({{ Origin: "http://localhost:6001" }}, (opts && opts.headers) || {{}}),
+        body: opts && opts.body,
+      }});
+    }},
+    async getCurrentCharacterIndex() {{ return curCharIdx; }},
+    async getCurrentChatIndex() {{ return curChatIdx; }},
+    async getCharacter() {{ return curChar; }},
+    async getChatFromIndex() {{ return curChat; }},
+    async parseRisuChat() {{ return `1|1|${{toggleOocMode}}|${{toggleCompanion}}`; }},
+    async requestPluginPermission() {{ return true; }},
+    async addRisuReplacer(t, fn) {{ registered.replacers.push(t); }},
+    async removeRisuReplacer(t, fn) {{ registered.removedReplacers.push(t); }},
+    async addRisuChatListener(m, fn) {{ registered.listeners.push(m); }},
+    async removeRisuChatListener(m, fn) {{ registered.removedListeners.push(m); }},
+    async onUnload(cb) {{ unloadCb = cb; }},
+  }};
+
+  const rt = mod.createLociRuntime(mockApi, {{ timeoutMs: 2500, autoCommitDelaysMs: [25, 60, 120] }});
+  await rt.mount();
+
+  const baseMsgs = [
+    {{ role: "system", content: "RP System" }},
+    {{ role: "user", content: "마지막 나들이 인사하자!" }},
+  ];
+
+  // 1. Primary path: beforeRequest stages turn 1 -> output listener fires with ChatOutputListenerArg snapshot
+  //    NO follow-up turn is sent!
+  await rt.handleBeforeRequest(baseMsgs.map((m) => ({{ ...m }})), "model");
+  const finalReplyV1 = '별빛 아래서 작별 인사를 나눴다.\\n<loci_ooc companion="angela"><loci_mood>gentle</loci_mood>마지막 초차원 등록 1차 초안입니다.</loci_ooc>';
+  curChat.message.push({{ role: "char", chatId: "uid-v1", data: finalReplyV1 }});
+  const outResV1 = await rt.handleOutputEvent({{
+    char: curChar,
+    chat: curChat,
+    characterIndex: 0,
+    chatIndex: 0,
+    messageIndex: 1,
+  }});
+
+  // 2. Reroll on the SAME turn (index 1) with a brand-new msg_uid (`uid-v2`)!
+  //    First simulate a broken tag reroll -> quarantined, then a valid reroll -> supersedes v1 & discards stale quarantine!
+  curChat.message[1] = {{ role: "char", chatId: "uid-bad", data: "태그를 깜빡한 리롤 실패 답변입니다." }};
+  const outResBad = await rt.handleOutputEvent({{
+    char: curChar,
+    chat: curChat,
+    characterIndex: 0,
+    chatIndex: 0,
+    messageIndex: 1,
+  }});
+  const finalReplyV2 = '금빛 빛가루와 함께 최종 등록이 끝났다.\\n<loci_ooc companion="angela">초차원최종확정 보물 서랍입니다.</loci_ooc>';
+  curChat.message[1] = {{ role: "char", chatId: "uid-v2", data: finalReplyV2 }};
+  const outResV2 = await rt.handleOutputEvent({{
+    char: curChar,
+    chat: curChat,
+    characterIndex: 0,
+    chatIndex: 0,
+    messageIndex: 1,
+  }});
+
+  // Reserve manual button after auto-commit -> must return ok + noop (zero duplicate drawer)
+  const reserveRes = await rt.commitCurrentTurnNow();
+
+  // 3. Fallback path: client/fork without `output` listener -> `afterRequest` triggers post-commit auto-save!
+  curChat = {{ id: "chat-after-only", message: [{{ role: "user", data: "포크 테스트 마지막 턴" }}] }};
+  await rt.handleBeforeRequest(baseMsgs.map((m) => ({{ ...m }})), "model");
+  const auxReturn = rt.handleAfterRequest("aux summary ignored", "submodel");
+  const afterReply = '스카이라운지에서 작별했다.\\n<loci_ooc companion="angela">애프터리퀘스트폴백 자동보존 서랍입니다.</loci_ooc>';
+  const returnedText = rt.handleAfterRequest(afterReply, "model");
+  // Simulate RisuAI committing the reply to chat.message shortly after afterRequest
+  await sleep(15);
+  curChat.message.push({{ role: "char", chatId: "after-1", data: afterReply }});
+  await sleep(180);
+
+  // 4. rp_only isolation: output event must NOT commit or leak into companion memory
+  toggleOocMode = "0";
+  curChat = {{ id: "chat-rp-only-auto", message: [{{ role: "user", data: "일반 RP" }}] }};
+  await rt.handleBeforeRequest(baseMsgs.map((m) => ({{ ...m }})), "model");
+  curChat.message.push({{ role: "char", chatId: "rp-1", data: "일반 RP 고블린 전투 로그입니다." }});
+  const rpOutRes = await rt.handleOutputEvent({{
+    char: curChar,
+    chat: curChat,
+    characterIndex: 0,
+    chatIndex: 0,
+    messageIndex: 1,
+  }});
+
+  const diagBeforeUnload = rt.getDiagnostics();
+  if (unloadCb) await unloadCb();
+
+  console.log(JSON.stringify({{
+    registered,
+    outResV1Ok: Boolean(outResV1 && outResV1.ok && outResV1.data && outResV1.data.action === "committed"),
+    outResBadQuarantined: Boolean(outResBad && outResBad.ok && outResBad.data && outResBad.data.action === "quarantined"),
+    outResV2Superseded: Boolean(outResV2 && outResV2.ok && outResV2.data && outResV2.data.action === "superseded"),
+    reserveNoop: Boolean(reserveRes && reserveRes.ok && reserveRes.data && reserveRes.data.action === "noop"),
+    afterNonInvasive: returnedText === afterReply && auxReturn === "aux summary ignored",
+    rpSkipped: Boolean(rpOutRes && rpOutRes.skipped && rpOutRes.reason === "rp_only_skip"),
+    diagBeforeUnload,
+  }}));
+}}
+
+main().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+            res = _run_node_json(node_script)
+            self.assertEqual(res["registered"]["replacers"], ["beforeRequest", "afterRequest"])
+            self.assertEqual(res["registered"]["removedReplacers"], ["beforeRequest", "afterRequest"])
+            self.assertEqual(res["registered"]["listeners"], ["output"])
+            self.assertEqual(res["registered"]["removedListeners"], ["output"])
+            self.assertTrue(res["outResV1Ok"])
+            self.assertTrue(res["outResBadQuarantined"])
+            self.assertTrue(res["outResV2Superseded"])
+            self.assertTrue(res["reserveNoop"])
+            self.assertTrue(res["afterNonInvasive"])
+            self.assertTrue(res["rpSkipped"])
+            self.assertGreaterEqual(res["diagBeforeUnload"]["autoCommitCount"], 3)
+            self.assertTrue(res["diagBeforeUnload"]["afterRequestRegistered"])
+
+            # Verify Memory Palace ground truth:
+            with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
+                # 1. Final rerolled turn (v2) is active; v1 was superseded cleanly (zero duplicate!)
+                v2_rows = palace.recall(query="초차원최종확정", persona="angela", limit=5)
+                v1_rows = palace.recall(query="1차 초안", persona="angela", limit=5)
+                self.assertEqual(len(v2_rows), 1)
+                self.assertEqual(v1_rows, [])
+
+                # 2. Stale pending quarantine from failed intermediate reroll was auto-discarded
+                svc = SyncLedgerService(palace)
+                self.assertEqual(svc.pending_quarantine_count(), 0)
+
+                # 3. `afterRequest` fallback saved the latest turn without any next-turn beforeRequest
+                after_rows = palace.recall(query="애프터리퀘스트폴백", persona="angela", limit=5)
+                self.assertEqual(len(after_rows), 1)
+
+                # 4. Exact active drawer count in Angela's private scope is 2 (chat-auto-1 v2 + chat-after-only)
+                active_cnt = palace.storage.conn.execute(
+                    "SELECT COUNT(*) FROM drawers WHERE scope = 'persona:angela' AND status = 'active'"
+                ).fetchone()[0]
+                superseded_cnt = palace.storage.conn.execute(
+                    "SELECT COUNT(*) FROM drawers WHERE scope = 'persona:angela' AND status = 'superseded'"
+                ).fetchone()[0]
+                self.assertEqual(active_cnt, 2)
+                self.assertEqual(superseded_cnt, 1)
+
+                # 5. `rp_only` never leaked into Angela's memory
+                self.assertEqual(palace.recall(query="고블린 전투", persona="angela", limit=5), [])
+
+            # 5. Live mood extracted from ChatOutputListenerArg snapshot!
+            self.assertEqual(state.moods.get_mood("angela")["mood"], "gentle")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
