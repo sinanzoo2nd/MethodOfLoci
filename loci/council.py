@@ -72,6 +72,7 @@ DEFAULT_AGY_TURN_TIMEOUT_SEC = 180
 DEFAULT_FAST_TIMEOUT_SEC = 60
 DEFAULT_REASONING_TIMEOUT_SEC = 120
 DEFAULT_CASUAL_TIMEOUT_SEC = 45
+DEFAULT_CASUAL_MEDIUM_TIMEOUT_SEC = 90
 DEFAULT_RETRY_BACKOFF_SEC = 1.2
 REPLAY_MAX_FILES = 20
 REPLAY_MAX_AGE_DAYS = 7
@@ -166,6 +167,41 @@ def resolve_member_timeout_seconds(
     )
     target = DEFAULT_REASONING_TIMEOUT_SEC if is_reasoning_heavy else DEFAULT_FAST_TIMEOUT_SEC
     return max(10, min(cap, target)) if cap >= target else max(5, cap)
+
+
+def resolve_casual_member_timeout_seconds(
+    model: str,
+    effort: str = "low",
+    *,
+    override_timeout: Optional[int] = None,
+    is_cold_session: bool = False,
+) -> int:
+    """Computes per-member casual-mode timeout scaling with reasoning effort and heavy models."""
+    if override_timeout is not None and int(override_timeout) > 0:
+        cap = min(int(override_timeout), DEFAULT_AGY_TURN_TIMEOUT_SEC)
+        return max(5, cap)
+
+    m = str(model or "").strip().lower()
+    e = str(effort or "").strip().lower()
+    base, embedded = split_model_effort_suffix(m)
+    eff = embedded if e in ("", "auto") else e
+    is_heavy_model = (
+        "carbon" in base
+        or "opus" in base
+        or "neon" in base
+        or base in ("pro", "inherit")
+    )
+    if eff in ("high", "xhigh", "max"):
+        target = DEFAULT_REASONING_TIMEOUT_SEC
+    elif eff == "medium":
+        target = DEFAULT_CASUAL_MEDIUM_TIMEOUT_SEC
+    elif eff in ("", "auto") and is_heavy_model:
+        target = DEFAULT_REASONING_TIMEOUT_SEC
+    elif is_heavy_model and is_cold_session:
+        target = DEFAULT_FAST_TIMEOUT_SEC
+    else:
+        target = DEFAULT_CASUAL_TIMEOUT_SEC
+    return max(10, min(target, DEFAULT_AGY_TURN_TIMEOUT_SEC))
 
 
 def sanitize_council_turn_output(raw: Dict[str, Any], *, round_num: int = 1) -> Dict[str, Any]:
@@ -2119,7 +2155,7 @@ async def run_agy_casual_async(
     readonly: bool = True,
     save_state: bool = True,
     mood_ttl: float = 180.0,
-    turn_timeout: int = DEFAULT_CASUAL_TIMEOUT_SEC,
+    turn_timeout: Optional[int] = None,
     replays_dir: Optional[Path | str] = None,
     cwd: Optional[Path | str] = None,
     agy_bin: Optional[str] = None,
@@ -2206,7 +2242,6 @@ async def run_agy_casual_async(
     invalidated_ids: set[str] = set()
     rounds_data: List[Dict[str, Any]] = []
     transcript_so_far: List[Tuple[Dict[str, Any], Dict[str, Any]]] = []
-    effective_timeout = max(10, min(int(turn_timeout or DEFAULT_CASUAL_TIMEOUT_SEC), DEFAULT_FAST_TIMEOUT_SEC))
 
     with tempfile.TemporaryDirectory(prefix="loci_casual_schema_") as tmp_dir:
         s_casual = Path(tmp_dir) / "casual_turn.json"
@@ -2315,6 +2350,12 @@ async def run_agy_casual_async(
                     schema_ok = True
                     raw_resp_text = ""
                     used_resumed_session = resumed_attempt
+                    member_timeout = resolve_casual_member_timeout_seconds(
+                        p["model"],
+                        p.get("effort", "low"),
+                        override_timeout=turn_timeout,
+                        is_cold_session=not resumed_attempt,
+                    )
                     try:
                         try:
                             out = await _call_runner_turn(
@@ -2328,7 +2369,7 @@ async def run_agy_casual_async(
                                 resume_id=use_resume,
                                 cwd=cwd,
                                 readonly=readonly,
-                                timeout_seconds=effective_timeout,
+                                timeout_seconds=member_timeout,
                                 persona_label=f"{pid}:casual",
                                 max_retries=0,
                             )
@@ -2340,6 +2381,12 @@ async def run_agy_casual_async(
                                 invalidated_ids.add(pid)
                                 used_resumed_session = False
                                 full_prompt = _build_fresh_prompt()
+                                fallback_timeout = resolve_casual_member_timeout_seconds(
+                                    p["model"],
+                                    p.get("effort", "low"),
+                                    override_timeout=turn_timeout,
+                                    is_cold_session=True,
+                                )
                                 out = await _call_runner_turn(
                                     active_runner,
                                     full_prompt,
@@ -2351,7 +2398,7 @@ async def run_agy_casual_async(
                                     resume_id=None,
                                     cwd=cwd,
                                     readonly=readonly,
-                                    timeout_seconds=effective_timeout,
+                                    timeout_seconds=fallback_timeout,
                                     persona_label=f"{pid}:casual",
                                     max_retries=0,
                                 )

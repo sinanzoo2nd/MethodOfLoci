@@ -202,7 +202,12 @@ casual_conv_key = str(raw_args.get("session_key") or globals().get("CONVERSATION
 reuse_session = bool(raw_args.get("reuse_session", True))
 
 if is_casual and use_runner:
-    casual_timeout = int(raw_args.get("turn_timeout") or DEFAULT_CASUAL_TIMEOUT_SEC)
+    raw_casual_timeout = raw_args.get("turn_timeout")
+    casual_timeout = (
+        int(raw_casual_timeout)
+        if (raw_casual_timeout is not None and str(raw_casual_timeout).strip() != "")
+        else None
+    )
     casual_session_store = CasualSessionStore(data_dir / "casual_sessions.json")
     runner_res = await run_casual_async(
         topic=topic,

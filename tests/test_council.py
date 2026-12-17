@@ -1177,6 +1177,91 @@ print(json.dumps({{"conversation_id": cid, "status": "SUCCESS", "structured_outp
         altered[0]["model"] = "gemini-4-hydrogen"
         self.assertIsNone(sess_store.resolve_resume_id("conv-fair-1", altered[0], altered))
 
+    def test_casual_timeout_scales_with_effort_and_respects_explicit_override(self) -> None:
+        from loci import (
+            DEFAULT_CASUAL_MEDIUM_TIMEOUT_SEC,
+            DEFAULT_CASUAL_TIMEOUT_SEC,
+            resolve_casual_member_timeout_seconds,
+            run_agy_casual_async,
+        )
+
+        # Low-latency defaults stay fast, while heavy/high-effort members get scaled budgets
+        self.assertEqual(
+            resolve_casual_member_timeout_seconds("gemini-4-hydrogen", "low"),
+            DEFAULT_CASUAL_TIMEOUT_SEC,
+        )
+        self.assertEqual(
+            resolve_casual_member_timeout_seconds("gemini-4-carbon", "low", is_cold_session=True),
+            60,
+        )
+        self.assertEqual(
+            resolve_casual_member_timeout_seconds("gemini-4-carbon", "medium"),
+            DEFAULT_CASUAL_MEDIUM_TIMEOUT_SEC,
+        )
+        self.assertEqual(
+            resolve_casual_member_timeout_seconds("gemini-4-carbon", "high"),
+            120,
+        )
+        # Explicit caller override is no longer truncated to 60s, capped only at global max (180s)
+        self.assertEqual(
+            resolve_casual_member_timeout_seconds("gemini-4-carbon", "high", override_timeout=150),
+            150,
+        )
+        self.assertEqual(
+            resolve_casual_member_timeout_seconds("gemini-4-carbon", "high", override_timeout=999),
+            180,
+        )
+
+        # End-to-end check: run_agy_casual_async passes scaled --print-timeout (120s) for high-effort carbon
+        fake_py = self.root / "fake_agy_timeout.py"
+        call_log = self.root / "fake_agy_timeout_calls.jsonl"
+        fake_py.write_text(
+            f"""import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+Path({json.dumps(str(call_log))}).open("a", encoding="utf-8").write(json.dumps(args, ensure_ascii=False) + "\\n")
+so = {{"speak": True, "speech": "천천히 차 한 잔 들었사와요.", "mood": "smug", "reply_to": "user", "escalate": False}}
+print(json.dumps({{"conversation_id": "cid-t1", "status": "SUCCESS", "structured_output": so, "response": json.dumps(so, ensure_ascii=False)}}, ensure_ascii=False))
+""",
+            encoding="utf-8",
+        )
+        if sys.platform == "win32":
+            fake_bin = self.root / "fake_agy_timeout.cmd"
+            fake_bin.write_text(f'@echo off\r\n"{sys.executable}" "{fake_py}" %*\r\n', encoding="utf-8")
+        else:
+            fake_bin = self.root / "fake_agy_timeout.sh"
+            fake_bin.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake_py}" "$@"\n', encoding="utf-8")
+            fake_bin.chmod(0o755)
+
+        parts = resolve_council_participants(
+            self.store,
+            requested=["cattleya"],
+            models_override={"cattleya": "gemini-4-carbon"},
+            efforts_override={"cattleya": "high"},
+        )
+        mood_store = PersonaMoodStore(self.data_dir / "persona_mood.json", personas_dir=self.personas_dir)
+        council_store = CouncilStateStore(self.data_dir / "council_state.json")
+
+        res = asyncio.run(
+            run_agy_casual_async(
+                topic="고사고 티타임 타임아웃 검증",
+                participants=parts,
+                chair_id="cattleya",
+                mood_store=mood_store,
+                council_store=council_store,
+                rounds=1,
+                max_speakers=1,
+                reuse_session=False,
+                agy_bin=str(fake_bin),
+                cwd=self.root,
+            )
+        )
+        self.assertTrue(res["ok"])
+        calls = [json.loads(ln) for ln in call_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(len(calls), 1)
+        pt_idx = calls[0].index("--print-timeout")
+        self.assertEqual(calls[0][pt_idx + 1], "120s")
+
 
 if __name__ == "__main__":
     unittest.main()
