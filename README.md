@@ -241,8 +241,9 @@ echo {} | py -3 addons/antigravity/persona_switch_hook.py --personas-dir persona
 
 ## 라이선스, 출처 및 보안 주의
 
-- 본 프로젝트의 소스 코드는 [MIT License](LICENSE)로 배포됩니다.
-- 기본 배포 페르소나 프롬프트 및 파생 2.5D 퍼펫·타깃 이미지 에셋의 출처와 개별 라이선스는 아래와 같습니다. 각 캐릭터의 개별 라이선스(비영리 및 동일조건변경허락 조건 포함)는 해당 캐릭터 자산 범위에만 적용되며 프로젝트 소스 코드의 MIT License와는 별개입니다.
+- 본 프로젝트의 소스 코드는 [PolyForm Noncommercial License 1.0.0](LICENSE) (`PolyForm-Noncommercial-1.0.0`)으로 배포됩니다. 개인·학습·연구·취미 등 비상업적 목적의 이용·수정·재배포는 자유로우며, 저작권자의 별도 서면 허가 없는 상업적 이용 및 유료 판매·서비스화는 금지됩니다. (`v4.5.0` 이하 과거 커밋에는 당시의 MIT License가 적용되며, 본 라이선스 전환 커밋 이후의 모든 변경분과 신규 릴리스부터 `PolyForm Noncommercial 1.0.0`이 적용됩니다.)
+- 필수 저작권 고지([NOTICE](NOTICE)): `Required Notice: Copyright (c) 2026 OVPhey (https://github.com/sinanzoo2nd/MethodOfLoci)`
+- 기본 배포 페르소나 프롬프트 및 파생 2.5D 퍼펫·타깃 이미지 에셋의 출처와 개별 라이선스는 아래와 같습니다. 각 캐릭터의 개별 라이선스(비영리 및 동일조건변경허락 조건 포함)는 해당 캐릭터 자산 범위에만 적용되며 프로젝트 소스 코드의 PolyForm Noncommercial License 1.0.0과는 별개입니다.
   - 안젤라(`personas.example/angela/`, `assets/angela_live2d_target.png`): 원작자의 허락을 받아 포함되었습니다. 출처: https://arca.live/b/characterai/191400379
   - 카틀레아(`personas.example/cattleya/`, `assets/cattleya_live2d_target.png`): 원작자의 허락을 받아 포함되었으며 `CC BY-NC 4.0` 국제 라이선스가 적용됩니다. 출처: https://arca.live/b/characterai/188703886
   - 헬레나(`personas.example/helena/`, `assets/helena_live2d_target.png`): 원작자의 허락을 받아 포함되었으며 `CC BY-NC-SA 4.0` 국제 라이선스가 적용됩니다. 출처: https://arca.live/b/characterai/189109290
