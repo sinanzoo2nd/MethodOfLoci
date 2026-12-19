@@ -347,6 +347,7 @@ class TestFiveMemberTeatimeCapsAndFilters(unittest.TestCase):
         self.assertIn("min-block-size: 56px", css)
         self.assertNotIn("MAX_COUNCIL_PARTICIPANTS = 4", app_js)
         self.assertNotIn("state.quadMode && state.isWidePanel", app_js)
+        self.assertNotIn("if (!state.isWidePanel) return;", app_js)
 
 
 if __name__ == "__main__":

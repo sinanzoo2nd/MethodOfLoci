@@ -2280,7 +2280,6 @@
   }
   if (els.btnCouncilQuad) {
     els.btnCouncilQuad.addEventListener("click", () => {
-      if (!state.isWidePanel) return;
       state.quadMode = !state.quadMode;
       if (!state.quadMode) destroyQuadEngines();
       if (state.snap) syncStageAndCouncil(state.snap);
@@ -2308,12 +2307,17 @@
   }
 
   // Event bindings
-  els.btnRefresh.addEventListener("click", () => {
+  els.btnRefresh.addEventListener("click", (ev) => {
+    if (ev && ev.shiftKey) {
+      window.location.reload();
+      return;
+    }
     state.etag = "";
     state.puppetFailedUrl = "";
     state.live2dFailedUrl = "";
     state.live2dLostPinKey = "";
     state.activeVisualSig = "";
+    showToast("상태 새로고침 중 (Shift+클릭: 화면 전체 리로드)");
     poll({ force: true, forceQuota: true });
   });
 
