@@ -1,6 +1,6 @@
 """Method of Loci — Zero-dependency app-neutral memory palace & persona hub."""
 
-__version__ = "4.5.0"
+__version__ = "4.5.1"
 DEFAULT_GITHUB_REPO = "sinanzoo2nd/MethodOfLoci"
 
 from .addons import (
