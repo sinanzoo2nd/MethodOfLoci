@@ -26,6 +26,11 @@ from .storage import (
     decompress_text,
     now_iso,
 )
+from .token_budget import (
+    TOKEN_ESTIMATOR_VERSION,
+    estimate_tokens,
+    truncate_text_to_tokens,
+)
 
 VALID_HALLS = {"fact", "preference", "decision", "episode", "chat", "emotion", "rule"}
 NON_DEDUPE_HALLS = {"chat", "episode", "emotion"}
@@ -1038,7 +1043,8 @@ class MemoryPalace:
             "scopes": scopes,
             "text": text,
             "char_count": len(text),
-            "approx_tokens": int((len(text) + 2) // 2.5),
+            "approx_tokens": estimate_tokens(text),
+            "token_estimator": TOKEN_ESTIMATOR_VERSION,
             "highlights_count": len(highlights),
             "private_count": len(private_rows),
             "lounge_count": len(recent_lounge),
@@ -1057,6 +1063,172 @@ class MemoryPalace:
             "pinned_overflow": pinned_overflow,
             "health_warning": health_warning,
             "health_signal_included": bool(health_line and health_line in text),
+        }
+
+    def wakeup_split(
+        self,
+        *,
+        persona: Optional[str] = None,
+        max_static_tokens: int = 800,
+        max_dynamic_tokens: int = 700,
+        max_highlights: int = 12,
+        lounge_limit: int = 3,
+        private_limit: int = 4,
+        pin_line_max_chars: int = DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS,
+        include_map: bool = True,
+    ) -> Dict[str, Any]:
+        """Returns deterministic `static_text` and volatile `dynamic_text` wakeup fragments.
+
+        `static_text` includes ONLY L0 identities and `pinned=1` drawers ordered strictly by
+        `(scope ASC, id ASC)` (zero `updated_at` / lounge / room-count drift) so prefix caches
+        stay byte-identical across turns and midnight boundaries.
+        """
+        pid = self.registry.resolve_persona_id(persona)
+        p_scope = None if pid == self.registry.shared_scope else f"persona:{pid}"
+        scopes = self.registry.allowed_scopes(pid, "default")
+        placeholders = ",".join("?" for _ in scopes)
+        safe_pin_line_cap = max(0, int(pin_line_max_chars))
+
+        shared_id = self.get_identity(self.registry.shared_scope)
+        persona_id = self.get_identity(p_scope) if p_scope else None
+
+        pinned_rows = self.storage.conn.execute(
+            f"""
+            SELECT id, scope, wing, room, hall, title, importance, pinned
+            FROM drawers
+            WHERE scope IN ({placeholders})
+              AND status = 'active'
+              AND wing != 'lounge'
+              AND pinned = 1
+            ORDER BY scope ASC, id ASC
+            """,
+            scopes,
+        ).fetchall()
+        pinned_ids = {int(r["id"]) for r in pinned_rows}
+
+        static_lines: List[str] = [f"[LOCI WAKEUP STATIC | persona={pid}]"]
+        if shared_id and shared_id.get("summary"):
+            static_lines.append(f"L0[shared]: {shared_id['summary']}")
+        if persona_id and persona_id.get("summary"):
+            static_lines.append(f"L0[{pid}]: {persona_id['summary']}")
+
+        static_pins = [
+            _format_l1_entry(
+                f"- #{r['id']}[{'S' if r['scope'] == self.registry.shared_scope else 'P'}*|{r['wing']}/{r['room']}] {r['title']}",
+                is_pinned=True,
+                pin_line_max_chars=safe_pin_line_cap,
+            )
+            for r in pinned_rows
+        ]
+        if static_pins:
+            static_lines.append("L1[anchors:static]:\n" + "\n".join(static_pins))
+
+        static_raw = "\n".join(static_lines).replace("\r\n", "\n").replace("\r", "\n").strip()
+        if max_static_tokens > 0:
+            static_res = truncate_text_to_tokens(static_raw, max_static_tokens)
+            static_text = static_res["text"]
+            static_tokens = int(static_res["final_tokens"])
+        else:
+            static_text = static_raw
+            static_tokens = estimate_tokens(static_raw)
+
+        # Dynamic fragment: volatile lounge, non-pinned recent private, non-pinned anchors, room map
+        recent_lounge = (
+            self.storage.conn.execute(
+                """
+                SELECT id, room, author, title, created_at
+                FROM drawers
+                WHERE scope = ? AND wing = 'lounge' AND status = 'active'
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (self.registry.shared_scope, max(0, int(lounge_limit))),
+            ).fetchall()
+            if lounge_limit > 0
+            else []
+        )
+        private_rows = (
+            self.storage.conn.execute(
+                """
+                SELECT id, scope, wing, room, hall, title, importance, pinned
+                FROM drawers
+                WHERE scope = ?
+                  AND status = 'active'
+                  AND wing != 'lounge'
+                  AND pinned = 0
+                ORDER BY importance DESC, updated_at DESC, id DESC
+                LIMIT ?
+                """,
+                (p_scope, max(0, int(private_limit))),
+            ).fetchall()
+            if (p_scope and private_limit > 0)
+            else []
+        )
+        dyn_private_ids = {int(r["id"]) for r in private_rows}
+        active_highlights = self.storage.conn.execute(
+            f"""
+            SELECT id, scope, wing, room, hall, title, importance, pinned
+            FROM drawers
+            WHERE scope IN ({placeholders})
+              AND status = 'active'
+              AND wing != 'lounge'
+              AND pinned = 0
+              AND importance >= 4
+            ORDER BY importance DESC, updated_at DESC, id DESC
+            LIMIT ?
+            """,
+            (*scopes, max(0, int(max_highlights))),
+        ).fetchall()
+
+        dyn_sections: List[str] = []
+        if recent_lounge:
+            lounge_items = [
+                f"- #{m['id']}[{m['room']}|{m['author']}] {m['title']}"
+                for m in recent_lounge
+            ]
+            dyn_sections.append("L1[lounge]:\n" + "\n".join(lounge_items))
+        if private_rows:
+            priv_items = [
+                f"- #{p['id']}[P|{p['wing']}/{p['room']}] {p['title']}"
+                for p in private_rows
+                if int(p["id"]) not in pinned_ids
+            ]
+            if priv_items:
+                dyn_sections.append(f"L1[private:{pid}:recent]:\n" + "\n".join(priv_items))
+        active_items = [
+            f"- #{h['id']}[{'S' if h['scope'] == self.registry.shared_scope else 'P'}|{h['wing']}/{h['room']}] {h['title']}"
+            for h in active_highlights
+            if int(h["id"]) not in pinned_ids and int(h["id"]) not in dyn_private_ids
+        ]
+        if active_items:
+            dyn_sections.append("L1[anchors:active]:\n" + "\n".join(active_items))
+
+        rooms = self.map_palace(persona=pid) if include_map else []
+        if rooms:
+            compact_map = ", ".join(
+                f"{'S' if r['scope'] == self.registry.shared_scope else 'P'}:{r['wing']}/{r['room']}({r['count']})"
+                for r in rooms
+            )
+            dyn_sections.append(f"MAP: {compact_map}")
+
+        dyn_raw = "\n".join(dyn_sections).replace("\r\n", "\n").replace("\r", "\n").strip()
+        if max_dynamic_tokens > 0:
+            dyn_res = truncate_text_to_tokens(dyn_raw, max_dynamic_tokens)
+            dynamic_text = dyn_res["text"]
+            dynamic_tokens = int(dyn_res["final_tokens"])
+        else:
+            dynamic_text = dyn_raw
+            dynamic_tokens = estimate_tokens(dyn_raw)
+
+        return {
+            "persona": pid,
+            "scopes": scopes,
+            "static_text": static_text,
+            "dynamic_text": dynamic_text,
+            "static_tokens": static_tokens,
+            "dynamic_tokens": dynamic_tokens,
+            "static_pinned_ids": sorted(pinned_ids),
+            "token_estimator": TOKEN_ESTIMATOR_VERSION,
         }
 
     # ------------------------------------------------------------------

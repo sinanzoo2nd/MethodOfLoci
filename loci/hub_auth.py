@@ -27,9 +27,64 @@ DEFAULT_LOCAL_HUB_HOST = "127.0.0.1"
 DEFAULT_LOCAL_HUB_PORT = 8765
 TOKEN_PREFIX = "loci_hub_"
 
+KNOWN_ALLOWED_ORIGIN_PRESETS: Tuple[Dict[str, str], ...] = (
+    {
+        "id": "risuai_web",
+        "label": "RisuAI 공식 웹 (https://risuai.xyz · 실험적/미보증)",
+        "origin": "https://risuai.xyz",
+        "tier": "experimental",
+    },
+)
+
 _IPV4_LOOPBACK_HOST_RE = re.compile(r"^127\.0\.0\.1(?::(\d{1,5}))?$")
 _IPV6_LOOPBACK_HOST_RE = re.compile(r"^\[::1\](?::(\d{1,5}))?$")
 _LOCALHOST_HOST_RE = re.compile(r"^localhost(?::(\d{1,5}))?$")
+
+
+def normalize_allowed_origin(raw: str, *, allow_insecure_http: bool = False) -> str:
+    """Strictly validates and normalizes an opt-in `allowed_origins` entry.
+
+    Rejects wildcards (`*`), `"null"`, paths/queries/fragments/userinfo, and non-loopback
+    plain HTTP origins unless `allow_insecure_http=True`. Returns canonical `scheme://host[:port]`.
+    """
+    val = str(raw or "").strip()
+    if not val:
+        raise ValueError("origin은 비어 있을 수 없습니다.")
+    if val.lower() == "null":
+        raise ValueError("'null' Origin은 allowed_origins에 등록할 수 없습니다.")
+    if "*" in val:
+        raise ValueError("와일드카드('*') Origin은 보안상 허용되지 않습니다.")
+
+    try:
+        parsed = urllib.parse.urlsplit(val)
+    except Exception as exc:
+        raise ValueError(f"유효하지 않은 Origin URL입니다: {val}") from exc
+
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"Origin 스킴은 http 또는 https만 허용됩니다: {val}")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        raise ValueError(f"Origin에는 스킴·호스트·포트만 포함해야 합니다: {val}")
+
+    hostname = (parsed.hostname or "").lower()
+    if not hostname:
+        raise ValueError(f"Origin 호스트가 비어 있습니다: {val}")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Origin 포트가 유효하지 않습니다: {val}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Origin 포트 범위를 벗어났습니다: {val}")
+
+    is_loopback = hostname in ("127.0.0.1", "localhost", "::1")
+    if scheme == "http" and not is_loopback and not allow_insecure_http:
+        raise ValueError(f"비-루프백 Origin은 https 스킴만 허용됩니다: {val}")
+
+    host_out = f"[{hostname}]" if ":" in hostname else hostname
+    default_port = 443 if scheme == "https" else 80
+    if port is not None and port != default_port:
+        return f"{scheme}://{host_out}:{port}"
+    return f"{scheme}://{host_out}"
 
 
 def generate_hub_token() -> str:
@@ -73,48 +128,56 @@ def is_valid_loopback_host_header(host_header: str, *, allow_localhost: bool = F
     return False
 
 
-def is_allowed_hub_origin(
+def classify_hub_origin(
     origin_header: str,
     *,
     extra_origins: Sequence[str] = (),
-) -> Tuple[bool, str]:
-    """Validates `Origin` for local hub calls.
+) -> Tuple[bool, str, str]:
+    """Classifies `Origin` returning `(allowed, echo_origin, origin_kind)`.
 
-    - Empty or `"null"` Origin (RisuAI v3 `srcdoc` iframe / server-side `nativeFetch`) is allowed
-      without echoing a wildcard CORS header.
-    - Explicit loopback HTTP origins (`http://127.0.0.1[:port]`, `http://localhost[:port]`,
-      `http://[::1][:port]`) or user-whitelisted origins are allowed and echoed verbatim.
-    - Any external web origin is rejected with 403.
+    `origin_kind` is one of: `"absent"`, `"null"`, `"loopback"`, `"whitelisted"`, `"rejected"`.
     """
     raw = str(origin_header or "").strip()
-    if not raw or raw.lower() == "null":
-        return True, ""
+    if not raw:
+        return True, "", "absent"
+    if raw.lower() == "null":
+        return True, "", "null"
 
     extra_norm = {str(o).strip().rstrip("/").lower() for o in extra_origins if str(o).strip()}
     if raw.rstrip("/").lower() in extra_norm:
-        return True, raw
+        return True, raw, "whitelisted"
 
     try:
         parsed = urllib.parse.urlsplit(raw)
     except Exception:
-        return False, ""
+        return False, "", "rejected"
 
     if parsed.scheme not in ("http", "https"):
-        return False, ""
+        return False, "", "rejected"
     if parsed.path not in ("", "/") or parsed.query or parsed.fragment or parsed.username or parsed.password:
-        return False, ""
+        return False, "", "rejected"
 
     hostname = (parsed.hostname or "").lower()
     if hostname in ("127.0.0.1", "localhost", "::1"):
         try:
             port = parsed.port
         except ValueError:
-            return False, ""
+            return False, "", "rejected"
         if port is not None and not (1 <= port <= 65535):
-            return False, ""
-        return True, raw
+            return False, "", "rejected"
+        return True, raw, "loopback"
 
-    return False, ""
+    return False, "", "rejected"
+
+
+def is_allowed_hub_origin(
+    origin_header: str,
+    *,
+    extra_origins: Sequence[str] = (),
+) -> Tuple[bool, str]:
+    """Validates `Origin` for local hub calls (backward-compatible 2-tuple wrapper)."""
+    ok, echo_origin, _kind = classify_hub_origin(origin_header, extra_origins=extra_origins)
+    return ok, echo_origin
 
 
 def extract_hub_token(auth_header: str = "", alt_header: str = "") -> str:
@@ -133,7 +196,7 @@ class LocalHubConfigStore:
 
     def __init__(self, path: Path | str = DEFAULT_LOCAL_HUB_PATH) -> None:
         self.path = Path(path)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self.ensure_initialized()
 
     def _default_payload(self) -> Dict[str, Any]:
@@ -224,11 +287,26 @@ class LocalHubConfigStore:
             return False
         return hmac.compare_digest(cand, expected)
 
-    def set_allowed_origins(self, origins: Sequence[str]) -> List[str]:
+    def get_allowed_origins(self) -> List[str]:
+        return list(self.load().get("allowed_origins") or [])
+
+    def set_allowed_origins(
+        self,
+        origins: Sequence[str],
+        *,
+        strict: bool = True,
+        allow_insecure_http: bool = False,
+    ) -> List[str]:
         cleaned: List[str] = []
         seen = set()
         for item in origins:
-            val = str(item or "").strip().rstrip("/")
+            raw = str(item or "").strip()
+            if not raw:
+                continue
+            if strict:
+                val = normalize_allowed_origin(raw, allow_insecure_http=allow_insecure_http)
+            else:
+                val = raw.rstrip("/")
             if val and val.lower() not in seen:
                 seen.add(val.lower())
                 cleaned.append(val)
@@ -260,15 +338,21 @@ class LocalHubConfigStore:
                 "error": "invalid_host",
                 "echo_origin": "",
                 "token_ok": False,
+                "origin_kind": "unknown",
                 "diagnostics": {
                     "host_ok": False,
                     "origin_ok": False,
                     "token_ok": False,
+                    "origin_kind": "unknown",
+                    "preflight_enforced": True,
                     "hint": "Use 127.0.0.1 explicitly instead of external or aliased hostnames.",
                 },
             }
 
-        origin_ok, echo_origin = is_allowed_hub_origin(origin_header, extra_origins=extra_origins)
+        origin_ok, echo_origin, origin_kind = classify_hub_origin(
+            origin_header,
+            extra_origins=extra_origins,
+        )
         if not origin_ok:
             return {
                 "ok": False,
@@ -276,17 +360,25 @@ class LocalHubConfigStore:
                 "error": "origin_not_allowed",
                 "echo_origin": "",
                 "token_ok": False,
+                "origin_kind": origin_kind,
                 "diagnostics": {
                     "host_ok": True,
                     "origin_ok": False,
                     "token_ok": False,
-                    "hint": "Only local loopback origins or empty/null iframe origins are permitted.",
+                    "origin_kind": origin_kind,
+                    "preflight_enforced": True,
+                    "hint": "Only local loopback origins, empty/null iframe origins (with token), or explicitly opted-in allowed_origins are permitted.",
                 },
             }
 
         cand = extract_hub_token(auth_header, alt_token_header)
         token_present = bool(cand)
         token_ok = self.verify_token(cand) if token_present else False
+        origin_warning = (
+            "Origin 'null' detected; custom token header is mandatory and CORS origin is never echoed."
+            if origin_kind == "null"
+            else ""
+        )
 
         if require_token and not token_ok:
             err = "missing_hub_token" if not token_present else "invalid_hub_token"
@@ -296,13 +388,28 @@ class LocalHubConfigStore:
                 "error": err,
                 "echo_origin": echo_origin,
                 "token_ok": False,
+                "origin_kind": origin_kind,
                 "diagnostics": {
                     "host_ok": True,
                     "origin_ok": True,
                     "token_ok": False,
+                    "origin_kind": origin_kind,
+                    "preflight_enforced": True,
+                    "origin_warning": origin_warning,
                     "hint": "Copy the persistent Local Hub Bearer token from Persona Stage and paste it into the addon settings.",
                 },
             }
+
+        diag_ok: Dict[str, Any] = {
+            "host_ok": True,
+            "origin_ok": True,
+            "token_ok": token_ok,
+            "origin_kind": origin_kind,
+            "preflight_enforced": True,
+            "hint": "",
+        }
+        if origin_warning:
+            diag_ok["origin_warning"] = origin_warning
 
         return {
             "ok": True,
@@ -311,12 +418,8 @@ class LocalHubConfigStore:
             "echo_origin": echo_origin,
             "token_ok": token_ok,
             "token_present": token_present,
-            "diagnostics": {
-                "host_ok": True,
-                "origin_ok": True,
-                "token_ok": token_ok,
-                "hint": "",
-            },
+            "origin_kind": origin_kind,
+            "diagnostics": diag_ok,
         }
 
 
@@ -324,11 +427,14 @@ __all__ = [
     "DEFAULT_LOCAL_HUB_HOST",
     "DEFAULT_LOCAL_HUB_PATH",
     "DEFAULT_LOCAL_HUB_PORT",
+    "KNOWN_ALLOWED_ORIGIN_PRESETS",
     "LocalHubConfigStore",
     "TOKEN_PREFIX",
+    "classify_hub_origin",
     "extract_hub_token",
     "generate_hub_token",
     "is_allowed_hub_origin",
     "is_valid_loopback_host_header",
     "mask_hub_token",
+    "normalize_allowed_origin",
 ]

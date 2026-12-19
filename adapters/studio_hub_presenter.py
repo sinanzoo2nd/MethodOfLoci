@@ -22,6 +22,7 @@ from loci import (
     DEFAULT_LOCAL_HUB_HOST,
     DEFAULT_LOCAL_HUB_PORT,
     DEFAULT_PERSONAS_DIR,
+    KNOWN_ALLOWED_ORIGIN_PRESETS,
     LocalHubConfigStore,
     MemoryPalace,
     SyncLedgerService,
@@ -123,6 +124,7 @@ class StudioHubQuarantinePresenter:
         self._in_flight_ids: Set[int] = set()
         self._refreshing: bool = False
         self._rotating: bool = False
+        self._updating_origins: bool = False
         self._closed: bool = False
         self._last_copied_token: str = ""
 
@@ -215,6 +217,8 @@ class StudioHubQuarantinePresenter:
             "probe_error": str(probe.get("error") or ""),
             "token": tok,
             "token_masked": mask_hub_token(tok),
+            "allowed_origins": self.auth_store.get_allowed_origins(),
+            "origin_presets": [dict(p) for p in KNOWN_ALLOWED_ORIGIN_PRESETS],
             "pending_count": pending_count,
             "items": items,
             "db_error": db_error,
@@ -375,6 +379,63 @@ class StudioHubQuarantinePresenter:
                     self._rotating = False
 
         threading.Thread(target=_worker, name="loci-studio-hub-rotate", daemon=True).start()
+        return True
+
+    def request_set_allowed_origins(self, origins: List[str]) -> bool:
+        """Validates and updates opt-in `allowed_origins` strictly off the GUI thread."""
+        busy = False
+        with self._lock:
+            if self._closed:
+                return False
+            if self._updating_origins:
+                busy = True
+            else:
+                self._updating_origins = True
+        if busy:
+            self._emit(
+                HubPresenterEvent(
+                    kind="busy",
+                    ok=False,
+                    action="set_allowed_origins",
+                    message="허용 Origin 설정 저장이 이미 진행 중입니다.",
+                )
+            )
+            return False
+
+        raw_list = [str(x or "").strip() for x in (origins or []) if str(x or "").strip()]
+
+        def _worker() -> None:
+            try:
+                cleaned = self.auth_store.set_allowed_origins(raw_list, strict=True)
+                snap = self.load_snapshot_sync()
+                msg = (
+                    f"허용 Origin 저장 완료 ({len(cleaned)}건: {', '.join(cleaned)})"
+                    if cleaned
+                    else "허용 Origin 초기화 완료 (루프백 전용 기본 모드)"
+                )
+                self._emit(
+                    HubPresenterEvent(
+                        kind="action_done",
+                        ok=True,
+                        action="set_allowed_origins",
+                        message=msg,
+                        payload={"allowed_origins": cleaned, "snapshot": snap},
+                    )
+                )
+            except Exception as exc:
+                self._emit(
+                    HubPresenterEvent(
+                        kind="action_error",
+                        ok=False,
+                        action="set_allowed_origins",
+                        message=f"허용 Origin 거부됨: {exc}",
+                    )
+                )
+            finally:
+                with self._lock:
+                    self._updating_origins = False
+
+        threading.Thread(target=_worker, name="loci-studio-hub-origins", daemon=True).start()
         return True
 
 

@@ -504,8 +504,30 @@ async function main() {{
   toggleOocMode = "0";
   curChat.message.push({{ role: "user", data: "안젤라, 드래곤 잡으면서 티타임때 했던 듄 2편 얘기 좀 해줘!" }});
   const auxSkip = await rt.handleBeforeRequest(presetMsgsWithWrapper.map((m) => ({{ ...m }})), "submodel");
+  const collectLociText = (msgs) => {{
+    const parts = [];
+    for (const m of msgs || []) {{
+      if (m && typeof m.content === "string" && (m.content.includes("<loci:memory") || m.content.includes("[LOCI OFFLINE CACHE"))) {{
+        parts.push(m.content);
+      }}
+    }}
+    return parts.join("\\n");
+  }};
+  const hasStaticSys = (msgs) =>
+    Array.isArray(msgs) && msgs.some((m) => m && m.role === "system" && typeof m.content === "string" && m.content.startsWith("<loci:memory:static>"));
+  const lastUserHasDynamic = (msgs) => {{
+    if (!Array.isArray(msgs)) return false;
+    for (let i = msgs.length - 1; i >= 0; i--) {{
+      if (msgs[i] && msgs[i].role === "user") {{
+        return typeof msgs[i].content === "string" && msgs[i].content.includes("<loci:memory:dynamic>");
+      }}
+    }}
+    return false;
+  }};
+  const anySystemHasDynamic = (msgs) =>
+    Array.isArray(msgs) && msgs.some((m) => m && m.role === "system" && typeof m.content === "string" && m.content.includes("<loci:memory:dynamic>"));
   const rpGuestTurn2 = await rt.handleBeforeRequest(presetMsgsWithWrapper.map((m) => ({{ ...m }})), "model");
-  const rpGuestTurn2Mem = (rpGuestTurn2.find((m) => m.content.startsWith("<loci:memory>")) || {{}}).content || "";
+  const rpGuestTurn2Mem = collectLociText(rpGuestTurn2);
 
   // Angela participates directly in the RP scene and leaves her reflection inside <loci_ooc>
   const turn2Reply =
@@ -523,7 +545,7 @@ async function main() {{
   // Before Turn 3: MUST commit Turn 2 into angela's scope (zero contamination into helena!) AND
   // dynamically inject helena's live SSOT prompt + [LOCI PERSONA SWITCH: angela -> helena]!
   const rpGuestTurn3 = await rt.handleBeforeRequest(presetMsgsWithWrapper.map((m) => ({{ ...m }})), "model");
-  const rpGuestTurn3Mem = (rpGuestTurn3.find((m) => m.content.startsWith("<loci:memory>")) || {{}}).content || "";
+  const rpGuestTurn3Mem = collectLociText(rpGuestTurn3);
 
   // Turn 3 misses <loci_ooc> tag -> must quarantine for helena (0 loss, 0 contamination)
   curChat.message.push({{ role: "char", chatId: "m3", data: "헬레나가 태그를 깜빡하고 RP만 적었어!" }});
@@ -536,7 +558,7 @@ async function main() {{
   toggleCompanion = "1"; // pinned angela
   curChat = {{ id: "chat-pure-ooc-1", message: [{{ role: "user", data: "안젤라, 잠깐 단둘이 얘기하자" }}] }};
   const pureOocReq = await rt.handleBeforeRequest(presetMsgsWithWrapper.map((m) => ({{ ...m }})), "model");
-  const pureOocMem = (pureOocReq.find((m) => m.content.startsWith("<loci:memory>")) || {{}}).content || "";
+  const pureOocMem = collectLociText(pureOocReq);
   curChat.message.push({{ role: "char", chatId: "p1", data: "주인님, 단둘이 부르시다니 무슨 용건이십니까?" }});
   const instantPure = await rt.commitCurrentTurnNow();
 
@@ -577,7 +599,7 @@ async function main() {{
     args.hub_url = {json.dumps(dead_url)};
     args.hub_token = {json.dumps(hub_token)};
     const offOut = await rt.handleBeforeRequest(presetMsgsWithWrapper.map((m) => ({{ ...m }})), "model");
-    const offMem = (offOut.find((m) => m.content.startsWith("<loci:memory>")) || {{}}).content || "";
+    const offMem = collectLociText(offOut);
     // Cell: Missing token (unpaired)
     args.hub_url = {json.dumps(hub_url)};
     args.hub_token = "";
@@ -601,12 +623,10 @@ async function main() {{
     unsetHubCalls,
     auxSkipUnchanged: auxSkip.length === presetMsgsWithWrapper.length,
     rpGuestTurn2Mem,
-    rpGuestTurn2TailIsMem:
-      rpGuestTurn2.length > 0 && rpGuestTurn2[rpGuestTurn2.length - 1].content.startsWith("<loci:memory>"),
+    rpGuestTurn2SplitOk: hasStaticSys(rpGuestTurn2) && lastUserHasDynamic(rpGuestTurn2) && !anySystemHasDynamic(rpGuestTurn2),
     rpGuestTurn3Mem,
     pureOocMem,
-    pureOocTailIsMem:
-      pureOocReq.length > 0 && pureOocReq[pureOocReq.length - 1].content.startsWith("<loci:memory>"),
+    pureOocSplitOk: hasStaticSys(pureOocReq) && lastUserHasDynamic(pureOocReq) && !anySystemHasDynamic(pureOocReq),
     instantPureOk: Boolean(instantPure && instantPure.ok),
     backfillBurstOk,
     matrixResults,
@@ -628,9 +648,10 @@ main().catch((e) => {{ console.error(e); process.exit(1); }});
             self.assertTrue(res["auxSkipUnchanged"])
 
             # Turn 2 injected Angela live SSOT prompt + RP Direct Guest Protocol + Dune 2 tea-time memory
-            # at the tail (recency priority) WITHOUT any spurious `default -> angela` switch banner!
+            # in v2.5.0 split layout (static in leading system, dynamic wrapped into last user copy)
+            # WITHOUT any spurious `default -> angela` switch banner!
             t2_mem = res["rpGuestTurn2Mem"]
-            self.assertTrue(res["rpGuestTurn2TailIsMem"])
+            self.assertTrue(res["rpGuestTurn2SplitOk"])
             self.assertNotIn("[LOCI PERSONA SWITCH:", t2_mem)
             self.assertIn("RP Direct Guest Participation Mode | companion=angela", t2_mem)
             self.assertIn("격식 있는 메이드식 존댓말", t2_mem)
@@ -642,9 +663,9 @@ main().catch((e) => {{ console.error(e); process.exit(1); }});
             self.assertIn("RP Direct Guest Participation Mode | companion=helena", t3_mem)
             self.assertIn("니히힛~ 마이스터 헬레나야!", t3_mem)
 
-            # Pure OOC with pinned Angela overrode Studio active Helena at tail position!
+            # Pure OOC with pinned Angela overrode Studio active Helena in split layout!
             pure_mem = res["pureOocMem"]
-            self.assertTrue(res["pureOocTailIsMem"])
+            self.assertTrue(res["pureOocSplitOk"])
             self.assertIn("Pure OOC Direct Conversation Mode | companion=angela", pure_mem)
             self.assertIn("격식 있는 메이드식 존댓말", pure_mem)
             self.assertTrue(res["instantPureOk"])

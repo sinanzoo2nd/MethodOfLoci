@@ -8,23 +8,35 @@ Layer 2 Feature Module:
 
 from __future__ import annotations
 
+import hashlib
 from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from loci import (
+    DEFAULT_DOS_CHAR_CEILING,
+    DEFAULT_SAFETY_MARGIN,
     DEFAULT_WAKEUP_MAX_CHARS,
     LocalHubConfigStore,
     MemoryPalace,
     PersonaMoodStore,
     PersonaStore,
     SyncLedgerService,
+    TOKEN_ESTIMATOR_VERSION,
+    estimate_tokens,
+    evaluate_cache_thresholds,
     mask_hub_token,
     slugify_persona_id,
+    truncate_prompt_to_tokens,
+    truncate_text_to_tokens,
 )
 from loci.prompt_lint import truncate_prompt_by_sections
 
 HUB_API_VERSION = "v1"
+DEFAULT_MAX_PROMPT_TOKENS = 6000
+DEFAULT_MAX_WAKEUP_STATIC_TOKENS = 600
+DEFAULT_MAX_WAKEUP_DYNAMIC_TOKENS = 600
+DEFAULT_MAX_RECALL_SNIPPET_TOKENS = 240
 ADGUARD_WFP_HINT = (
     "Windows에서 AdGuard(WFP 드라이버)나 로컬 프록시가 127.0.0.1 통신을 가로챌 경우 "
     "AdGuard 네트워크 설정에서 로컬 루프백 또는 Node/Python 실행 파일을 필터링 예외에 추가하십시오."
@@ -177,46 +189,140 @@ class HubRouter:
         prev_persona = slugify_persona_id(raw_prev) if raw_prev else ""
         switched = bool(prev_persona and prev_persona != resolved_pid)
         include_prompt = bool(body.get("include_prompt", True))
+
+        def _opt_pos_int(key: str) -> Optional[int]:
+            raw = body.get(key)
+            if raw is None or raw == "" or isinstance(raw, bool):
+                return None
+            try:
+                val = int(raw)
+            except (TypeError, ValueError):
+                return None
+            return val if val > 0 else None
+
+        req_prompt_tokens = _opt_pos_int("max_prompt_tokens")
+        req_wakeup_tokens = _opt_pos_int("max_wakeup_tokens")
+        req_wakeup_static_tokens = _opt_pos_int("max_wakeup_static_tokens")
+        req_wakeup_dynamic_tokens = _opt_pos_int("max_wakeup_dynamic_tokens")
+        req_recall_snip_tokens = _opt_pos_int("max_recall_snippet_tokens")
+        use_token_budget = any(
+            v is not None
+            for v in (
+                req_prompt_tokens,
+                req_wakeup_tokens,
+                req_wakeup_static_tokens,
+                req_wakeup_dynamic_tokens,
+                req_recall_snip_tokens,
+            )
+        )
+        budget_mode = "tokens" if use_token_budget else "chars"
+
+        raw_layout = str(body.get("layout_mode") or "split").strip().lower()
+        layout_mode = "legacy_tail" if raw_layout == "legacy_tail" else "split"
+        raw_rem_lines = body.get("reminder_lines")
+        try:
+            reminder_lines = max(2, min(4, int(raw_rem_lines))) if raw_rem_lines is not None else 2
+        except (TypeError, ValueError):
+            reminder_lines = 2
+
         max_prompt_chars = max(400, min(12000, int(body.get("max_prompt_chars") or 8000)))
         max_wakeup_chars = max(300, min(3000, int(body.get("max_wakeup_chars") or 1100)))
+        max_prompt_tokens = (
+            max(200, min(16000, req_prompt_tokens))
+            if req_prompt_tokens is not None
+            else DEFAULT_MAX_PROMPT_TOKENS
+        )
+        if req_wakeup_static_tokens is not None:
+            max_wakeup_static_tokens = max(120, min(4000, req_wakeup_static_tokens))
+        elif req_wakeup_tokens is not None:
+            max_wakeup_static_tokens = max(120, min(3000, req_wakeup_tokens // 2))
+        else:
+            max_wakeup_static_tokens = DEFAULT_MAX_WAKEUP_STATIC_TOKENS
+
+        if req_wakeup_dynamic_tokens is not None:
+            max_wakeup_dynamic_tokens = max(120, min(4000, req_wakeup_dynamic_tokens))
+        elif req_wakeup_tokens is not None:
+            max_wakeup_dynamic_tokens = max(120, min(3000, req_wakeup_tokens - (req_wakeup_tokens // 2)))
+        else:
+            max_wakeup_dynamic_tokens = DEFAULT_MAX_WAKEUP_DYNAMIC_TOKENS
+
+        max_recall_snip_tokens = (
+            max(32, min(1000, req_recall_snip_tokens))
+            if req_recall_snip_tokens is not None
+            else DEFAULT_MAX_RECALL_SNIPPET_TOKENS
+        )
         recall_limit = max(1, min(12, int(body.get("recall_limit") or 6)))
         query_text = str(body.get("query") or "").strip()
 
-        sections: List[str] = []
+        def _norm_lf(s: str) -> str:
+            out = str(s or "").replace("\r\n", "\n").replace("\r", "\n")
+            while "\n\n\n" in out:
+                out = out.replace("\n\n\n", "\n\n")
+            return out.strip()
 
+        sections: List[str] = []
+        static_sections: List[str] = []
+        dynamic_sections: List[str] = []
+        switch_block = ""
         if switched:
-            sections.append(
+            switch_block = (
                 f"[LOCI PERSONA SWITCH: {prev_persona} -> {resolved_pid}]\n"
                 f"Active Loci Companion switched to {display_name} ({resolved_pid}). "
                 f"Immediately drop all speech patterns, pronouns, and tone from '{prev_persona}' in prior turns, "
                 f"and respond strictly in {display_name}'s voice."
             )
+            sections.append(switch_block)
+            dynamic_sections.append(switch_block)
 
         prompt_truncation_meta: Optional[Dict[str, Any]] = None
+        dos_capped = False
+        composed = ""
+        mode_header = ""
+        mode_reminder = ""
         if include_prompt and origin_mode in ("rp_guest", "pure_ooc", "hybrid_ooc"):
-            raw_composed = store.compose_prompt(resolved_pid, "risuai").replace("\r\n", "\n").replace("\r", "\n")
-            # Collapse bloated 3+ blank lines so persona speech rules fit cleanly without truncation
-            while "\n\n\n" in raw_composed:
-                raw_composed = raw_composed.replace("\n\n\n", "\n\n")
-            composed_raw = raw_composed.strip()
-            # Heading-aware section truncation + dynamic tail re-attachment of `# Style Reminder`
-            trunc_res = truncate_prompt_by_sections(
-                composed_raw,
-                max_prompt_chars,
-                preserve_reminder=True,
-            )
-            composed = trunc_res["text"]
-            if trunc_res["truncated"]:
-                prompt_truncation_meta = {
-                    "truncated": True,
-                    "original_chars": trunc_res["original_chars"],
-                    "final_chars": trunc_res["final_chars"],
-                    "dropped_sections": trunc_res["dropped_sections"],
-                    "reminder_reattached": trunc_res["reminder_reattached"],
-                }
+            composed_raw = _norm_lf(store.compose_prompt(resolved_pid, "risuai"))
+            if use_token_budget:
+                # Token-first budget with generous DoS byte ceiling (disables tight legacy char caps)
+                trunc_res = truncate_prompt_to_tokens(
+                    composed_raw,
+                    max_prompt_tokens,
+                    preserve_reminder=True,
+                    hard_char_cap=DEFAULT_DOS_CHAR_CEILING,
+                )
+                composed = trunc_res["text"]
+                dos_capped = bool(trunc_res.get("dos_capped"))
+                if trunc_res["truncated"]:
+                    prompt_truncation_meta = {
+                        "truncated": True,
+                        "budget_mode": "tokens",
+                        "original_chars": trunc_res["original_chars"],
+                        "final_chars": trunc_res["final_chars"],
+                        "original_tokens": trunc_res["original_tokens"],
+                        "final_tokens": trunc_res["final_tokens"],
+                        "dropped_sections": trunc_res["dropped_sections"],
+                        "reminder_reattached": trunc_res["reminder_reattached"],
+                        "dos_capped": dos_capped,
+                    }
+            else:
+                # Legacy character-budget path (100% backward compatible for v2.4.0 clients)
+                trunc_res = truncate_prompt_by_sections(
+                    composed_raw,
+                    max_prompt_chars,
+                    preserve_reminder=True,
+                )
+                composed = trunc_res["text"]
+                if trunc_res["truncated"]:
+                    prompt_truncation_meta = {
+                        "truncated": True,
+                        "budget_mode": "chars",
+                        "original_chars": trunc_res["original_chars"],
+                        "final_chars": trunc_res["final_chars"],
+                        "dropped_sections": trunc_res["dropped_sections"],
+                        "reminder_reattached": trunc_res["reminder_reattached"],
+                    }
 
             if origin_mode == "rp_guest":
-                sections.append(
+                mode_header = (
                     f"[Method of Loci — RP Direct Guest Participation Mode | companion={resolved_pid}]\n"
                     f"- {display_name} ({resolved_pid}) enters the current RP scene directly as a guest companion alongside the user and existing RP characters.\n"
                     f"- Interact naturally inside the RP scene while strictly keeping {display_name}'s exact personality, speech style, and Memory Palace continuity.\n"
@@ -224,40 +330,71 @@ class HubRouter:
                     f'`<loci_ooc companion="{resolved_pid}">...</loci_ooc>` summarizing what {display_name} experienced/felt in this RP turn (do NOT copy RP narration inside the tag).\n'
                     f"- Keep `<loci_ooc>` concise in a single paragraph without blank lines (`\\n\\n`); place optional `<loci_mood>mood_id</loci_mood>` inline right before the reflection text without inserting a newline."
                 )
+                rem_items = [
+                    f"[LOCI TURN REMINDER | mode=rp_guest | companion={resolved_pid}]",
+                    f"- Stay strictly in {display_name}'s voice and end with a single-paragraph `<loci_ooc companion=\"{resolved_pid}\">...</loci_ooc>` reflection (optional inline `<loci_mood>`).",
+                ]
+                if reminder_lines >= 3:
+                    rem_items.append("- Do NOT copy RP narration inside `<loci_ooc>` or blend fictional RP dates with real-world memories.")
+                if reminder_lines >= 4:
+                    rem_items.append(f"- Preserve {display_name}'s exact honorifics, pronouns, and forbidden style rules from the static profile above.")
+                mode_reminder = "\n".join(rem_items)
             elif origin_mode == "pure_ooc":
-                sections.append(
+                mode_header = (
                     f"[Method of Loci — Pure OOC Direct Conversation Mode | companion={resolved_pid}]\n"
                     f"- OVERRIDE FOR THIS TURN: Pause the underlying character card's RP scenario, third-person novel/chapter formatting, and any preset built-in OOC persona.\n"
                     f"- Speak directly 1-on-1 with the user as {display_name} ({resolved_pid}) in natural direct dialogue (no novel chapter headings or third-person narration unless the user asks).\n"
                     f"- Strictly follow {display_name}'s speech rules, honorifics, personality, and Memory Palace memories below.\n"
                     f"- Optionally include `<loci_mood>mood_id</loci_mood>` for live Persona Stage expression sync."
                 )
+                rem_items = [
+                    f"[LOCI TURN REMINDER | mode=pure_ooc | companion={resolved_pid}]",
+                    f"- OVERRIDE RP card: reply directly 1-on-1 as {display_name} ({resolved_pid}) strictly following the static speech rules above (no novel chapter formatting).",
+                ]
+                if reminder_lines >= 3:
+                    rem_items.append("- Do NOT slip into preset OOC personas or third-person narration unless the user explicitly asks.")
+                if reminder_lines >= 4:
+                    rem_items.append(f"- Optionally emit `<loci_mood>mood_id</loci_mood>` for live Persona Stage sync.")
+                mode_reminder = "\n".join(rem_items)
             else:
-                sections.append(
+                mode_header = (
                     f"[Method of Loci — Hybrid RP + OOC Commentary Mode | companion={resolved_pid}]\n"
                     f"- Continue the RP scene normally, then append {display_name}'s OOC commentary strictly inside "
                     f'`<loci_ooc companion="{resolved_pid}">...</loci_ooc>`.'
                 )
+                mode_reminder = (
+                    f"[LOCI TURN REMINDER | mode=hybrid_ooc | companion={resolved_pid}]\n"
+                    f"- Continue RP normally and end with `<loci_ooc companion=\"{resolved_pid}\">...</loci_ooc>` in {display_name}'s voice."
+                )
+
+            sections.append(mode_header)
+            static_sections.append(mode_header)
 
             if composed:
-                sections.append(f"[LOCI ACTIVE COMPANION PROFILE: {display_name} ({resolved_pid})]\n{composed}")
+                profile_block = f"[LOCI ACTIVE COMPANION PROFILE: {display_name} ({resolved_pid})]\n{composed}"
+                sections.append(profile_block)
+                static_sections.append(profile_block)
 
         raw_now = self._now_provider()
         local_now = raw_now if raw_now.tzinfo is not None else raw_now.astimezone()
         now_stamp_str = _format_local_now(local_now)
         now_date_str = local_now.strftime("%Y-%m-%d")
         if origin_mode in ("rp_guest", "hybrid_ooc"):
-            sections.append(
+            time_anchor_block = (
                 f"[LOCI REAL-WORLD TIME ANCHOR: {now_stamp_str}]\n"
                 f"- Memory Palace entries below follow this real-world timeline (today is {now_date_str}), completely separate from the fictional RP scenario calendar.\n"
                 f"- NEVER subtract or bridge the RP world's fictional date against real-world memory dates to invent elapsed durations."
             )
         else:
-            sections.append(
+            time_anchor_block = (
                 f"[LOCI REAL-WORLD TIME ANCHOR: {now_stamp_str}]\n"
                 f"- Memory Palace entries below follow this real-world timeline (today is {now_date_str}); do not confuse them with any underlying RP card's fictional calendar."
             )
+        sections.append(time_anchor_block)
+        # Keep volatile minute-level clock strictly in dynamic_tail so static_prefix stays byte-identical
+        dynamic_sections.append(time_anchor_block)
 
+        recall_block = ""
         with self._open_palace() as palace:
             wake = palace.wakeup(
                 persona=resolved_pid,
@@ -266,6 +403,16 @@ class HubRouter:
             )
             if wake.get("text"):
                 sections.append(str(wake["text"]).strip())
+
+            wake_split = palace.wakeup_split(
+                persona=resolved_pid,
+                max_static_tokens=max_wakeup_static_tokens,
+                max_dynamic_tokens=max_wakeup_dynamic_tokens,
+            )
+            if wake_split.get("static_text"):
+                static_sections.append(str(wake_split["static_text"]).strip())
+            if wake_split.get("dynamic_text"):
+                dynamic_sections.append(str(wake_split["dynamic_text"]).strip())
 
             recall_rows: List[Dict[str, Any]] = []
             if len(query_text) >= 2:
@@ -288,9 +435,51 @@ class HubRouter:
                             prefix = ""
                         row_date = _format_local_date(row.get("updated_at") or row.get("created_at"), local_now.tzinfo)
                         date_tag = f"[{row_date}] " if row_date else ""
-                        snippet = " ".join(str(row.get("body") or row.get("title") or "").split())[:260]
+                        raw_snip = " ".join(str(row.get("body") or row.get("title") or "").split())
+                        if use_token_budget:
+                            snippet = truncate_text_to_tokens(
+                                raw_snip,
+                                max_recall_snip_tokens,
+                                hard_char_cap=DEFAULT_DOS_CHAR_CEILING,
+                            )["text"]
+                        else:
+                            snippet = raw_snip[:260]
                         r_lines.append(f"- {date_tag}{prefix}{row.get('title') or ''}: {snippet}")
-                    sections.append("\n".join(r_lines))
+                    recall_block = "\n".join(r_lines)
+                    sections.append(recall_block)
+                    dynamic_sections.append(recall_block)
+
+        if mode_reminder:
+            dynamic_sections.append(mode_reminder)
+
+        context_text = _norm_lf("\n\n".join(s for s in sections if s))
+        static_prefix = _norm_lf("\n\n".join(s for s in static_sections if s))
+        dynamic_tail = _norm_lf("\n\n".join(s for s in dynamic_sections if s))
+        static_hash = (
+            hashlib.sha256(static_prefix.encode("utf-8")).hexdigest()[:12]
+            if static_prefix
+            else ""
+        )
+        static_tokens = estimate_tokens(static_prefix)
+        dynamic_tokens = estimate_tokens(dynamic_tail)
+        context_tokens = estimate_tokens(context_text)
+        prompt_tokens = estimate_tokens(composed) if composed else 0
+        recall_tokens = estimate_tokens(recall_block) if recall_block else 0
+
+        token_usage = {
+            "estimator": TOKEN_ESTIMATOR_VERSION,
+            "safety_margin": DEFAULT_SAFETY_MARGIN,
+            "budget_mode": budget_mode,
+            "static_tokens": static_tokens,
+            "dynamic_tokens": dynamic_tokens,
+            "context_tokens": context_tokens,
+            "prompt_tokens": prompt_tokens,
+            "wakeup_static_tokens": int(wake_split.get("static_tokens") or 0),
+            "wakeup_dynamic_tokens": int(wake_split.get("dynamic_tokens") or 0),
+            "recall_tokens": recall_tokens,
+            "cache_thresholds": evaluate_cache_thresholds(static_tokens),
+            "dos_capped": dos_capped,
+        }
 
         available_personas = [
             {
@@ -308,10 +497,16 @@ class HubRouter:
             "display_name": display_name,
             "l0_summary": l0_summary,
             "origin_mode": origin_mode,
+            "layout_mode": layout_mode,
+            "budget_mode": budget_mode,
             "switched": switched,
             "real_world_time": now_stamp_str,
             "query_used": query_text[:240],
-            "context_text": "\n\n".join(s for s in sections if s),
+            "context_text": context_text,
+            "static_prefix": static_prefix,
+            "dynamic_tail": dynamic_tail,
+            "static_hash": static_hash,
+            "token_usage": token_usage,
             "wakeup_chars": int(wake.get("char_count") or 0),
             "recall_count": len(recall_rows),
             "prompt_truncation": prompt_truncation_meta,

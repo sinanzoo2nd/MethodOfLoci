@@ -3740,11 +3740,14 @@ class PersonaStudioApp:
 
         var_url = tk.StringVar(value=presenter.base_url)
         var_token_display = tk.StringVar(value="(조회 중...)")
+        var_origins = tk.StringVar(value="")
         var_notice = tk.StringVar(value="로컬 루프백 전용 · 외부 앱 연결 시 URL과 Bearer 토큰을 사용하십시오.")
         modal_state: Dict[str, Any] = {
             "raw_token": "",
             "token_masked": "",
             "token_visible": False,
+            "allowed_origins": [],
+            "origin_presets": [],
             "poll_after_id": None,
             "clip_after_id": None,
             "snapshot": None,
@@ -3859,6 +3862,102 @@ class PersonaStudioApp:
         VoltButton(tok_row, text="토큰 복사", command=_copy_token, variant="primary", font=self.f_mono_sm, padx=10, pady=3, canvas_bg=VoltTheme.CANVAS_SOFT).pack(side=tk.LEFT, padx=(0, 6))
         VoltButton(tok_row, text="재발급", command=_rotate_token, variant="danger", font=self.f_mono_sm, padx=8, pady=3, canvas_bg=VoltTheme.CANVAS_SOFT).pack(side=tk.LEFT)
 
+        orig_row = tk.Frame(conn_card, bg=VoltTheme.CANVAS_SOFT)
+        orig_row.pack(fill=tk.X, pady=(8, 0))
+        tk.Label(orig_row, text="ORIGINS", width=11, anchor="w", bg=VoltTheme.CANVAS_SOFT, fg=VoltTheme.MUTE, font=self.f_mono_sm).pack(side=tk.LEFT)
+        orig_entry = tk.Entry(
+            orig_row,
+            textvariable=var_origins,
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.BODY,
+            insertbackground=VoltTheme.PRIMARY,
+            font=self.f_mono_sm,
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=VoltTheme.HAIRLINE,
+            relief=tk.FLAT,
+        )
+        orig_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8), ipady=4)
+
+        def _parse_origin_entries() -> List[str]:
+            return [part.strip() for part in var_origins.get().split(",") if part.strip()]
+
+        def _save_origins() -> None:
+            entries = _parse_origin_entries()
+            confirm_body = (
+                "허용 Origin 화이트리스트를 루프백 전용 기본 모드로 초기화합니다.\n계속하시겠습니까?"
+                if not entries
+                else (
+                    "다음 외부 Origin의 로컬 허브 접근을 명시적으로 허용합니다(와일드카드·null 금지, 토큰 인증 필수):\n"
+                    + "\n".join(f"- {x}" for x in entries)
+                    + "\n계속하시겠습니까?"
+                )
+            )
+            if not self._volt_confirm(
+                "허용 Origin 변경",
+                confirm_body,
+                eyebrow="O R I G I N   O P T - I N",
+                confirm_text="저장",
+                danger=bool(entries),
+            ):
+                return
+            var_notice.set("허용 Origin 검증 및 저장 중...")
+            presenter.request_set_allowed_origins(entries)
+
+        def _toggle_preset(preset_origin: str, preset_label: str) -> None:
+            cur = list(modal_state.get("allowed_origins") or [])
+            norm_cur = {x.rstrip("/").lower() for x in cur}
+            target_norm = preset_origin.rstrip("/").lower()
+            if target_norm in norm_cur:
+                next_list = [x for x in cur if x.rstrip("/").lower() != target_norm]
+                msg = f"{preset_label} 허용을 해제하시겠습니까?"
+                danger_flag = False
+            else:
+                next_list = cur + [preset_origin]
+                msg = (
+                    f"{preset_label}\n\n"
+                    "HTTPS 웹→127.0.0.1 연결은 브라우저 LNA/Mixed Content 정책에 따라 미보증 실험 경로입니다.\n"
+                    "명시적으로 opt-in 하시겠습니까?"
+                )
+                danger_flag = True
+            if not self._volt_confirm(
+                "Origin 프리셋 토글",
+                msg,
+                eyebrow="O R I G I N   P R E S E T",
+                confirm_text="적용",
+                danger=danger_flag,
+            ):
+                return
+            var_notice.set("프리셋 Origin 저장 중...")
+            presenter.request_set_allowed_origins(next_list)
+
+        VoltButton(orig_row, text="Origin 저장", command=_save_origins, variant="outline", font=self.f_mono_sm, padx=8, pady=3, canvas_bg=VoltTheme.CANVAS_SOFT).pack(side=tk.LEFT)
+        preset_row = tk.Frame(conn_card, bg=VoltTheme.CANVAS_SOFT)
+        preset_row.pack(fill=tk.X, pady=(6, 0))
+
+        def _render_origin_presets() -> None:
+            for ch in preset_row.winfo_children():
+                ch.destroy()
+            presets = list(modal_state.get("origin_presets") or [])
+            if not presets:
+                return
+            active_norm = {x.rstrip("/").lower() for x in (modal_state.get("allowed_origins") or [])}
+            tk.Label(preset_row, text="PRESET", width=11, anchor="w", bg=VoltTheme.CANVAS_SOFT, fg=VoltTheme.MUTE, font=self.f_mono_sm).pack(side=tk.LEFT)
+            for p in presets:
+                po = str(p.get("origin") or "")
+                pl = str(p.get("label") or po)
+                is_on = po.rstrip("/").lower() in active_norm
+                VoltButton(
+                    preset_row,
+                    text=f"{'[ON] ' if is_on else '[OFF] '}{pl}",
+                    command=lambda o=po, lb=pl: _toggle_preset(o, lb),
+                    variant="primary" if is_on else "outline",
+                    font=self.f_mono_sm,
+                    padx=8,
+                    pady=2,
+                    canvas_bg=VoltTheme.CANVAS_SOFT,
+                ).pack(side=tk.LEFT, padx=(0, 6))
+
         tk.Label(
             conn_card,
             textvariable=var_notice,
@@ -3932,6 +4031,11 @@ class PersonaStudioApp:
             modal_state["raw_token"] = str(snap.get("token") or "")
             modal_state["token_masked"] = str(snap.get("token_masked") or "")
             _sync_token_display()
+            allowed_list = list(snap.get("allowed_origins") or [])
+            modal_state["allowed_origins"] = allowed_list
+            modal_state["origin_presets"] = list(snap.get("origin_presets") or [])
+            var_origins.set(", ".join(allowed_list))
+            _render_origin_presets()
 
             code = str(snap.get("status_code") or "offline")
             lbl = str(snap.get("status_label") or "OFFLINE")

@@ -1,6 +1,6 @@
 """Method of Loci — Zero-dependency app-neutral memory palace & persona hub."""
 
-__version__ = "4.5.2"
+__version__ = "4.6.0"
 DEFAULT_GITHUB_REPO = "sinanzoo2nd/MethodOfLoci"
 
 from .addons import (
@@ -91,12 +91,26 @@ from .hub_auth import (
     DEFAULT_LOCAL_HUB_HOST,
     DEFAULT_LOCAL_HUB_PATH,
     DEFAULT_LOCAL_HUB_PORT,
+    KNOWN_ALLOWED_ORIGIN_PRESETS,
     LocalHubConfigStore,
+    classify_hub_origin,
     extract_hub_token,
     generate_hub_token,
     is_allowed_hub_origin,
     is_valid_loopback_host_header,
     mask_hub_token,
+    normalize_allowed_origin,
+)
+from .token_budget import (
+    CACHE_MIN_TOKEN_THRESHOLDS,
+    DEFAULT_DOS_CHAR_CEILING,
+    DEFAULT_SAFETY_MARGIN,
+    TOKEN_ESTIMATOR_VERSION,
+    estimate_tokens,
+    estimate_tokens_detail,
+    evaluate_cache_thresholds,
+    truncate_prompt_to_tokens,
+    truncate_text_to_tokens,
 )
 from .isolated_worker import (
     AnthropicDirectProvider,
@@ -522,5 +536,17 @@ __all__ = [
     "truncate_prompt_by_sections",
     "validate_caller_scope",
     "verify_encrypted_backup",
+    "CACHE_MIN_TOKEN_THRESHOLDS",
+    "DEFAULT_DOS_CHAR_CEILING",
+    "DEFAULT_SAFETY_MARGIN",
+    "KNOWN_ALLOWED_ORIGIN_PRESETS",
+    "TOKEN_ESTIMATOR_VERSION",
+    "classify_hub_origin",
+    "estimate_tokens",
+    "estimate_tokens_detail",
+    "evaluate_cache_thresholds",
+    "normalize_allowed_origin",
+    "truncate_prompt_to_tokens",
+    "truncate_text_to_tokens",
     "verify_locked_persona_env",
 ]

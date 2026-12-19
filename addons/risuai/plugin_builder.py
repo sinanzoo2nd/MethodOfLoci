@@ -1,4 +1,4 @@
-"""Official Method of Loci RisuAI Plugin API v3 (`.js`, v2.4.0) builder.
+"""Official Method of Loci RisuAI Plugin API v3 (`.js`, v2.5.0) builder.
 
 Unified Plugin + Module architecture (zero per-persona `.charx` cards):
 - Strictly read-only inside RisuAI (zero `dbWrite` calls); uses `X-Loci-Hub-Token` header to avoid
@@ -51,7 +51,7 @@ def build_loci_plugin_js(
     default_companion: str = "angela",
     timeout_ms: int = DEFAULT_FAIL_OPEN_TIMEOUT_MS,
 ) -> str:
-    """Generates the standalone RisuAI Plugin API v3 `.js` script (v2.4.0)."""
+    """Generates the standalone RisuAI Plugin API v3 `.js` script (v2.5.0)."""
     clean_url = str(hub_url or DEFAULT_HUB_URL).strip().rstrip("/") or DEFAULT_HUB_URL
     clean_order = [slugify_persona_id(c) for c in companion_order if slugify_persona_id(c)]
     if not clean_order:
@@ -71,6 +71,10 @@ def build_loci_plugin_js(
 //@arg hub_url string {{{{name::Local Hub URL}}}}{{{{placeholder::{clean_url}}}}}
 //@arg hub_token string {{{{name::Local Hub Token}}}}{{{{placeholder::loci_hub_...}}}}
 //@arg default_companion string {{{{name::Fallback Companion ID}}}}{{{{placeholder::{clean_default}}}}}
+//@arg layout_mode string {{{{name::Context Layout (split | legacy_tail)}}}}{{{{placeholder::split}}}}
+//@arg max_prompt_tokens string {{{{name::Max Prompt Tokens (0 = Hub default 6000)}}}}{{{{placeholder::6000}}}}
+//@arg max_wakeup_tokens string {{{{name::Max Wakeup Tokens (0 = Hub default 1200)}}}}{{{{placeholder::1200}}}}
+//@arg reminder_lines string {{{{name::Dynamic Reminder Lines (2-4)}}}}{{{{placeholder::2}}}}
 
 (() => {{
   const PLUGIN_NAME = {json.dumps(PLUGIN_NAME, ensure_ascii=False)};
@@ -82,6 +86,17 @@ def build_loci_plugin_js(
   const FAIL_OPEN_TIMEOUT_MS = {clean_timeout};
   const MEMORY_OPEN_TAG = "<loci:memory>";
   const MEMORY_CLOSE_TAG = "</loci:memory>";
+  const MEMORY_STATIC_OPEN_TAG = "<loci:memory:static>";
+  const MEMORY_STATIC_CLOSE_TAG = "</loci:memory:static>";
+  const MEMORY_DYNAMIC_OPEN_TAG = "<loci:memory:dynamic>";
+  const MEMORY_DYNAMIC_CLOSE_TAG = "</loci:memory:dynamic>";
+  const MEMORY_STATIC_BLOCK_RE = /<loci:memory:static>[\\s\\S]*?<\\/loci:memory:static>\\s*/g;
+  const MEMORY_DYNAMIC_BLOCK_RE = /<loci:memory:dynamic>[\\s\\S]*?<\\/loci:memory:dynamic>\\s*/g;
+  const DEFAULT_LAYOUT_MODE = "split";
+  const DEFAULT_MAX_PROMPT_TOKENS = 6000;
+  const DEFAULT_MAX_WAKEUP_TOKENS = 1200;
+  const DEFAULT_MAX_RECALL_SNIPPET_TOKENS = 240;
+  const DEFAULT_REMINDER_LINES = 2;
   const MOOD_TAG_RE = /<loci[_-]mood>\\s*([a-zA-Z0-9_-]{{1,48}})\\s*<\\/loci[_-]mood>/i;
   const EXPLICIT_OOC_TAG_RE = /<loci[_-]ooc\\b[^>]*>[\\s\\S]*?<\\/loci[_-]ooc>/i;
   const LAST_PERSONA_CACHE_KEY = "loci_last_persona_cache_v2";
@@ -274,6 +289,256 @@ def build_loci_plugin_js(
     return cleaned;
   }}
 
+  function isLoopbackUrl(rawUrl) {{
+    try {{
+      const u = new URL(String(rawUrl || "").trim());
+      if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+      const host = String(u.hostname || "").toLowerCase();
+      return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
+    }} catch {{
+      return false;
+    }}
+  }}
+
+  function detectRuntimeCapabilities(apiObj) {{
+    const pageProto =
+      typeof location !== "undefined" && location && location.protocol
+        ? String(location.protocol).toLowerCase()
+        : "";
+    const pageOrigin =
+      typeof location !== "undefined" && location && location.origin
+        ? String(location.origin)
+        : "";
+    return {{
+      hasNativeFetch: Boolean(apiObj && typeof apiObj.nativeFetch === "function"),
+      hasGlobalFetch: typeof globalThis.fetch === "function",
+      hasAbortController: typeof AbortController === "function",
+      hasRisuReplacer: Boolean(apiObj && typeof apiObj.addRisuReplacer === "function"),
+      hasChatListener: Boolean(apiObj && typeof apiObj.addRisuChatListener === "function"),
+      isHttpsOrigin: pageProto === "https:",
+      pageOrigin,
+    }};
+  }}
+
+  function classifyHubFailure(err, status, targetUrl, data, caps) {{
+    const s = Number(status || 0);
+    if (s === 401) return "http_401";
+    if (s === 403) {{
+      const errCode = data && typeof data === "object" ? String(data.error || "") : "";
+      if (errCode === "origin_not_allowed" || errCode === "invalid_host") return "forbidden_origin";
+      return "http_403";
+    }}
+    if (s >= 400) return `http_${{s}}`;
+    const msg = String((err && err.message) || err || "").toLowerCase();
+    const name = String((err && err.name) || "").toLowerCase();
+    if (msg.includes("loci_hub_timeout") || name === "aborterror" || msg.includes("timeout")) {{
+      return "timeout";
+    }}
+    if (caps && !caps.hasNativeFetch && !caps.hasGlobalFetch) {{
+      return "no_native_fetch";
+    }}
+    if (msg.includes("private network") || msg.includes("pna")) return "cors_pna";
+    if (msg.includes("local network") || msg.includes("lna") || msg.includes("permission denied")) {{
+      return "lna_denied";
+    }}
+    if (msg.includes("mixed content")) return "mixed_content";
+    if (
+      caps &&
+      caps.isHttpsOrigin &&
+      String(targetUrl || "").toLowerCase().startsWith("http://") &&
+      isLoopbackUrl(targetUrl) &&
+      (msg.includes("failed to fetch") || msg.includes("networkerror"))
+    ) {{
+      return "mixed_content";
+    }}
+    if (
+      msg.includes("cors") ||
+      msg.includes("cross-origin")
+    ) {{
+      return "cors_pna";
+    }}
+    if (
+      msg.includes("econnrefused") ||
+      msg.includes("connection refused") ||
+      msg.includes("adguard") ||
+      msg.includes("socket hang up") ||
+      msg.includes("err_connection_reset")
+    ) {{
+      return "os_filter_suspected";
+    }}
+    if (!caps || !caps.hasNativeFetch) {{
+      return "no_native_fetch";
+    }}
+    return "network";
+  }}
+
+  function hasCacheControl(msg) {{
+    if (!msg || typeof msg !== "object") return false;
+    if (msg.cache_control) return true;
+    if (Array.isArray(msg.content)) {{
+      for (const part of msg.content) {{
+        if (part && typeof part === "object" && part.cache_control) return true;
+      }}
+    }}
+    return false;
+  }}
+
+  function detectExternalCacheControl(messages) {{
+    if (!Array.isArray(messages)) return {{ detected: false, firstSystemIdx: -1, totalBreakpoints: 0 }};
+    let firstSystemIdx = -1;
+    let totalBreakpoints = 0;
+    for (let i = 0; i < messages.length; i++) {{
+      const msg = messages[i];
+      if (!msg || typeof msg !== "object") continue;
+      if (msg.cache_control) {{
+        totalBreakpoints += 1;
+        if (firstSystemIdx < 0 && msg.role === "system") firstSystemIdx = i;
+      }}
+      if (Array.isArray(msg.content)) {{
+        for (const part of msg.content) {{
+          if (part && typeof part === "object" && part.cache_control) {{
+            totalBreakpoints += 1;
+            if (firstSystemIdx < 0 && msg.role === "system") firstSystemIdx = i;
+          }}
+        }}
+      }}
+    }}
+    return {{ detected: totalBreakpoints > 0, firstSystemIdx, totalBreakpoints }};
+  }}
+
+  function stripLociTagsFromString(str) {{
+    return String(str || "")
+      .replace(MEMORY_STATIC_BLOCK_RE, "")
+      .replace(MEMORY_DYNAMIC_BLOCK_RE, "")
+      .trim();
+  }}
+
+  function isStandaloneLociSystemMsg(msg) {{
+    if (!msg || msg.role !== "system" || hasCacheControl(msg)) return false;
+    if (typeof msg.content === "string") {{
+      const t = msg.content.trim();
+      return (
+        (t.startsWith(MEMORY_OPEN_TAG) && t.endsWith(MEMORY_CLOSE_TAG)) ||
+        (t.startsWith(MEMORY_STATIC_OPEN_TAG) && t.endsWith(MEMORY_STATIC_CLOSE_TAG)) ||
+        (t.startsWith(MEMORY_DYNAMIC_OPEN_TAG) && t.endsWith(MEMORY_DYNAMIC_CLOSE_TAG))
+      );
+    }}
+    return false;
+  }}
+
+  /**
+   * Cache-preserving idempotent split injection:
+   * - Never mutates original message objects or external `cache_control` metadata.
+   * - Removes prior `<loci:memory>`, `<loci:memory:static>`, and `<loci:memory:dynamic>` blocks
+   *   from both string and content-array messages (safe across `continue` / rerolls).
+   * - Inserts `<loci:memory:static>` as a `system` message right before the first leading
+   *   `system` message carrying `cache_control` (if any), else right after leading `system`.
+   * - Inserts `<loci:memory:dynamic>` NEVER as `system` (prevents Anthropic/Gemini mid-system
+   *   hoisting from shattering prefix caches); wraps a shallow copy of the last `user` message
+   *   preserving all existing content array parts and `cache_control` markers.
+   */
+  function injectLociMemorySplit(messages, staticText, dynamicText) {{
+    if (!Array.isArray(messages)) return {{ messages, cacheInfo: {{ detected: false, firstSystemIdx: -1, totalBreakpoints: 0 }}, insertedBeforeCacheControl: false }};
+    const cleanStatic = String(staticText || "").trim();
+    const cleanDynamic = String(dynamicText || "").trim();
+
+    const cleaned = [];
+    for (const msg of messages) {{
+      if (isStandaloneLociSystemMsg(msg)) {{
+        continue;
+      }}
+      if (msg && msg.role === "user") {{
+        if (typeof msg.content === "string" && (msg.content.includes(MEMORY_DYNAMIC_OPEN_TAG) || msg.content.includes(MEMORY_STATIC_OPEN_TAG))) {{
+          cleaned.push({{ ...msg, content: stripLociTagsFromString(msg.content) }});
+          continue;
+        }}
+        if (Array.isArray(msg.content)) {{
+          let changed = false;
+          const nextParts = [];
+          for (const part of msg.content) {{
+            if (
+              part &&
+              typeof part === "object" &&
+              part.type === "text" &&
+              !part.cache_control &&
+              typeof part.text === "string" &&
+              (part.text.trim().startsWith(MEMORY_DYNAMIC_OPEN_TAG) && part.text.trim().endsWith(MEMORY_DYNAMIC_CLOSE_TAG))
+            ) {{
+              changed = true;
+              continue;
+            }}
+            nextParts.push(part);
+          }}
+          if (changed) {{
+            cleaned.push({{ ...msg, content: nextParts }});
+            continue;
+          }}
+        }}
+      }}
+      cleaned.push(msg);
+    }}
+
+    const cacheInfo = detectExternalCacheControl(cleaned);
+    let insertedBeforeCacheControl = false;
+
+    // 1. Insert `<loci:memory:static>` in leading system prefix
+    if (cleanStatic) {{
+      const staticMsg = {{
+        role: "system",
+        content: `${{MEMORY_STATIC_OPEN_TAG}}\\n${{cleanStatic}}\\n${{MEMORY_STATIC_CLOSE_TAG}}`,
+      }};
+      let leadingSysEnd = -1;
+      let firstCachedLeadSys = -1;
+      for (let i = 0; i < cleaned.length; i++) {{
+        const m = cleaned[i];
+        if (!m || m.role !== "system") break;
+        leadingSysEnd = i;
+        if (firstCachedLeadSys < 0 && hasCacheControl(m)) {{
+          firstCachedLeadSys = i;
+        }}
+      }}
+      if (firstCachedLeadSys >= 0) {{
+        cleaned.splice(firstCachedLeadSys, 0, staticMsg);
+        insertedBeforeCacheControl = true;
+      }} else if (leadingSysEnd >= 0) {{
+        cleaned.splice(leadingSysEnd + 1, 0, staticMsg);
+      }} else {{
+        cleaned.unshift(staticMsg);
+      }}
+    }}
+
+    // 2. Wrap last `user` message copy with `<loci:memory:dynamic>` (never `role: "system"`)
+    if (cleanDynamic) {{
+      const dynamicBlock = `${{MEMORY_DYNAMIC_OPEN_TAG}}\\n${{cleanDynamic}}\\n${{MEMORY_DYNAMIC_CLOSE_TAG}}`;
+      let lastUserIdx = -1;
+      for (let i = cleaned.length - 1; i >= 0; i--) {{
+        if (cleaned[i] && cleaned[i].role === "user") {{
+          lastUserIdx = i;
+          break;
+        }}
+      }}
+      if (lastUserIdx >= 0) {{
+        const target = cleaned[lastUserIdx];
+        if (Array.isArray(target.content)) {{
+          cleaned[lastUserIdx] = {{
+            ...target,
+            content: [{{ type: "text", text: dynamicBlock }}, ...target.content],
+          }};
+        }} else {{
+          const origText = typeof target.content === "string" ? target.content : String(target.content || "");
+          cleaned[lastUserIdx] = {{
+            ...target,
+            content: origText ? `${{dynamicBlock}}\\n\\n${{origText}}` : dynamicBlock,
+          }};
+        }}
+      }} else {{
+        cleaned.push({{ role: "user", content: dynamicBlock }});
+      }}
+    }}
+
+    return {{ messages: cleaned, cacheInfo, insertedBeforeCacheControl }};
+  }}
+
   function extractMoodTag(text) {{
     const m = MOOD_TAG_RE.exec(String(text || ""));
     return m ? slugifyId(m[1]) : "";
@@ -348,6 +613,12 @@ def build_loci_plugin_js(
       lastStage: "none",
       lastContext: "none",
       lastError: "",
+      lastFailureCode: "",
+      lastTransport: "",
+      lastStaticHash: "",
+      lastTokenSummary: "",
+      cachePluginDetected: false,
+      lastCacheWarning: "",
       updatedAt: "",
     }};
 
@@ -428,6 +699,10 @@ def build_loci_plugin_js(
       let rawUrl = DEFAULT_HUB_URL;
       let rawToken = "";
       let rawDefComp = DEFAULT_COMPANION;
+      let rawLayout = DEFAULT_LAYOUT_MODE;
+      let rawMaxPromptTok = DEFAULT_MAX_PROMPT_TOKENS;
+      let rawMaxWakeTok = DEFAULT_MAX_WAKEUP_TOKENS;
+      let rawRemLines = DEFAULT_REMINDER_LINES;
       try {{
         const u = await api.getArgument("hub_url");
         if (u) rawUrl = String(u).trim();
@@ -440,11 +715,106 @@ def build_loci_plugin_js(
         const d = await api.getArgument("default_companion");
         if (d) rawDefComp = String(d).trim();
       }} catch {{}}
+      try {{
+        const lm = await api.getArgument("layout_mode");
+        if (lm) rawLayout = String(lm).trim().toLowerCase();
+      }} catch {{}}
+      try {{
+        const mpt = await api.getArgument("max_prompt_tokens");
+        if (mpt !== undefined && mpt !== null && String(mpt).trim() !== "") {{
+          const parsed = Number(mpt);
+          if (Number.isFinite(parsed) && parsed > 0) rawMaxPromptTok = Math.round(parsed);
+        }}
+      }} catch {{}}
+      try {{
+        const mwt = await api.getArgument("max_wakeup_tokens");
+        if (mwt !== undefined && mwt !== null && String(mwt).trim() !== "") {{
+          const parsed = Number(mwt);
+          if (Number.isFinite(parsed) && parsed > 0) rawMaxWakeTok = Math.round(parsed);
+        }}
+      }} catch {{}}
+      try {{
+        const rl = await api.getArgument("reminder_lines");
+        if (rl !== undefined && rl !== null && String(rl).trim() !== "") {{
+          const parsed = Number(rl);
+          if (Number.isFinite(parsed)) rawRemLines = Math.max(2, Math.min(4, Math.round(parsed)));
+        }}
+      }} catch {{}}
       return {{
         hubUrl: (rawUrl || DEFAULT_HUB_URL).replace(/\\/+$/, ""),
         hubToken: rawToken,
         defaultCompanion: slugifyId(rawDefComp) || DEFAULT_COMPANION,
+        layoutMode: rawLayout === "legacy_tail" ? "legacy_tail" : "split",
+        maxPromptTokens: Math.max(200, Math.min(16000, rawMaxPromptTok)),
+        maxWakeupTokens: Math.max(240, Math.min(6000, rawMaxWakeTok)),
+        reminderLines: Math.max(2, Math.min(4, rawRemLines)),
       }};
+    }}
+
+    async function _execSingleFetch(fetchFn, url, fetchOpts, caps) {{
+      let timer = null;
+      const localOpts = {{ ...fetchOpts }};
+      const ac = caps.hasAbortController ? new AbortController() : null;
+      if (ac) {{
+        localOpts.signal = ac.signal;
+      }}
+      try {{
+        const reqPromise = fetchFn(url, localOpts);
+        const timeoutPromise = new Promise((_, reject) => {{
+          timer = setTimeout(() => {{
+            if (ac) {{
+              try {{
+                ac.abort();
+              }} catch {{}}
+            }}
+            reject(new Error("loci_hub_timeout"));
+          }}, timeoutMs);
+        }});
+        const resp = await Promise.race([reqPromise, timeoutPromise]);
+        if (timer) clearTimeout(timer);
+        if (!resp || typeof resp !== "object") {{
+          throw new Error("invalid_fetch_response");
+        }}
+        // Normalize fork response objects (`Web Response` vs plain `{{ok, status, data/body}}`)
+        let status = Number(resp.status || 0);
+        let data = null;
+        if (typeof resp.text === "function") {{
+          const text = await resp.text();
+          try {{
+            data = JSON.parse(text);
+          }} catch {{
+            data = {{ raw: String(text || "").slice(0, 300) }};
+          }}
+        }} else if ("data" in resp) {{
+          data = resp.data;
+        }} else if ("body" in resp) {{
+          if (typeof resp.body === "string") {{
+            try {{
+              data = JSON.parse(resp.body);
+            }} catch {{
+              data = {{ raw: resp.body.slice(0, 300) }};
+            }}
+          }} else {{
+            data = resp.body;
+          }}
+        }}
+        const ok = typeof resp.ok === "boolean" ? resp.ok : status >= 200 && status < 300;
+        if (!status && !ok) {{
+          const errStr = String(resp.error || (data && data.error) || "bridge_rejected_no_status");
+          return {{ ok: false, status: 0, error: errStr, data, threw: true }};
+        }}
+        return {{ ok, status, data, threw: false }};
+      }} catch (err) {{
+        if (timer) clearTimeout(timer);
+        return {{
+          ok: false,
+          status: 0,
+          error: String(err && err.message ? err.message : err),
+          rawError: err,
+          data: null,
+          threw: true,
+        }};
+      }}
     }}
 
     async function hubFetchJson(method, path, bodyObj, overrideCfg) {{
@@ -460,42 +830,60 @@ def build_loci_plugin_js(
         fetchOpts.body = JSON.stringify(bodyObj || {{}});
       }}
 
-      let timer = null;
-      const ac = typeof AbortController === "function" ? new AbortController() : null;
-      if (ac) {{
-        fetchOpts.signal = ac.signal;
-      }}
-      try {{
-        const reqPromise = api.nativeFetch(url, fetchOpts);
-        const timeoutPromise = new Promise((_, reject) => {{
-          timer = setTimeout(() => {{
-            if (ac) {{
-              try {{
-                ac.abort();
-              }} catch {{}}
-            }}
-            reject(new Error("loci_hub_timeout"));
-          }}, timeoutMs);
-        }});
-        const resp = await Promise.race([reqPromise, timeoutPromise]);
-        if (timer) clearTimeout(timer);
-        const text = await resp.text();
-        let data = null;
-        try {{
-          data = JSON.parse(text);
-        }} catch {{
-          data = {{ raw: text.slice(0, 300) }};
+      const caps = detectRuntimeCapabilities(api);
+      const loopback = isLoopbackUrl(url);
+      let firstRes = null;
+
+      if (caps.hasNativeFetch) {{
+        firstRes = await _execSingleFetch(
+          (u, o) => api.nativeFetch(u, o),
+          url,
+          fetchOpts,
+          caps
+        );
+        if (!firstRes.threw || firstRes.status > 0) {{
+          const failCode = firstRes.ok ? "" : classifyHubFailure(firstRes.rawError || firstRes.error, firstRes.status, url, firstRes.data, caps);
+          diag.lastTransport = "nativeFetch";
+          diag.lastFailureCode = failCode;
+          return {{ ok: firstRes.ok, status: firstRes.status, data: firstRes.data, error: firstRes.error, failureCode: failCode, transport: "nativeFetch" }};
         }}
-        return {{ ok: Boolean(resp.ok), status: resp.status, data }};
-      }} catch (err) {{
-        if (timer) clearTimeout(timer);
-        return {{
-          ok: false,
-          status: 0,
-          error: String(err && err.message ? err.message : err),
-          data: null,
-        }};
+        const firstCode = classifyHubFailure(firstRes.rawError || firstRes.error, 0, url, firstRes.data, caps);
+        // Never fallback on timeout/AbortError or suspected OS WFP driver block (prevents double load & delay)
+        const allowFallback =
+          loopback &&
+          caps.hasGlobalFetch &&
+          firstCode !== "timeout" &&
+          firstCode !== "os_filter_suspected";
+        if (!allowFallback) {{
+          diag.lastTransport = "nativeFetch";
+          diag.lastFailureCode = firstCode;
+          return {{ ok: false, status: 0, error: firstRes.error, data: null, failureCode: firstCode, transport: "nativeFetch" }};
+        }}
+      }} else if (!loopback || !caps.hasGlobalFetch) {{
+        const code = "no_native_fetch";
+        diag.lastTransport = "none";
+        diag.lastFailureCode = code;
+        return {{ ok: false, status: 0, error: code, data: null, failureCode: code, transport: "none" }};
       }}
+
+      // Single loopback fallback via globalThis.fetch
+      const fbRes = await _execSingleFetch(
+        (u, o) => globalThis.fetch(u, o),
+        url,
+        fetchOpts,
+        caps
+      );
+      const fbCode = fbRes.ok ? "" : classifyHubFailure(fbRes.rawError || fbRes.error, fbRes.status, url, fbRes.data, caps);
+      diag.lastTransport = "loopback_fetch";
+      diag.lastFailureCode = fbCode;
+      return {{
+        ok: fbRes.ok,
+        status: fbRes.status,
+        data: fbRes.data,
+        error: fbRes.error,
+        failureCode: fbCode,
+        transport: "loopback_fetch",
+      }};
     }}
 
     async function readSafeChatContext() {{
@@ -859,6 +1247,9 @@ def build_loci_plugin_js(
           (chatId ? lastResolvedPersonaByChat.get(chatId) : "") ||
           cfg.defaultCompanion;
         let injectedText = "";
+        let staticPrefixText = "";
+        let dynamicTailText = "";
+        const effLayoutMode = cfg.layoutMode === "legacy_tail" ? "legacy_tail" : "split";
 
         // 2. Dynamic Hub Context Resolution (live Studio default or pinned companion + prompt + memory)
         if (shouldInjectContext) {{
@@ -871,8 +1262,13 @@ def build_loci_plugin_js(
                   persona_mode: routing.personaMode,
                   persona: routing.oocCompanionId || "",
                   origin_mode: routing.originMode,
+                  layout_mode: effLayoutMode,
+                  reminder_lines: cfg.reminderLines || DEFAULT_REMINDER_LINES,
                   query: userQuery,
                   previous_persona: prevPersona,
+                  max_prompt_tokens: cfg.maxPromptTokens || DEFAULT_MAX_PROMPT_TOKENS,
+                  max_wakeup_tokens: cfg.maxWakeupTokens || DEFAULT_MAX_WAKEUP_TOKENS,
+                  max_recall_snippet_tokens: DEFAULT_MAX_RECALL_SNIPPET_TOKENS,
                   max_wakeup_chars: 1100,
                   max_prompt_chars: 8000,
                   recall_limit: 6,
@@ -880,11 +1276,19 @@ def build_loci_plugin_js(
                 }},
                 cfg
               )
-            : {{ ok: false, status: 0, error: "hub_unreachable_short_circuit", data: null }};
+            : {{ ok: false, status: 0, error: "hub_unreachable_short_circuit", failureCode: "network", data: null }};
           if (ctxRes.ok && ctxRes.data && ctxRes.data.resolved_persona) {{
             resolvedPersona = slugifyId(ctxRes.data.resolved_persona) || resolvedPersona;
             injectedText = String(ctxRes.data.context_text || "").trim();
-            diag.lastContext = `HTTP ${{ctxRes.status}} (${{resolvedPersona}} · recall=${{ctxRes.data.recall_count || 0}})`;
+            staticPrefixText = String(ctxRes.data.static_prefix || "").trim();
+            dynamicTailText = String(ctxRes.data.dynamic_tail || "").trim();
+            diag.lastStaticHash = String(ctxRes.data.static_hash || "");
+            if (ctxRes.data.token_usage) {{
+              const tu = ctxRes.data.token_usage;
+              const th1k = tu.cache_thresholds && tu.cache_thresholds["1024"] ? "Y" : "N";
+              diag.lastTokenSummary = `s=${{tu.static_tokens || 0}}/d=${{tu.dynamic_tokens || 0}}tok(c1k=${{th1k}})`;
+            }}
+            diag.lastContext = `HTTP ${{ctxRes.status}} (${{resolvedPersona}} · recall=${{ctxRes.data.recall_count || 0}} · ${{effLayoutMode}})`;
             if (chatId) {{
               lastResolvedPersonaByChat.set(chatId, resolvedPersona);
             }}
@@ -897,7 +1301,7 @@ def build_loci_plugin_js(
             if (ctxRes.status === 0) {{
               hubReachable = false;
             }}
-            diag.lastContext = `FAIL (${{ctxRes.error || "HTTP " + ctxRes.status}})`;
+            diag.lastContext = `FAIL (${{ctxRes.failureCode || ctxRes.error || "HTTP " + ctxRes.status}})`;
             // Fail-open cushion: during brief hub restart in pure_ooc/rp_guest, provide cached L0 hint if present
             if (routing.originMode === "pure_ooc" || routing.originMode === "rp_guest") {{
               const cached = await readLastPersonaCache();
@@ -905,6 +1309,7 @@ def build_loci_plugin_js(
                 injectedText =
                   `[LOCI OFFLINE CACHE | persona=${{cached.persona_id}}]\\n` +
                   `L0[${{cached.persona_id}}]: ${{cached.l0_summary}}`;
+                staticPrefixText = injectedText;
               }}
             }}
           }}
@@ -946,14 +1351,27 @@ def build_loci_plugin_js(
             : `FAIL (${{stageRes.error || "HTTP " + stageRes.status}})`;
         }}
 
-        if (!injectedText) {{
+        if (!injectedText && !staticPrefixText && !dynamicTailText) {{
           return messages;
         }}
-        const injectPos =
-          routing.originMode === "pure_ooc" || routing.originMode === "rp_guest"
-            ? "tail"
-            : "after_system";
-        return injectLociMemoryNonInvasive(messages, injectedText, {{ position: injectPos }});
+        if (effLayoutMode === "legacy_tail" || (!staticPrefixText && !dynamicTailText)) {{
+          const injectPos =
+            routing.originMode === "pure_ooc" || routing.originMode === "rp_guest"
+              ? "tail"
+              : "after_system";
+          return injectLociMemoryNonInvasive(messages, injectedText, {{ position: injectPos }});
+        }}
+        const splitOut = injectLociMemorySplit(messages, staticPrefixText, dynamicTailText);
+        if (splitOut.cacheInfo && splitOut.cacheInfo.detected) {{
+          diag.cachePluginDetected = true;
+          diag.lastCacheWarning = splitOut.insertedBeforeCacheControl
+            ? `cache_control(${{splitOut.cacheInfo.totalBreakpoints}}) 감지 · 직전 슬롯 자동 편입`
+            : `cache_control(${{splitOut.cacheInfo.totalBreakpoints}}) 감지 · Loci 선행 실행 권고`;
+        }} else {{
+          diag.cachePluginDetected = false;
+          diag.lastCacheWarning = "";
+        }}
+        return splitOut.messages;
     }}
 
     async function handleBeforeRequest(messages, reqType) {{
@@ -1311,8 +1729,12 @@ def build_loci_plugin_js(
       const hookLine =
         `훅 진단 (v${{diag.version}}): replacer권한=${{diag.replacerPermission === null ? "미확인" : diag.replacerPermission}} · ` +
         `호출=${{diag.beforeRequestCalls}}회 (type=${{diag.lastReqType || "-"}}) · 동료=${{diag.lastResolvedPersona || "-"}} · ` +
-        `context=${{diag.lastContext}} · stage=${{diag.lastStage}} · commit=${{diag.lastCommit}} · ` +
+        `경로=${{diag.lastTransport || "-"}} · context=${{diag.lastContext}} · stage=${{diag.lastStage}} · commit=${{diag.lastCommit}} · ` +
         `auto=${{diag.lastAutoCommit}} (${{diag.autoCommitCount}}건 · out=${{diag.outputRegistered}}/after=${{diag.afterRequestRegistered}})` +
+        (diag.lastStaticHash ? ` · hash=${{diag.lastStaticHash}}` : "") +
+        (diag.lastTokenSummary ? ` · ${{diag.lastTokenSummary}}` : "") +
+        (diag.lastCacheWarning ? ` · ${{diag.lastCacheWarning}}` : "") +
+        (diag.lastFailureCode ? ` · fail=${{diag.lastFailureCode}}` : "") +
         (diag.lastQuery ? ` · query="${{diag.lastQuery}}"` : "") +
         (diag.lastError ? ` · error=${{diag.lastError}}` : "");
       badge.textContent = `${{modLine}}\\n${{studioLine}}\\n${{hookLine}}`;
@@ -1556,6 +1978,11 @@ def build_loci_plugin_js(
       detectCardCompanionId,
       resolveOriginMode,
       injectLociMemoryNonInvasive,
+      injectLociMemorySplit,
+      isLoopbackUrl,
+      detectRuntimeCapabilities,
+      classifyHubFailure,
+      detectExternalCacheControl,
       extractLastUserQuery,
       extractMoodTag,
       createLociRuntime,
