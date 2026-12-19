@@ -1,8 +1,10 @@
-"""Official Method of Loci RisuAI Plugin API v3 (`.js`, v2.3.0) builder.
+"""Official Method of Loci RisuAI Plugin API v3 (`.js`, v2.4.0) builder.
 
 Unified Plugin + Module architecture (zero per-persona `.charx` cards):
 - Strictly read-only inside RisuAI (zero `dbWrite` calls); uses `X-Loci-Hub-Token` header to avoid
   RisuAI's `Authorization` console warning while passing Firefox CORS preflight cleanly (~12-41ms).
+- Master ON/OFF toggle (`loci_enabled`, strict opt-in fail-closed): when OFF, completely blocks
+  prompt/memory injection, lorebook framing, turn staging, commits, backfill, and mood sync (zero Hub calls).
 - Supports live Persona Studio active persona tracking (`studio_sync`, toggle index 0) as well as
   explicit companion pinning (`pinned`, toggle indices 1..N) via `POST /api/v1/palace/context`.
 - Automatically commits the latest completed turn immediately via `output` chat listener (primary)
@@ -29,7 +31,7 @@ from loci.registry import PersonaStore, slugify_persona_id
 from .module_builder import (
     MODULE_NAMESPACE,
     TOGGLE_COMPANION,
-    TOGGLE_MEMORY_ENABLED,
+    TOGGLE_ENABLED,
     TOGGLE_OOC_MODE,
     collect_companions_from_store,
 )
@@ -49,7 +51,7 @@ def build_loci_plugin_js(
     default_companion: str = "angela",
     timeout_ms: int = DEFAULT_FAIL_OPEN_TIMEOUT_MS,
 ) -> str:
-    """Generates the standalone RisuAI Plugin API v3 `.js` script (v2.3.0)."""
+    """Generates the standalone RisuAI Plugin API v3 `.js` script (v2.4.0)."""
     clean_url = str(hub_url or DEFAULT_HUB_URL).strip().rstrip("/") or DEFAULT_HUB_URL
     clean_order = [slugify_persona_id(c) for c in companion_order if slugify_persona_id(c)]
     if not clean_order:
@@ -173,6 +175,7 @@ def build_loci_plugin_js(
   function resolveOriginMode({{
     cardCompanionId,
     moduleEnabled,
+    lociEnabled,
     oocModeIndex,
     personaMode,
     oocCompanionId,
@@ -181,9 +184,9 @@ def build_loci_plugin_js(
     const effPinnedId = effPersonaMode === "pinned" ? oocCompanionId : "";
     const idx = Number(oocModeIndex || 0);
 
-    // Module mode explicitly enabled takes priority even on legacy cards
-    if (moduleEnabled) {{
-      if (idx === 2) {{
+    // Master ON/OFF switch (`loci_enabled`): only active when explicitly ON (0 = rp_guest, 1 = pure_ooc)
+    if (moduleEnabled && lociEnabled) {{
+      if (idx === 1) {{
         return {{
           originMode: "pure_ooc",
           personaMode: effPersonaMode,
@@ -191,14 +194,12 @@ def build_loci_plugin_js(
           cardCompanionId: "",
         }};
       }}
-      if (idx === 1) {{
-        return {{
-          originMode: "rp_guest",
-          personaMode: effPersonaMode,
-          oocCompanionId: effPinnedId,
-          cardCompanionId: "",
-        }};
-      }}
+      return {{
+        originMode: "rp_guest",
+        personaMode: effPersonaMode,
+        oocCompanionId: effPinnedId,
+        cardCompanionId: "",
+      }};
     }}
 
     if (cardCompanionId) {{
@@ -523,7 +524,7 @@ def build_loci_plugin_js(
       if (typeof api.parseRisuChat !== "function") {{
         return {{
           moduleEnabled: false,
-          memoryEnabled: false,
+          lociEnabled: false,
           oocModeIndex: 0,
           personaMode: "studio_sync",
           oocCompanionId: "",
@@ -532,7 +533,7 @@ def build_loci_plugin_js(
       try {{
         const probeExpr = [
           `{{{{moduleenabled::${{MODULE_NAMESPACE}}}}}}`,
-          `{{{{getglobalvar::toggle_{TOGGLE_MEMORY_ENABLED}}}}}`,
+          `{{{{getglobalvar::toggle_{TOGGLE_ENABLED}}}}}`,
           `{{{{getglobalvar::toggle_{TOGGLE_OOC_MODE}}}}}`,
           `{{{{getglobalvar::toggle_{TOGGLE_COMPANION}}}}}`,
         ].join("|");
@@ -544,20 +545,31 @@ def build_loci_plugin_js(
         if (!moduleEnabled) {{
           return {{
             moduleEnabled: false,
-            memoryEnabled: false,
+            lociEnabled: false,
             oocModeIndex: 0,
             personaMode: "studio_sync",
             oocCompanionId: "",
           }};
         }}
-        const memoryEnabled = parts[1] !== "0";
+        // Strict opt-in fail-closed: only explicit "1" (or "true") enables Method of Loci integration
+        const rawEnabled = String(parts[1] || "").trim().toLowerCase();
+        const lociEnabled = rawEnabled === "1" || rawEnabled === "true";
+        if (!lociEnabled) {{
+          return {{
+            moduleEnabled: true,
+            lociEnabled: false,
+            oocModeIndex: 0,
+            personaMode: "studio_sync",
+            oocCompanionId: "",
+          }};
+        }}
         const oocModeIndex = Number.parseInt(parts[2] || "0", 10) || 0;
         const compIdx = Number.parseInt(parts[3] || "0", 10);
         // Index 0 = Live Persona Studio active persona (`studio_sync`); 1..N = pinned companion
         if (Number.isInteger(compIdx) && compIdx >= 1 && compIdx - 1 < COMPANION_ORDER.length) {{
           return {{
             moduleEnabled: true,
-            memoryEnabled,
+            lociEnabled: true,
             oocModeIndex,
             personaMode: "pinned",
             oocCompanionId: COMPANION_ORDER[compIdx - 1],
@@ -565,7 +577,7 @@ def build_loci_plugin_js(
         }}
         return {{
           moduleEnabled: true,
-          memoryEnabled,
+          lociEnabled: true,
           oocModeIndex,
           personaMode: "studio_sync",
           oocCompanionId: "",
@@ -573,7 +585,7 @@ def build_loci_plugin_js(
       }} catch {{
         return {{
           moduleEnabled: false,
-          memoryEnabled: false,
+          lociEnabled: false,
           oocModeIndex: 0,
           personaMode: "studio_sync",
           oocCompanionId: defaultCompanion ? "" : "",
@@ -656,15 +668,21 @@ def build_loci_plugin_js(
         "";
       const effCardComp = (stagedMeta && stagedMeta.cardCompanionId) || fallbackRouting.cardCompanionId || "";
 
-      // Zero RP contamination guard for unstamped offline historical backfill turns:
-      // never retroactively sweep plain RP turns that lack explicit `<loci_ooc>` tags.
-      if (isBackfill && !stagedMeta) {{
+      // Zero RP contamination guard for unstamped turns (e.g., turns created while master toggle was OFF
+      // or offline historical backfill turns): never retroactively sweep or quarantine untagged plain RP turns.
+      if (!force && !stagedMeta) {{
         if (effOrigin === "rp_only") {{
-          return {{ ok: true, skipped: true, reason: "backfill_skip_rp_only" }};
+          return {{ ok: true, skipped: true, reason: "skip_unstaged_rp_only" }};
         }}
-        if ((effOrigin === "rp_guest" || effOrigin === "hybrid_ooc") && !EXPLICIT_OOC_TAG_RE.test(turnObj.rawText)) {{
-          return {{ ok: true, skipped: true, reason: "backfill_skip_untagged_rp" }};
+        if (
+          (effOrigin === "rp_guest" || effOrigin === "hybrid_ooc" || effOrigin === "pure_ooc") &&
+          !EXPLICIT_OOC_TAG_RE.test(turnObj.rawText)
+        ) {{
+          return {{ ok: true, skipped: true, reason: "skip_unstaged_untagged" }};
         }}
+      }}
+      if (!force && stagedMeta && effOrigin === "rp_only") {{
+        return {{ ok: true, skipped: true, reason: "rp_only_skip" }};
       }}
 
       const commitRes = await hubFetchJson(
@@ -745,10 +763,17 @@ def build_loci_plugin_js(
         const routing = resolveOriginMode({{
           cardCompanionId,
           moduleEnabled: modState.moduleEnabled,
+          lociEnabled: modState.lociEnabled,
           oocModeIndex: modState.oocModeIndex,
           personaMode: modState.personaMode,
           oocCompanionId: modState.oocCompanionId,
         }});
+        if (routing.originMode === "rp_only") {{
+          diag.lastOriginMode = "rp_only";
+          diag.lastPersonaMode = routing.personaMode;
+          diag.updatedAt = new Date().toISOString();
+          return {{ ok: false, skipped: true, reason: "loci_disabled" }};
+        }}
         let resolvedPersona =
           routing.oocCompanionId || lastResolvedPersonaByChat.get(chatId) || cfg.defaultCompanion;
         if (routing.personaMode === "studio_sync" && routing.originMode !== "rp_only") {{
@@ -780,6 +805,7 @@ def build_loci_plugin_js(
         const routing = resolveOriginMode({{
           cardCompanionId,
           moduleEnabled: modState.moduleEnabled,
+          lociEnabled: modState.lociEnabled,
           oocModeIndex: modState.oocModeIndex,
           personaMode: modState.personaMode,
           oocCompanionId: modState.oocCompanionId,
@@ -787,6 +813,22 @@ def build_loci_plugin_js(
         diag.lastOriginMode = routing.originMode;
         diag.lastPersonaMode = routing.personaMode;
         diag.lastError = "";
+
+        // Master switch OFF (or module disabled on a non-companion card): ZERO Hub calls, zero injection, zero staging/commit.
+        if (routing.originMode === "rp_only") {{
+          if (chat && chatId) {{
+            const nextTurnIndex = Array.isArray(chat.message) ? chat.message.length : 0;
+            lastStagedMetaByChat.set(`${{chatId}}::${{nextTurnIndex}}`, {{
+              originMode: "rp_only",
+              resolvedPersona: "",
+              cardCompanionId: "",
+            }});
+          }}
+          diag.lastContext = "skipped(loci_disabled)";
+          diag.lastStage = "skipped(loci_disabled)";
+          diag.lastCommit = "skipped(loci_disabled)";
+          return messages;
+        }}
 
         let hubReachable = true;
 
@@ -807,9 +849,7 @@ def build_loci_plugin_js(
           }}
         }}
 
-        const shouldInjectContext =
-          routing.originMode !== "rp_only" &&
-          (Boolean(cardCompanionId) || (modState.moduleEnabled && modState.memoryEnabled));
+        const shouldInjectContext = routing.originMode !== "rp_only";
 
         const userQuery = extractLastUserQuery(chat, messages);
         diag.lastQuery = userQuery.slice(0, 80);
@@ -985,6 +1025,9 @@ def build_loci_plugin_js(
       const chatId = resolveChatId(ctx);
       const cardCompanionId = detectCardCompanionId(ctx && ctx.character);
       const modState = await readModuleState(cfg.defaultCompanion);
+      if (!cardCompanionId && !(modState.moduleEnabled && modState.lociEnabled)) {{
+        return false;
+      }}
       const targetPersona =
         (chatId && lastResolvedPersonaByChat.get(chatId)) ||
         modState.oocCompanionId ||
@@ -1040,6 +1083,13 @@ def build_loci_plugin_js(
         return {{ ok: true, skipped: true, reason: "already_committed_in_session" }};
       }}
 
+      // Respect live master OFF toggle immediately (zero Hub calls when user toggled OFF mid-turn)
+      const cardCompanionIdLive = detectCardCompanionId(ctx.character);
+      const modStateLive = await readModuleState(cfg.defaultCompanion);
+      if (!cardCompanionIdLive && !(modStateLive.moduleEnabled && modStateLive.lociEnabled)) {{
+        return {{ ok: true, skipped: true, reason: "loci_disabled_skip" }};
+      }}
+
       const stagedMeta = lastStagedMetaByChat.get(`${{chatId}}::${{turnObj.turnIndex}}`);
       let effRouting = null;
       if (stagedMeta) {{
@@ -1051,14 +1101,13 @@ def build_loci_plugin_js(
           cardCompanionId: stagedMeta.cardCompanionId || "",
         }};
       }} else {{
-        const cardCompanionId = detectCardCompanionId(ctx.character);
-        const modState = await readModuleState(cfg.defaultCompanion);
         const routing = resolveOriginMode({{
-          cardCompanionId,
-          moduleEnabled: modState.moduleEnabled,
-          oocModeIndex: modState.oocModeIndex,
-          personaMode: modState.personaMode,
-          oocCompanionId: modState.oocCompanionId,
+          cardCompanionId: cardCompanionIdLive,
+          moduleEnabled: modStateLive.moduleEnabled,
+          lociEnabled: modStateLive.lociEnabled,
+          oocModeIndex: modStateLive.oocModeIndex,
+          personaMode: modStateLive.personaMode,
+          oocCompanionId: modStateLive.oocCompanionId,
         }});
         let resolvedPersona =
           routing.oocCompanionId || lastResolvedPersonaByChat.get(chatId) || cfg.defaultCompanion;
@@ -1238,12 +1287,13 @@ def build_loci_plugin_js(
       const liveRouting = resolveOriginMode({{
         cardCompanionId: liveCardComp,
         moduleEnabled: modState.moduleEnabled,
+        lociEnabled: modState.lociEnabled,
         oocModeIndex: modState.oocModeIndex,
         personaMode: modState.personaMode,
         oocCompanionId: modState.oocCompanionId,
       }});
       const modeNames = {{
-        rp_only: "꺼짐(일반 RP 격리)",
+        rp_only: "꺼짐 (연동 완전 차단)",
         rp_guest: "RP 직접 참가",
         pure_ooc: "순수 OOC 단독",
         companion_card: "레거시 동료 카드",
@@ -1252,9 +1302,11 @@ def build_loci_plugin_js(
         liveRouting.personaMode === "pinned"
           ? `고정(${{liveRouting.oocCompanionId}})`
           : "스튜디오 활성 자동 추종";
-      const modLine = modState.moduleEnabled
-        ? `모듈 상태: method_of_loci 활성 · 모드=${{modeNames[liveRouting.originMode] || liveRouting.originMode}} · 동료=${{compLabel}}`
-        : "모듈 상태: 미설치 (method_of_loci.module.charx 모듈을 켜면 RP 직접 참가 / 순수 OOC 모드가 활성화됩니다)";
+      const modLine = !modState.moduleEnabled
+        ? "모듈 상태: 미설치 (method_of_loci.module.charx 모듈을 켜면 RP 직접 참가 / 순수 OOC 모드가 활성화됩니다)"
+        : !modState.lociEnabled && !liveCardComp
+          ? "모듈 상태: method_of_loci 설치됨 · 연동 OFF (완전 차단 — 주입·로어북·스테이징·저장 중지)"
+          : `모듈 상태: method_of_loci 활성 · 모드=${{modeNames[liveRouting.originMode] || liveRouting.originMode}} · 동료=${{compLabel}}`;
       const studioLine = `스튜디오 실시간 상태: ${{studioInfo}}`;
       const hookLine =
         `훅 진단 (v${{diag.version}}): replacer권한=${{diag.replacerPermission === null ? "미확인" : diag.replacerPermission}} · ` +

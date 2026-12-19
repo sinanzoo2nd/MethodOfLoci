@@ -36,7 +36,9 @@ from addons.risuai.module_builder import (
     MODULE_NAMESPACE,
     MODULE_VERSION,
     STUDIO_SYNC_LABEL,
+    TOGGLE_ENABLED,
     TOGGLE_HIDE_TAGS,
+    TOGGLE_OOC_MODE,
     build_loci_module_dict,
     decode_risum_bytes,
 )
@@ -168,7 +170,9 @@ class TestRisuAiPocketRisuAddon(unittest.TestCase):
                 self.assertEqual(dec_meta["type"], "risuModule")
                 self.assertEqual(dec_assets, [])
                 self.assertEqual(dec_meta["module"]["namespace"], MODULE_NAMESPACE)
+                self.assertIn(f"{TOGGLE_ENABLED}=Method of Loci 연동 활성화 (OFF: 완전 차단)", dec_meta["module"]["customModuleToggle"])
                 self.assertIn("RP 직접 참가", dec_meta["module"]["customModuleToggle"])
+                self.assertNotIn("꺼짐 - 기억 연동 비활성", dec_meta["module"]["customModuleToggle"])
                 self.assertIn(f"{STUDIO_SYNC_LABEL},안젤라,헬레나", dec_meta["module"]["customModuleToggle"])
                 standalone_risum = self.export_dir / "method_of_loci.risum"
                 self.assertTrue(standalone_risum.is_file())
@@ -177,12 +181,19 @@ class TestRisuAiPocketRisuAddon(unittest.TestCase):
         self.assertEqual(mod_card["data"]["extensions"]["risuai"]["moduleNamespace"], MODULE_NAMESPACE)
         self.assertEqual(raw_mod["namespace"], MODULE_NAMESPACE)
         self.assertFalse(raw_mod["lowLevelAccess"])
+        self.assertIn(f"{TOGGLE_ENABLED}=Method of Loci 연동 활성화 (OFF: 완전 차단)", raw_mod["customModuleToggle"])
         self.assertIn("RP 직접 참가", raw_mod["customModuleToggle"])
+        self.assertNotIn("꺼짐 - 기억 연동 비활성", raw_mod["customModuleToggle"])
         self.assertIn(f"{STUDIO_SYNC_LABEL},안젤라,헬레나", raw_mod["customModuleToggle"])
-        # Zero static persona prompt text baked into module lorebook
+        # Zero static persona prompt text baked into module lorebook; both protocol blocks guarded by master toggle
         self.assertEqual(len(raw_mod["lorebook"]), 1)
-        self.assertNotIn("격식 있는 메이드식 존댓말", raw_mod["lorebook"][0]["content"])
-        self.assertNotIn("니히힛~", raw_mod["lorebook"][0]["content"])
+        lore_txt = raw_mod["lorebook"][0]["content"]
+        self.assertIn(f"{{{{getglobalvar::toggle_{TOGGLE_ENABLED}}}}}", lore_txt)
+        self.assertIn(f"{{{{not_equal::{{{{getglobalvar::toggle_{TOGGLE_OOC_MODE}}}}}::1}}}}", lore_txt)
+        self.assertIn(f"{{{{equal::{{{{getglobalvar::toggle_{TOGGLE_OOC_MODE}}}}}::1}}}}", lore_txt)
+        self.assertEqual(lore_txt.count("{{"), lore_txt.count("}}"))
+        self.assertNotIn("격식 있는 메이드식 존댓말", lore_txt)
+        self.assertNotIn("니히힛~", lore_txt)
         for rx in raw_mod["regex"]:
             self.assertIn("flag", rx)
             self.assertNotIn("flags", rx)
@@ -416,10 +427,11 @@ async function main() {{
   let curChar = null;
   let curChat = null;
   let moduleEnabled = false;
-  let toggleMemory = "1";
-  let toggleOocMode = "0";
+  let toggleEnabled = "1";
+  let toggleOocMode = "0"; // 0 = rp_guest, 1 = pure_ooc
   let toggleCompanion = "0"; // 0 = studio_sync, 1 = angela, 2 = helena
   let chatIndexCallsWhenUnselected = 0;
+  let hubFetchCalls = 0;
 
   const mockApi = {{
     safeLocalStorage: {{
@@ -429,6 +441,7 @@ async function main() {{
     async getArgument(k) {{ return args[k] || ""; }},
     async setArgument(k, v) {{ args[k] = String(v); }},
     async nativeFetch(url, opts) {{
+      hubFetchCalls += 1;
       return await fetch(url, {{
         method: (opts && opts.method) || "POST",
         headers: Object.assign({{ Origin: "http://localhost:6001" }}, (opts && opts.headers) || {{}}),
@@ -446,7 +459,7 @@ async function main() {{
     async getCharacter() {{ return curChar; }},
     async getChatFromIndex() {{ return curChat; }},
     async parseRisuChat() {{
-      return `${{moduleEnabled ? "1" : "0"}}|${{toggleMemory}}|${{toggleOocMode}}|${{toggleCompanion}}`;
+      return `${{moduleEnabled ? "1" : "0"}}|${{toggleEnabled}}|${{toggleOocMode}}|${{toggleCompanion}}`;
     }},
   }};
 
@@ -461,22 +474,34 @@ async function main() {{
   // 1. Home screen guard (charIdx = -1)
   const homeOut = await rt.handleBeforeRequest(presetMsgsWithWrapper.map((m) => ({{ ...m }})), "model");
 
-  // 2. Module OFF + normal RP card -> completely untouched, zero injection
+  // 2. Module OFF + normal RP card -> completely untouched, zero Hub calls
   curCharIdx = 0;
   curChar = {{ chaId: "dragon_bot", name: "Dragon Bot", defaultVariables: "" }};
   curChat = {{ id: "chat-v2-1", message: [{{ role: "user", data: "용과 싸우자" }}] }};
   const modOffOut = await rt.handleBeforeRequest(presetMsgsWithWrapper.map((m) => ({{ ...m }})), "model");
 
-  // 3. Module ON, mode=0 (rp_only) -> stages turn 1 as rp_only, no injection
+  // 3. Module ON, master toggle OFF ("0") -> completely blocked, zero Hub calls, marks turn 1 as rp_only locally
   moduleEnabled = true;
+  toggleEnabled = "0";
   toggleOocMode = "0";
   toggleCompanion = "0"; // studio_sync (currently angela)
+  const hubCallsBeforeOff = hubFetchCalls;
   const rpOffOut = await rt.handleBeforeRequest(presetMsgsWithWrapper.map((m) => ({{ ...m }})), "model");
+  const rpOffHubCalls = hubFetchCalls - hubCallsBeforeOff;
   curChat.message.push({{ role: "char", chatId: "m1", data: "드래곤이 불을 뿜어 성채가 불탔다!" }});
+  const offOutputRes = await rt.handleOutputEvent({{ char: curChar, chat: curChat, characterIndex: 0, chatIndex: 0, messageIndex: 1 }});
+  const offOutputHubCalls = hubFetchCalls - hubCallsBeforeOff;
 
-  // 4. Switch toggle to mode=1 (rp_guest = RP 직접 참가) with studio_sync (angela)
+  // 3b. Unset master toggle ("") must fail-closed to OFF (zero Hub calls)
+  toggleEnabled = "";
+  const unsetOut = await rt.handleBeforeRequest(presetMsgsWithWrapper.map((m) => ({{ ...m }})), "model");
+  const unsetHubCalls = hubFetchCalls - hubCallsBeforeOff;
+
+  // 4. Switch master toggle ON ("1"), mode=0 (rp_guest = RP 직접 참가) with studio_sync (angela)
   //    Even though preset appended a fake user wrapper, raw chat.message query MUST find Dune 2 tea-time!
-  toggleOocMode = "1";
+  //    Also verify Turn 1 (created while OFF) is NOT retroactively committed or quarantined!
+  toggleEnabled = "1";
+  toggleOocMode = "0";
   curChat.message.push({{ role: "user", data: "안젤라, 드래곤 잡으면서 티타임때 했던 듄 2편 얘기 좀 해줘!" }});
   const auxSkip = await rt.handleBeforeRequest(presetMsgsWithWrapper.map((m) => ({{ ...m }})), "submodel");
   const rpGuestTurn2 = await rt.handleBeforeRequest(presetMsgsWithWrapper.map((m) => ({{ ...m }})), "model");
@@ -505,8 +530,9 @@ async function main() {{
   curChat.message.push({{ role: "user", data: "다음!" }});
   await rt.handleBeforeRequest(presetMsgsWithWrapper.map((m) => ({{ ...m }})), "model");
 
-  // 6. Pure OOC mode (toggle=2) with PINNED companion override (toggleCompanion="1" -> angela despite studio=helena!)
-  toggleOocMode = "2";
+  // 6. Pure OOC mode (toggleOocMode="1") with PINNED companion override (toggleCompanion="1" -> angela despite studio=helena!)
+  toggleEnabled = "1";
+  toggleOocMode = "1";
   toggleCompanion = "1"; // pinned angela
   curChat = {{ id: "chat-pure-ooc-1", message: [{{ role: "user", data: "안젤라, 잠깐 단둘이 얘기하자" }}] }};
   const pureOocReq = await rt.handleBeforeRequest(presetMsgsWithWrapper.map((m) => ({{ ...m }})), "model");
@@ -517,7 +543,8 @@ async function main() {{
   // 7. Offline 3-turn reconnect backfill + concurrent same-chat serialization guard
   //    While Hub is offline, user plays 3 turns in rp_guest: Turn A (plain RP, no tag -> must NOT contaminate),
   //    Turn B & Turn C (explicit <loci_ooc companion="angela">). On reconnect, B & C backfill cleanly!
-  toggleOocMode = "1";
+  toggleEnabled = "1";
+  toggleOocMode = "0";
   toggleCompanion = "1"; // pinned angela
   curChat = {{
     id: "chat-backfill-1",
@@ -542,7 +569,8 @@ async function main() {{
 
   // 8. 9-cell safety matrix: offline hub & missing token must NEVER throw or block
   const matrixResults = {{}};
-  for (const [mLabel, oocIdx] of [["rp_off", "0"], ["rp_guest", "1"], ["pure_ooc", "2"]]) {{
+  for (const [mLabel, enVal, oocIdx] of [["rp_off", "0", "0"], ["rp_guest", "1", "0"], ["pure_ooc", "1", "1"]]) {{
+    toggleEnabled = enVal;
     toggleOocMode = oocIdx;
     toggleCompanion = "0";
     // Cell: Hub offline
@@ -566,6 +594,11 @@ async function main() {{
     homeUnchanged: homeOut.length === presetMsgsWithWrapper.length,
     modOffUnchanged: modOffOut.length === presetMsgsWithWrapper.length,
     rpOffUnchanged: rpOffOut.length === presetMsgsWithWrapper.length,
+    rpOffHubCalls,
+    offOutputSkipped: Boolean(offOutputRes && offOutputRes.skipped && offOutputRes.reason === "loci_disabled_skip"),
+    offOutputHubCalls,
+    unsetUnchanged: unsetOut.length === presetMsgsWithWrapper.length,
+    unsetHubCalls,
     auxSkipUnchanged: auxSkip.length === presetMsgsWithWrapper.length,
     rpGuestTurn2Mem,
     rpGuestTurn2TailIsMem:
@@ -587,6 +620,11 @@ main().catch((e) => {{ console.error(e); process.exit(1); }});
             self.assertTrue(res["homeUnchanged"])
             self.assertTrue(res["modOffUnchanged"])
             self.assertTrue(res["rpOffUnchanged"])
+            self.assertEqual(res["rpOffHubCalls"], 0)
+            self.assertTrue(res["offOutputSkipped"])
+            self.assertEqual(res["offOutputHubCalls"], 0)
+            self.assertTrue(res["unsetUnchanged"])
+            self.assertEqual(res["unsetHubCalls"], 0)
             self.assertTrue(res["auxSkipUnchanged"])
 
             # Turn 2 injected Angela live SSOT prompt + RP Direct Guest Protocol + Dune 2 tea-time memory
@@ -698,7 +736,7 @@ async function main() {{
     async getCurrentChatIndex() {{ return 0; }},
     async getCharacter() {{ return {{ chaId: "c1", name: "RP Bot", defaultVariables: "" }}; }},
     async getChatFromIndex() {{ return {{ id: "offline-chat", message: [{{ role: "user", data: "hi" }}] }}; }},
-    async parseRisuChat() {{ return "1|1|1|0"; }},
+    async parseRisuChat() {{ return "1|1|0|0"; }},
   }};
 
   const rt = mod.createLociRuntime(mockApi, {{ timeoutMs: 400 }});
@@ -919,7 +957,8 @@ async function main() {{
   let curChatIdx = 0;
   let curChar = {{ chaId: "final_rp_bot", name: "Final RP Bot", defaultVariables: "" }};
   let curChat = {{ id: "chat-auto-1", message: [{{ role: "user", data: "마지막 나들이 인사하자!" }}] }};
-  let toggleOocMode = "1"; // rp_guest
+  let toggleEnabled = "1";
+  let toggleOocMode = "0"; // 0 = rp_guest
   let toggleCompanion = "1"; // pinned angela
   const registered = {{ replacers: [], removedReplacers: [], listeners: [], removedListeners: [] }};
   let unloadCb = null;
@@ -938,7 +977,7 @@ async function main() {{
     async getCurrentChatIndex() {{ return curChatIdx; }},
     async getCharacter() {{ return curChar; }},
     async getChatFromIndex() {{ return curChat; }},
-    async parseRisuChat() {{ return `1|1|${{toggleOocMode}}|${{toggleCompanion}}`; }},
+    async parseRisuChat() {{ return `1|${{toggleEnabled}}|${{toggleOocMode}}|${{toggleCompanion}}`; }},
     async requestPluginPermission() {{ return true; }},
     async addRisuReplacer(t, fn) {{ registered.replacers.push(t); }},
     async removeRisuReplacer(t, fn) {{ registered.removedReplacers.push(t); }},
@@ -1002,7 +1041,8 @@ async function main() {{
   curChat.message.push({{ role: "char", chatId: "after-1", data: afterReply }});
   await sleep(180);
 
-  // 4. rp_only isolation: output event must NOT commit or leak into companion memory
+  // 4. Master toggle OFF isolation: output event must NOT commit or leak into companion memory
+  toggleEnabled = "0";
   toggleOocMode = "0";
   curChat = {{ id: "chat-rp-only-auto", message: [{{ role: "user", data: "일반 RP" }}] }};
   await rt.handleBeforeRequest(baseMsgs.map((m) => ({{ ...m }})), "model");
@@ -1025,7 +1065,7 @@ async function main() {{
     outResV2Superseded: Boolean(outResV2 && outResV2.ok && outResV2.data && outResV2.data.action === "superseded"),
     reserveNoop: Boolean(reserveRes && reserveRes.ok && reserveRes.data && reserveRes.data.action === "noop"),
     afterNonInvasive: returnedText === afterReply && auxReturn === "aux summary ignored",
-    rpSkipped: Boolean(rpOutRes && rpOutRes.skipped && rpOutRes.reason === "rp_only_skip"),
+    rpSkipped: Boolean(rpOutRes && rpOutRes.skipped && rpOutRes.reason === "loci_disabled_skip"),
     diagBeforeUnload,
   }}));
 }}

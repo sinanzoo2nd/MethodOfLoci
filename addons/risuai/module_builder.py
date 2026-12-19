@@ -1,10 +1,10 @@
-"""Official Method of Loci RisuAI Module builder (`.module.charx`, v2.3.0).
+"""Official Method of Loci RisuAI Module builder (`.module.charx`, v2.4.0).
 
 Plugin + Module unified architecture:
 - Immutable namespace `method_of_loci` (`{{moduleenabled::method_of_loci}}` opt-in preset contract).
 - Declarative `customModuleToggle` controls:
-  - Memory injection toggle
-  - 3-way Companion mode: Off / RP Direct Guest Participation (`rp_guest`) / Pure OOC (`pure_ooc`)
+  - Master ON/OFF switch (`loci_enabled`, OFF disables prompt injection, lorebook, staging, and commits)
+  - 2-way Companion mode: RP Direct Guest Participation (`rp_guest`) / Pure OOC (`pure_ooc`)
   - Companion selector with index 0 = Live Persona Studio active persona (`studio_sync`) + pinned overrides
   - OOC & mood display cleanup toggle
 - Zero static persona prompt baking: live persona prompts and memories are dynamically assembled
@@ -34,7 +34,7 @@ MODULE_NAME = "Method of Loci"
 MODULE_VERSION = RISUAI_BUNDLE_VERSION
 
 # Toggle keys exposed via RisuAI `toggle_<key>` global variables
-TOGGLE_MEMORY_ENABLED = "loci_memory_enabled"
+TOGGLE_ENABLED = "loci_enabled"
 TOGGLE_OOC_MODE = "loci_ooc_mode"
 TOGGLE_COMPANION = "loci_companion"
 TOGGLE_HIDE_TAGS = "loci_hide_ooc_tags"
@@ -54,8 +54,8 @@ def build_custom_module_toggle(companions: Sequence[Dict[str, Any]]) -> str:
 
     lines = [
         "=Method of Loci 연동=divider",
-        f"{TOGGLE_MEMORY_ENABLED}=기억의 궁전 회상 주입",
-        f"{TOGGLE_OOC_MODE}=Loci 동료 모드=select=꺼짐 - 기억 연동 비활성,RP 직접 참가 - 동료가 장면에 함께 등장,순수 OOC - 동료와 단둘이 대화",
+        f"{TOGGLE_ENABLED}=Method of Loci 연동 활성화 (OFF: 완전 차단)",
+        f"{TOGGLE_OOC_MODE}=Loci 동료 모드=select=RP 직접 참가 - 동료가 장면에 함께 등장,순수 OOC - 동료와 단둘이 대화",
         f"{TOGGLE_COMPANION}=Loci 동료 선택=select={companion_select}",
         f"{TOGGLE_HIDE_TAGS}=OOC 카드 UI 표시 (OFF: 원문 노출)",
     ]
@@ -75,8 +75,14 @@ def build_module_lorebooks(companions: Sequence[Dict[str, Any]]) -> List[Dict[st
 
     active_cid_expr = "".join(companion_id_branches)
 
+    # Guard both protocol blocks with master `toggle_loci_enabled` (flat `#when`, zero nesting).
+    # Mode index 0 (or unset) = RP Direct Guest; index 1 = Pure OOC.
+    en_expr = "{{getglobalvar::toggle_" + TOGGLE_ENABLED + "}}"
+    mode_expr = "{{getglobalvar::toggle_" + TOGGLE_OOC_MODE + "}}"
+    rp_cond = "{{#when::{{and::" + en_expr + "::{{not_equal::" + mode_expr + "::1}}}}}}"
+    pure_cond = "{{#when::{{and::" + en_expr + "::{{equal::" + mode_expr + "::1}}}}}}"
     ooc_rules_content = (
-        f"{{{{#when::{TOGGLE_OOC_MODE}::tis::1}}}}\n"
+        f"{rp_cond}\n"
         "[Method of Loci — RP Direct Guest Participation Protocol]\n"
         "- The active Method of Loci Companion (profile injected in `<loci:memory>`) joins the RP scene directly alongside the user and existing RP characters.\n"
         "- Keep the companion's exact voice, personality, and Memory Palace continuity inside the scene.\n"
@@ -84,13 +90,13 @@ def build_module_lorebooks(companions: Sequence[Dict[str, Any]]) -> List[Dict[st
         f'`<loci_ooc companion="{active_cid_expr}">...</loci_ooc>` (use the exact companion id given in `<loci:memory>` when `{active_cid_expr}` is `active`).\n'
         "- Do NOT paste RP prose inside `<loci_ooc>` and do NOT omit `</loci_ooc>`.\n"
         "- Keep `<loci_ooc>` concise in a single paragraph without blank lines (`\\n\\n`); place optional `<loci_mood>mood_id</loci_mood>` inline right before the reflection text without inserting a newline.\n"
-        f"{{{{/when}}}}\n"
-        f"{{{{#when::{TOGGLE_OOC_MODE}::tis::2}}}}\n"
+        "{{/when}}\n"
+        f"{pure_cond}\n"
         "[Method of Loci — Pure OOC Direct Conversation Protocol]\n"
         "- Pause the underlying card's RP scenario for this turn and reply directly 1-on-1 as the active Method of Loci Companion injected in `<loci:memory>`.\n"
         "- Follow the companion's persona profile, speech style, and Memory Palace continuity over the card's RP setting.\n"
         "- Optionally include `<loci_mood>mood_id</loci_mood>` for live Persona Stage expression sync.\n"
-        f"{{{{/when}}}}"
+        "{{/when}}"
     )
 
     return [
@@ -416,8 +422,8 @@ __all__ = [
     "MODULE_VERSION",
     "STUDIO_SYNC_LABEL",
     "TOGGLE_COMPANION",
+    "TOGGLE_ENABLED",
     "TOGGLE_HIDE_TAGS",
-    "TOGGLE_MEMORY_ENABLED",
     "TOGGLE_OOC_MODE",
     "build_custom_module_toggle",
     "build_loci_module_dict",

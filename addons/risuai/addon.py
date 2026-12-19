@@ -1,9 +1,9 @@
-"""Official built-in PocketRisu / RisuAI Addon for Method of Loci (v2.3.0).
+"""Official built-in PocketRisu / RisuAI Addon for Method of Loci (v2.4.0).
 
 Unified Plugin + Module architecture (zero per-persona `.charx` card export):
 - `method_of_loci.module.charx`: lightweight UI/toggle/display module (`namespace=method_of_loci`)
-  with 3-way companion mode (`Off` / `RP Direct Guest` / `Pure OOC`) and live Studio active persona
-  tracking (`스튜디오 활성 자동 추종` + pinned companion override).
+  with master ON/OFF switch (`loci_enabled`), 2-way companion mode (`RP Direct Guest` / `Pure OOC`),
+  and live Studio active persona tracking (`스튜디오 활성 자동 추종` + pinned companion override).
 - `method_of_loci_hub.js`: read-only Plugin API v3 bridge (`zero dbWrite`) that fetches the live
   SSOT persona prompt and Memory Palace context per turn from the Local HTTP Hub (`127.0.0.1:8765`).
 """
@@ -33,20 +33,22 @@ PRESET_AUTHOR_CONTRACT_MD = """# Method of Loci Preset Author Opt-In Contract
 
 - 불변 모듈 네임스페이스: `method_of_loci`
 - 설치 및 활성 여부 조회: `{{moduleenabled::method_of_loci}}`
+- Method of Loci 연동 마스터 스위치: `{{getglobalvar::toggle_loci_enabled}}`
+  - `1`: 연동 활성화, 기억 주입·로어북·스테이징·저장 모두 동작
+  - `0` 또는 미설정: 완전 차단, 일반 RP 전용 격리 상태이며 프리셋 내장 OOC가 그대로 동작
 - Loci 동료 모드 전역 토글: `{{getglobalvar::toggle_loci_ooc_mode}}`
-  - `0`: 꺼짐, 기억 연동 비활성 상태이며 프리셋 내장 OOC가 그대로 동작
-  - `1`: RP 직접 참가 모드, 활성 Loci 동료가 RP 장면에 직접 등장하고 말미에 `<loci_ooc>` 체험 소감을 남김
-  - `2`: 순수 OOC 모드, 현재 카드의 RP를 잠시 멈추고 활성 Loci 동료와 단둘이 대화
+  - `0`: RP 직접 참가 모드, 활성 Loci 동료가 RP 장면에 직접 등장하고 말미에 `<loci_ooc>` 체험 소감을 남김
+  - `1`: 순수 OOC 모드, 현재 카드의 RP를 잠시 멈추고 활성 Loci 동료와 단둘이 대화
 - Loci 동료 선택 전역 토글: `{{getglobalvar::toggle_loci_companion}}`
   - `0`: Persona Studio 현재 활성 페르소나 실시간 자동 추종
   - `1..N`: 등록된 특정 페르소나 직접 고정
 
 ## Three-Line Opt-In Snippet for Preset Authors
 
-프리셋 내부의 기본 OOC 캐릭터 프롬프트 블록을 아래 CBS 조건문으로 감싸면, 사용자가 Method of Loci 동료 모드를 켰을 때만 프리셋 OOC가 깔끔하게 자리를 양보하고 꺼져 있을 때는 원래대로 동작합니다.
+프리셋 내부의 기본 OOC 캐릭터 프롬프트 블록을 아래 CBS 조건문으로 감싸면, 사용자가 Method of Loci 연동 활성화 스위치를 켰을 때만 프리셋 OOC가 깔끔하게 자리를 양보하고 꺼져 있을 때는 원래대로 동작합니다.
 
 ```text
-{{#when::{{not::{{and::{{moduleenabled::method_of_loci}}::{{not_equal::{{getglobalvar::toggle_loci_ooc_mode}}::0}}}}}}}}
+{{#when::{{not::{{and::{{moduleenabled::method_of_loci}}::{{getglobalvar::toggle_loci_enabled}}}}}}}}
 ... 기존 프리셋 내장 OOC 캐릭터 프롬프트 ...
 {{/when}}
 ```

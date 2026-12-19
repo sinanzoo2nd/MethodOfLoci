@@ -11,11 +11,11 @@
 
 ## Generated Bundle
 
-Persona Studio 또는 CLI에서 `risuai` 애드온 동기화를 실행하면 페르소나별 캐릭터 카드 분리 없이 지정한 `export_dir`에 통합 플러그인, 범용 모듈, 규약 문서만 단일 버전(`RISUAI_BUNDLE_VERSION = 2.3.0`)으로 생성됩니다.
+Persona Studio 또는 CLI에서 `risuai` 애드온 동기화를 실행하면 페르소나별 캐릭터 카드 분리 없이 지정한 `export_dir`에 통합 플러그인, 범용 모듈, 규약 문서만 단일 버전(`RISUAI_BUNDLE_VERSION = 2.4.0`)으로 생성됩니다.
 
-- `method_of_loci_hub.js`: RisuAI Plugin API v3 플러그인 v2.3.0, 로컬 HTTP Hub 실시간 페르소나 프롬프트·기억 동적 주입, 원본 `chat.message` 쿼리 추출, 채팅별 직렬 실행 큐(`runSerializedForChat`), 응답 완료 시 `output` 리스너 및 `afterRequest` 후속 감시 기반 최신 턴 자동 저장, 지연 N-1·오프라인 재접속 최대 3턴 룩백 복구, 예비용 수동 즉시 저장 버튼 전담
-- `method_of_loci.risum`: 포켓리스 및 RisuAI 모듈 메뉴에서 바로 가져올 수 있는 독립 모듈 번들 v2.3.0
-- `method_of_loci.module.charx`: 불변 네임스페이스 `method_of_loci`, 내장 `module.risum`, 커스텀 토글 UI, RP 직접 참가 및 순수 OOC 프레임 규약, `<order>` 우선순위·CSS 토글 기반 표시 정리 정규식을 담은 범용 모듈 아카이브 v2.3.0
+- `method_of_loci_hub.js`: RisuAI Plugin API v3 플러그인 v2.4.0, 마스터 스위치 `loci_enabled` 연동 차단 가드, 로컬 HTTP Hub 실시간 페르소나 프롬프트·기억 동적 주입, 원본 `chat.message` 쿼리 추출, 채팅별 직렬 실행 큐(`runSerializedForChat`), 응답 완료 시 `output` 리스너 및 `afterRequest` 후속 감시 기반 최신 턴 자동 저장, 지연 N-1·오프라인 재접속 최대 3턴 룩백 복구, 예비용 수동 즉시 저장 버튼 전담
+- `method_of_loci.risum`: 포켓리스 및 RisuAI 모듈 메뉴에서 바로 가져올 수 있는 독립 모듈 번들 v2.4.0
+- `method_of_loci.module.charx`: 불변 네임스페이스 `method_of_loci`, 내장 `module.risum`, 커스텀 토글 UI, RP 직접 참가 및 순수 OOC 프레임 규약, `<order>` 우선순위·CSS 토글 기반 표시 정리 정규식을 담은 범용 모듈 아카이브 v2.4.0
 - `PRESET_AUTHOR_CONTRACT.md`: 프리셋 제작자용 3줄 `moduleenabled` 협력 규약 문서
 
 ## Windows Native Node Portable Setup
@@ -25,9 +25,9 @@ Persona Studio 또는 CLI에서 `risuai` 애드온 동기화를 실행하면 페
 - 포켓리스 설정의 플러그인 메뉴에서 `method_of_loci_hub.js`를 가져와 활성화하고 `replacer` 권한 요청 팝업을 허용합니다.
 - 포켓리스 설정의 모듈 메뉴에서 `method_of_loci.risum` 또는 `method_of_loci.module.charx`를 가져와 전역 또는 원하는 채팅에서 활성화합니다.
 - 포켓리스 액션 버튼의 `Loci Hub` 또는 설정의 `Method of Loci 허브 설정`을 열어 주소와 Bearer 토큰을 붙여넣고 `저장 및 연결 테스트`를 실행합니다.
+- 모듈 토글의 `Method of Loci 연동 활성화`가 마스터 ON/OFF 스위치입니다. OFF 또는 미설정 상태에서는 로어북, 기억 주입, 턴 스테이징, 저장, 표정 동기화가 모두 완전 차단됩니다.
 - 모듈 토글의 `Loci 동료 선택` 기본값은 `스튜디오 활성 자동 추종`입니다. Persona Studio에서 활성 페르소나를 바꾸거나 프롬프트를 수정해도 포켓리스 모듈이나 플러그인을 재설치할 필요 없이 다음 턴부터 즉시 반영됩니다.
-- 모듈 토글의 `Loci 동료 모드`에서 `꺼짐`, `RP 직접 참가`, `순수 OOC` 중 원하는 방식을 선택합니다.
-  - `꺼짐`: 일반 RP 전용 격리 상태이며 기억의 궁전에 주입하거나 저장하지 않습니다.
+- 모듈 토글의 `Loci 동료 모드`에서 `RP 직접 참가`, `순수 OOC` 중 원하는 방식을 선택합니다.
   - `RP 직접 참가`: 활성 Loci 동료가 현재 RP 장면 안에 직접 등장해 기존 RP 캐릭터와 함께 상호작용하고, 응답 말미의 `<loci_ooc>` 태그 안쪽 1~2줄 체험 소감만 `[RP 체험]`으로 분리 저장합니다.
   - `순수 OOC`: 현재 카드의 RP 시나리오를 잠시 멈추고 활성 Loci 동료와 단둘이 1:1로 대화하며 기억의 궁전에 100퍼센트 저장합니다.
 - Chromium · Edge 브라우저 환경의 Private Network Access 프리플라이트 요청도 로컬 허브가 검증된 로컬 출처에 한해 자동 허용합니다.
