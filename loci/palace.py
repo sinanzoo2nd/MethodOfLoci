@@ -778,11 +778,56 @@ class MemoryPalace:
         pin_line_max_chars: int = DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS,
         include_map: bool = True,
         include_health_signal: bool = True,
+        exclude_paths: Optional[List[str] | Tuple[str, ...]] = None,
+        floor_digest_mode: bool = False,
+        min_personal_ratio: float = 0.0,
     ) -> Dict[str, Any]:
+        """Builds L0/L1 boot summary. Pure filter inputs preserve Layer 1 isolation (#53)."""
         pid = self.registry.resolve_persona_id(persona)
         p_scope = None if pid == self.registry.shared_scope else f"persona:{pid}"
         scopes = self.registry.allowed_scopes(pid, "default")
         placeholders = ",".join("?" for _ in scopes)
+
+        # Normalize optional blacklist (`wing` or `wing/room`), strictly pure without reading meta.json
+        excl_wings: set[str] = set()
+        excl_paths: set[str] = set()
+        if exclude_paths:
+            for raw_p in exclude_paths:
+                norm_p = str(raw_p or "").strip().lower().replace("\\", "/").strip("/")
+                if not norm_p:
+                    continue
+                if "/" in norm_p:
+                    excl_paths.add(norm_p)
+                else:
+                    excl_wings.add(norm_p)
+
+        def _is_sync_entry(row: Any) -> bool:
+            title_low = str(row["title"] or "").lower()
+            if "[sync]" in title_low:
+                return True
+            try:
+                tags_raw = str(row["tags"] or "")
+            except (IndexError, KeyError):
+                tags_raw = ""
+            return "sync" in {t.strip().lower() for t in tags_raw.split(",") if t.strip()}
+
+        def _should_exclude(row: Any) -> bool:
+            if not excl_wings and not excl_paths:
+                return False
+            if row["scope"] != self.registry.shared_scope:
+                return False
+            wing = str(row["wing"] or "").strip().lower()
+            room = str(row["room"] or "").strip().lower()
+            path_key = f"{wing}/{room}"
+            # Explicit room path blacklist (e.g., `lounge/dev`) hides technical dev logs even with [SYNC]
+            if path_key in excl_paths:
+                return True
+            # Floor bypass: shared pinned, importance>=5 constitutional rules, and non-lounge/dev [SYNC]
+            if int(row["pinned"] or 0) == 1 or int(row["importance"] or 0) >= 5:
+                return False
+            if _is_sync_entry(row):
+                return False
+            return wing in excl_wings
 
         shared_id = self.get_identity(self.registry.shared_scope)
         persona_id = self.get_identity(p_scope) if p_scope else None
@@ -805,9 +850,9 @@ class MemoryPalace:
         )
         private_ids = {int(r["id"]) for r in private_rows}
 
-        highlights = self.storage.conn.execute(
+        highlights_raw = self.storage.conn.execute(
             f"""
-            SELECT id, scope, wing, room, hall, title, importance, pinned
+            SELECT id, scope, wing, room, hall, title, tags, importance, pinned
             FROM drawers
             WHERE scope IN ({placeholders})
               AND status = 'active'
@@ -818,6 +863,7 @@ class MemoryPalace:
             """,
             (*scopes, max_highlights),
         ).fetchall()
+        highlights = [h for h in highlights_raw if not _should_exclude(h)]
 
         density_rows = self.storage.conn.execute(
             f"""
@@ -885,22 +931,41 @@ class MemoryPalace:
         )
         health_line = health_warning if include_health_signal else ""
 
-        recent_lounge = (
+        # Fetch extra rows when room/wing filtering is active so excluded lounge/dev rows never starve lounge/main
+        lounge_fetch_limit = max(0, int(lounge_limit)) * (4 if (excl_wings or excl_paths) else 1)
+        recent_lounge_raw = (
             self.storage.conn.execute(
                 """
-                SELECT id, room, author, title, created_at
+                SELECT id, scope, wing, room, author, title, tags, importance, pinned, created_at
                 FROM drawers
                 WHERE scope = ? AND wing = 'lounge' AND status = 'active'
                 ORDER BY created_at DESC, id DESC
                 LIMIT ?
                 """,
-                (self.registry.shared_scope, lounge_limit),
+                (self.registry.shared_scope, lounge_fetch_limit),
             ).fetchall()
             if lounge_limit > 0
             else []
         )
+        recent_lounge = [
+            m for m in recent_lounge_raw if not _should_exclude(m)
+        ][: max(0, int(lounge_limit))]
 
-        rooms = self.map_palace(persona=pid) if include_map else []
+        rooms_raw = self.map_palace(persona=pid) if include_map else []
+        if excl_wings or excl_paths:
+            rooms = [
+                r
+                for r in rooms_raw
+                if not (
+                    r["scope"] == self.registry.shared_scope
+                    and (
+                        str(r["wing"] or "").lower() in excl_wings
+                        or f"{str(r['wing'] or '').lower()}/{str(r['room'] or '').lower()}" in excl_paths
+                    )
+                )
+            ]
+        else:
+            rooms = rooms_raw
 
         base_lines: List[str] = [f"[LOCI WAKEUP | persona={pid}]"]
         if shared_id and shared_id.get("summary"):
@@ -908,15 +973,21 @@ class MemoryPalace:
         if persona_id and persona_id.get("summary"):
             base_lines.append(f"L0[{pid}]: {persona_id['summary']}")
 
+        def _digest_title(raw_title: Any, max_len: int = 56) -> str:
+            t = str(raw_title or "").strip()
+            if floor_digest_mode and len(t) > max_len:
+                return t[: max_len - 1].rstrip() + "…"
+            return t
+
         # Newest lounge items first so budget trimming never drops the most recent tea-time / chat
         lounge_items = [
-            f"- #{m['id']}[{m['room']}|{m['author']}] {m['title']}"
+            f"- #{m['id']}[{m['room']}|{m['author']}] {_digest_title(m['title'])}"
             for m in recent_lounge
         ]
         safe_pin_line_cap = max(0, int(pin_line_max_chars))
         private_items = [
             _format_l1_entry(
-                f"- #{p['id']}[P{'*' if p['pinned'] else ''}|{p['wing']}/{p['room']}] {p['title']}",
+                f"- #{p['id']}[P{'*' if p['pinned'] else ''}|{p['wing']}/{p['room']}] {_digest_title(p['title'])}",
                 is_pinned=bool(p["pinned"]),
                 pin_line_max_chars=safe_pin_line_cap,
             )
@@ -924,7 +995,7 @@ class MemoryPalace:
         ]
         anchor_items = [
             _format_l1_entry(
-                f"- #{h['id']}[{'S' if h['scope'] == self.registry.shared_scope else 'P'}{'*' if h['pinned'] else ''}|{h['wing']}/{h['room']}] {h['title']}",
+                f"- #{h['id']}[{'S' if h['scope'] == self.registry.shared_scope else 'P'}{'*' if h['pinned'] else ''}|{h['wing']}/{h['room']}] {_digest_title(h['title'], 44)}",
                 is_pinned=bool(h["pinned"]),
                 pin_line_max_chars=safe_pin_line_cap,
             )
@@ -971,8 +1042,12 @@ class MemoryPalace:
                     len(f"L1[private:{pid}]:\n") + sum(len(x) + 1 for x in private_items)
                 ) if has_private else 0
 
-                anchor_floor = int(remaining * 0.28) if has_anchors else 0
-                lp_pool = max(0, remaining - anchor_floor)
+                if min_personal_ratio > 0.0 and (has_lounge or has_private):
+                    personal_floor = int(remaining * max(0.0, min(0.75, float(min_personal_ratio))))
+                    lp_pool = max(personal_floor, int(remaining * 0.65) if has_anchors else remaining)
+                else:
+                    anchor_floor = int(remaining * 0.28) if has_anchors else 0
+                    lp_pool = max(0, remaining - anchor_floor)
 
                 if has_lounge and has_private:
                     lounge_budget = min(lounge_full_len, max(120, lp_pool // 2))

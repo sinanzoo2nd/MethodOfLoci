@@ -96,6 +96,7 @@ from loci.mood import PersonaMoodStore  # noqa: E402
 from loci.registry import (  # noqa: E402
     PersonaStore,
     is_council_tier,
+    max_participants_for_mode,
     normalize_casual_effort_pref,
     normalize_council_mode,
 )
@@ -168,6 +169,12 @@ elif raw_args.get("default_effort") is not None and str(raw_args.get("default_ef
 else:
     casual_effort_pref = normalize_casual_effort_pref(stage_council_prefs.get("casual_effort"), strict=False)
 
+raw_inject_mem = raw_args.get("inject_memory")
+if raw_inject_mem is None:
+    inject_memory_casual = bool(stage_council_prefs.get("inject_memory", False))
+else:
+    inject_memory_casual = bool(raw_inject_mem)
+
 mood_store = PersonaMoodStore(data_dir / "persona_mood.json", personas_dir=personas_dir)
 council_store = CouncilStateStore(data_dir / "council_state.json")
 
@@ -179,6 +186,7 @@ participants = resolve_council_participants(
     specialties_override=raw_args.get("specialties"),
     default_model=raw_args.get("default_model"),
     default_effort=raw_args.get("default_effort"),
+    max_participants=max_participants_for_mode(mode),
 )
 chair_id = resolve_chair_id(participants, store, requested_chair=raw_args.get("chair"))
 chair_member = next(p for p in participants if p["id"] == chair_id)
@@ -240,6 +248,9 @@ if is_casual and use_runner:
         save_state=save_state,
         mood_ttl=mood_ttl,
         turn_timeout=casual_timeout,
+        inject_memory=inject_memory_casual,
+        memory_db_path=data_dir / "palace.db",
+        memory_personas_dir=personas_dir,
         cwd=Path.cwd(),
         agy_bin=raw_args.get("agy_bin"),
         preferred_runner=preferred_runner,

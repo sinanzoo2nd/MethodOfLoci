@@ -47,6 +47,9 @@ from loci import (
     DEFAULT_LOCAL_HUB_PORT,
     DEFAULT_PERSONAS_DIR,
     LocalHubConfigStore,
+    MAX_CASUAL_MAX_SPEAKERS,
+    MAX_CASUAL_PARTICIPANTS,
+    MAX_COUNCIL_PARTICIPANTS,
     NullStageHostProvider,
     PersonaMoodStore,
     PersonaStore,
@@ -56,6 +59,7 @@ from loci import (
     StageHostProvider,
     derive_session_cookie,
     mask_hub_token,
+    max_participants_for_mode,
     resolve_addon_stage_host,
     slugify_persona_id,
 )
@@ -756,6 +760,10 @@ class SidecarState:
             "council": {
                 "prefs": council_prefs,
                 "live": council_live,
+                "max_participants": max_participants_for_mode(council_prefs.get("mode")),
+                "max_council_participants": MAX_COUNCIL_PARTICIPANTS,
+                "max_casual_participants": MAX_CASUAL_PARTICIPANTS,
+                "max_casual_speakers": MAX_CASUAL_MAX_SPEAKERS,
             },
             "telemetry": telemetry,
             "quota": quota,
@@ -821,6 +829,7 @@ class SidecarState:
         rounds: Optional[int] = None,
         casual_effort: Optional[str] = None,
         casual_max_speakers: Optional[int] = None,
+        inject_memory: Optional[bool] = None,
     ) -> Dict[str, Any]:
         with self._switch_lock:
             prefs = self.store.set_council_prefs(
@@ -830,8 +839,13 @@ class SidecarState:
                 rounds=rounds,
                 casual_effort=casual_effort,
                 casual_max_speakers=casual_max_speakers,
+                inject_memory=inject_memory,
             )
-            return {"ok": True, "prefs": prefs}
+            return {
+                "ok": True,
+                "prefs": prefs,
+                "max_participants": max_participants_for_mode(prefs.get("mode")),
+            }
 
 
 def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
@@ -1455,6 +1469,12 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                             parsed_max_sp = int(raw_max_sp)
                         except (TypeError, ValueError) as exc:
                             raise ValueError("casual_max_speakers must be an integer between 1 and 4") from exc
+                    raw_inject_mem = body.get("inject_memory") if "inject_memory" in body else None
+                    parsed_inject_mem: Optional[bool] = None
+                    if raw_inject_mem is not None:
+                        if not isinstance(raw_inject_mem, bool):
+                            raise ValueError("inject_memory must be a boolean")
+                        parsed_inject_mem = raw_inject_mem
                     res = state.update_council_prefs(
                         enabled=raw_enabled,
                         mode=parsed_mode,
@@ -1462,6 +1482,7 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                         rounds=parsed_rounds,
                         casual_effort=parsed_casual_effort,
                         casual_max_speakers=parsed_max_sp,
+                        inject_memory=parsed_inject_mem,
                     )
                     self._send_json(res, status=200)
                 except ValueError as exc:

@@ -800,6 +800,12 @@ dialog::backdrop {
   display: none;
 }
 
+.council-quad-btn:not(.hidden) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
 .council-speech-bar {
   display: flex;
   align-items: center;
@@ -851,12 +857,10 @@ dialog::backdrop {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
   padding: 6px 8px 8px;
-  min-block-size: 78px;
-  max-block-size: 84px;
+  min-block-size: 72px;
   border-top: 1px solid var(--volt-border);
   background: #121314;
   touch-action: pan-y;
-  overflow: clip;
 }
 
 .council-dock[data-count="1"] {
@@ -865,6 +869,26 @@ dialog::backdrop {
 
 .council-dock[data-count="2"] {
   grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.council-dock[data-count="4"] {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+@container panel (inline-size < 600px) {
+  .council-dock[data-count="4"] {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 4px;
+    padding: 4px 6px 6px;
+    min-block-size: 0;
+  }
+  .council-dock[data-count="4"] .dock-slot {
+    min-block-size: 56px;
+    padding: 4px 6px;
+  }
+  .stage-viewport {
+    min-block-size: 200px;
+  }
 }
 
 .dock-slot {
@@ -1471,9 +1495,29 @@ input[type="checkbox"][switch].council-switch.is-switch-fallback:checked::before
   grid-template-columns: repeat(2, minmax(0, 1fr));
   grid-template-rows: repeat(2, minmax(0, 1fr));
   gap: 6px;
-  padding: 36px 8px 32px;
+  padding: 8px 6px 28px;
   background: #101211;
   z-index: 3;
+}
+
+/* Balanced 2 + 3 layout for 5-member full-family tea-time grid */
+.council-quad-grid[data-count="5"] {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-rows: repeat(2, minmax(0, 1fr));
+}
+
+.council-quad-grid[data-count="5"] > .quad-cell:nth-child(-n + 2) {
+  grid-column: span 3;
+}
+
+.council-quad-grid[data-count="5"] > .quad-cell:nth-child(n + 3) {
+  grid-column: span 2;
+}
+
+@container panel (inline-size >= 600px) {
+  .council-quad-grid {
+    padding: 36px 8px 32px;
+  }
 }
 
 .quad-cell {
@@ -2200,11 +2244,6 @@ dialog::backdrop {
   }
 
   @container panel (inline-size >= 600px) {
-    .council-quad-btn:not(.hidden) {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-    }
     .stage-viewport.is-quad {
       aspect-ratio: 1.12;
       max-height: min(76vh, 640px);

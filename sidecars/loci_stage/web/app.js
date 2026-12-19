@@ -14,7 +14,22 @@
   const CASUAL_MIN_HOLD_MS = 1400;
   const CASUAL_MAX_HOLD_MS = 6500;
   const WIDE_PANEL_MIN_PX = 600;
-  const MAX_COUNCIL_PARTICIPANTS = 4;
+  const LEGACY_MAX_PARTICIPANTS_FALLBACK = 4;
+
+  function getCouncilCaps(snap, modeOverride) {
+    const councilObj = (snap && snap.council) || {};
+    const prefs = councilObj.prefs || {};
+    const mode = String(modeOverride || prefs.mode || "council") === "casual" ? "casual" : "council";
+    const maxCouncil = Number(councilObj.max_council_participants || LEGACY_MAX_PARTICIPANTS_FALLBACK) || LEGACY_MAX_PARTICIPANTS_FALLBACK;
+    const maxCasual = Number(councilObj.max_casual_participants || maxCouncil) || maxCouncil;
+    const maxSpeakers = Number(councilObj.max_casual_speakers || LEGACY_MAX_PARTICIPANTS_FALLBACK) || LEGACY_MAX_PARTICIPANTS_FALLBACK;
+    const explicitModeCap = mode === "casual" ? maxCasual : maxCouncil;
+    const maxParticipants =
+      modeOverride
+        ? explicitModeCap
+        : (Number(councilObj.max_participants || explicitModeCap) || explicitModeCap);
+    return { maxParticipants, maxCouncil, maxCasual, maxSpeakers };
+  }
 
   const $ = (id) => document.getElementById(id);
 
@@ -615,13 +630,15 @@
 
   function buildCouncilRoster(snap) {
     const { prefs, live } = getCouncilInfo(snap);
+    const liveMode = String(live.mode || prefs.mode || "council");
+    const { maxParticipants: liveCap } = getCouncilCaps(snap, live.active ? liveMode : prefs.mode);
     const allRows = Array.isArray(snap && snap.personas) ? snap.personas : [];
     const byId = new Map(allRows.map((p) => [p.id, p]));
     const liveParts = Array.isArray(live.participants) ? live.participants : [];
     const liveById = new Map(liveParts.map((p) => [p.id, p]));
 
     if (live.active && liveParts.length > 0) {
-      return liveParts.slice(0, MAX_COUNCIL_PARTICIPANTS).map((lp) => {
+      return liveParts.slice(0, liveCap).map((lp) => {
         const base = byId.get(lp.id) || {};
         return {
           id: lp.id,
@@ -652,14 +669,14 @@
 
     const activeId = String((snap && snap.active_persona && snap.active_persona.id) || "");
     let defaultIds = allRows.map((p) => p.id);
-    if (defaultIds.length > MAX_COUNCIL_PARTICIPANTS && activeId && defaultIds.includes(activeId)) {
+    if (defaultIds.length > liveCap && activeId && defaultIds.includes(activeId)) {
       defaultIds = [activeId, ...defaultIds.filter((id) => id !== activeId)];
     }
     const selectedIds = (
       Array.isArray(prefs.personas) && prefs.personas.length
         ? prefs.personas.filter((pid) => byId.has(pid))
         : defaultIds
-    ).slice(0, MAX_COUNCIL_PARTICIPANTS);
+    ).slice(0, liveCap);
 
     return selectedIds.map((pid) => {
       const base = byId.get(pid) || { id: pid };
@@ -813,18 +830,19 @@
     const casualEffort = ["auto", "low", "medium", "high"].includes(String(prefs.casual_effort || "auto"))
       ? String(prefs.casual_effort || "auto")
       : "auto";
-    const casualMaxSpeakers = Math.max(1, Math.min(MAX_COUNCIL_PARTICIPANTS, Number(prefs.casual_max_speakers || 3)));
+    const { maxParticipants: maxCap, maxSpeakers } = getCouncilCaps(snap, mode);
+    const casualMaxSpeakers = Math.max(1, Math.min(maxSpeakers, Number(prefs.casual_max_speakers || 3)));
     const effortLabels = { auto: "자동", low: "낮음", medium: "보통", high: "높음" };
     const allIds = personas.map((p) => p.id);
     const activeId = String((snap && snap.active_persona && snap.active_persona.id) || "");
     let defaultIds = allIds;
-    if (defaultIds.length > MAX_COUNCIL_PARTICIPANTS && activeId && defaultIds.includes(activeId)) {
+    if (defaultIds.length > maxCap && activeId && defaultIds.includes(activeId)) {
       defaultIds = [activeId, ...defaultIds.filter((id) => id !== activeId)];
     }
     const explicitIds = Array.isArray(prefs.personas)
-      ? prefs.personas.filter((id) => allIds.includes(id)).slice(0, MAX_COUNCIL_PARTICIPANTS)
+      ? prefs.personas.filter((id) => allIds.includes(id)).slice(0, maxCap)
       : [];
-    const effectiveSet = new Set(explicitIds.length ? explicitIds : defaultIds.slice(0, MAX_COUNCIL_PARTICIPANTS));
+    const effectiveSet = new Set(explicitIds.length ? explicitIds : defaultIds.slice(0, maxCap));
 
     els.councilCard.classList.toggle("is-enabled", enabled || live.active);
     els.councilCard.classList.toggle("is-casual", live.active ? liveIsCasual : isCasual);
@@ -848,10 +866,10 @@
         }
       } else if (enabled) {
         if (isCasual) {
-          els.councilStatusPill.textContent = `티타임 · ${effectiveSet.size}/${MAX_COUNCIL_PARTICIPANTS}명 · ${rounds}R`;
+          els.councilStatusPill.textContent = `티타임 · ${effectiveSet.size}/${maxCap}명 · ${rounds}R`;
           els.councilStatusPill.className = "council-status-pill is-tea";
         } else {
-          els.councilStatusPill.textContent = `ON · ${effectiveSet.size}/${MAX_COUNCIL_PARTICIPANTS}명 · ${rounds}R`;
+          els.councilStatusPill.textContent = `ON · ${effectiveSet.size}/${maxCap}명 · ${rounds}R`;
           els.councilStatusPill.className = "council-status-pill is-on";
         }
       } else {
@@ -896,19 +914,19 @@
           const next = new Set(effectiveSet);
           if (next.has(p.id)) {
             if (next.size <= 1) {
-              showToast("최소 1명 이상 선택되어야 합니다 (최대 4명)");
+              showToast(`최소 1명 이상 선택되어야 합니다 (최대 ${maxCap}명)`);
               return;
             }
             next.delete(p.id);
           } else {
-            if (next.size >= MAX_COUNCIL_PARTICIPANTS) {
-              showToast(`최대 참여 인원은 ${MAX_COUNCIL_PARTICIPANTS}명입니다`);
+            if (next.size >= maxCap) {
+              showToast(`최대 참여 인원은 ${maxCap}명입니다`);
               return;
             }
             next.add(p.id);
           }
-          const ordered = allIds.filter((id) => next.has(id)).slice(0, MAX_COUNCIL_PARTICIPANTS);
-          const payloadIds = allIds.length <= MAX_COUNCIL_PARTICIPANTS && ordered.length === allIds.length ? [] : ordered;
+          const ordered = allIds.filter((id) => next.has(id)).slice(0, maxCap);
+          const payloadIds = allIds.length <= maxCap && ordered.length === allIds.length ? [] : ordered;
           saveCouncilPrefs({ personas: payloadIds });
         });
         els.councilMemberPills.append(btn);
@@ -1020,7 +1038,8 @@
 
   function renderCouncilDock(roster, spotlightId, snap) {
     if (!els.councilDock) return;
-    const dockMembers = roster.filter((m) => m.id !== spotlightId).slice(0, 3);
+    const { maxParticipants: maxCap } = getCouncilCaps(snap);
+    const dockMembers = roster.filter((m) => m.id !== spotlightId).slice(0, Math.max(4, maxCap - 1));
     if (!dockMembers.length) {
       els.councilDock.classList.add("hidden");
       els.councilDock.textContent = "";
@@ -1097,7 +1116,9 @@
 
   async function syncQuadView(roster, snap) {
     if (!els.councilQuadGrid) return;
-    const members = roster.slice(0, 4);
+    const { maxParticipants: maxCap } = getCouncilCaps(snap);
+    const members = roster.slice(0, Math.max(4, maxCap));
+    els.councilQuadGrid.dataset.count = String(members.length);
     const sig = members.map((m) => `${m.id}:${(m.visuals && m.visuals.puppet && m.visuals.puppet.mtime_ns) || 0}`).join("|");
 
     releaseLive2DEngine();
@@ -1255,22 +1276,25 @@
     const roster = buildCouncilRoster(snap);
     if (els.btnCouncilQuad) {
       const canQuad = roster.length >= 2;
+      const gridLabel = roster.length >= 5 ? `${roster.length}인` : "2x2";
+      els.btnCouncilQuad.textContent = gridLabel;
       els.btnCouncilQuad.classList.toggle("hidden", !canQuad);
-      els.btnCouncilQuad.setAttribute("aria-pressed", state.quadMode && state.isWidePanel ? "true" : "false");
+      els.btnCouncilQuad.setAttribute("aria-pressed", state.quadMode ? "true" : "false");
     }
 
-    if (state.quadMode && state.isWidePanel && roster.length >= 2) {
+    if (state.quadMode && roster.length >= 2) {
       if (els.btnCouncilUnpin) els.btnCouncilUnpin.classList.add("hidden");
       if (els.councilDock) els.councilDock.classList.add("hidden");
       if (els.councilSpeechBar) {
+        const viewTag = roster.length >= 5 ? `${roster.length}인` : "2x2";
         const summaryText =
           live.consensus_summary ||
           live.topic ||
           (isCasual
-            ? "와이드 2x2 티타임 뷰 (셀 클릭 시 스포트라이트 확대)"
-            : "와이드 2x2 멀티 라운지 (셀 클릭 시 스포트라이트 확대)");
+            ? `${viewTag} 티타임 뷰 (셀 클릭 시 스포트라이트 확대)`
+            : `${viewTag} 멀티 라운지 (셀 클릭 시 스포트라이트 확대)`);
         els.councilSpeechBar.classList.remove("hidden");
-        els.councilSpeechSpeaker.textContent = live.active ? (isCasual ? "TEA 2x2" : "LIVE 2x2") : "STAGE 2x2";
+        els.councilSpeechSpeaker.textContent = live.active ? (isCasual ? `TEA ${viewTag}` : `LIVE ${viewTag}`) : `STAGE ${viewTag}`;
         els.councilSpeechText.textContent = summaryText;
         if (els.councilSpeechMore) {
           els.councilSpeechMore.textContent = isCasual ? "기록 ↗" : "전문 ↗";
@@ -2144,19 +2168,11 @@
     }
   }
 
-  // Observe panel width for optional >=600px 2x2 lightweight puppet lounge
+  // Observe panel width for responsive layout styling (never force-disable user's grid toggle)
   if (els.panelRoot && typeof ResizeObserver === "function") {
     const panelRo = new ResizeObserver((entries) => {
       const w = entries[0] ? entries[0].contentRect.width : els.panelRoot.clientWidth;
-      const nextWide = w >= WIDE_PANEL_MIN_PX;
-      if (nextWide !== state.isWidePanel) {
-        state.isWidePanel = nextWide;
-        if (!nextWide && state.quadMode) {
-          state.quadMode = false;
-          destroyQuadEngines();
-          if (state.snap) syncStageAndCouncil(state.snap);
-        }
-      }
+      state.isWidePanel = w >= WIDE_PANEL_MIN_PX;
     });
     panelRo.observe(els.panelRoot);
     state.isWidePanel = els.panelRoot.clientWidth >= WIDE_PANEL_MIN_PX;

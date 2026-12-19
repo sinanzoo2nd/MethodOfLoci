@@ -53,9 +53,30 @@
     }
   }
 
-  // Bounded 4-persona shared LRU pool so spotlight swaps avoid redundant decode & VRAM churn
+  // Bounded 5-persona / 128MB shared LRU pool so 5-member tea-time swaps avoid thrashing & VRAM bloat
   const PUPPET_ASSET_POOL = new Map();
-  const MAX_PUPPET_POOL_SIZE = 4;
+  const MAX_PUPPET_POOL_SIZE = 5;
+  const MAX_PUPPET_POOL_BYTES = 128 * 1024 * 1024;
+
+  function _estimateImagesBytes(imagesMap) {
+    let total = 0;
+    if (!imagesMap) return 0;
+    for (const img of imagesMap.values()) {
+      if (!img) continue;
+      const w = Number(img.width || img.naturalWidth || 0);
+      const h = Number(img.height || img.naturalHeight || 0);
+      total += w > 0 && h > 0 ? w * h * 4 : 0;
+    }
+    return total;
+  }
+
+  function _poolTotalBytes() {
+    let total = 0;
+    for (const entry of PUPPET_ASSET_POOL.values()) {
+      total += Number(entry.bytes || 0);
+    }
+    return total;
+  }
 
   function _closeImagesMap(imagesMap) {
     if (!imagesMap) return;
@@ -70,11 +91,16 @@
   }
 
   function _evictPuppetPoolIfNeeded(keepKey = "") {
-    if (PUPPET_ASSET_POOL.size <= MAX_PUPPET_POOL_SIZE) return;
+    if (PUPPET_ASSET_POOL.size <= MAX_PUPPET_POOL_SIZE && _poolTotalBytes() <= MAX_PUPPET_POOL_BYTES) {
+      return;
+    }
     const candidates = Array.from(PUPPET_ASSET_POOL.entries())
       .filter(([k, entry]) => k !== keepKey && (entry.refCount || 0) <= 0)
       .sort((a, b) => (a[1].lastUsed || 0) - (b[1].lastUsed || 0));
-    while (PUPPET_ASSET_POOL.size > MAX_PUPPET_POOL_SIZE && candidates.length) {
+    while (
+      (PUPPET_ASSET_POOL.size > MAX_PUPPET_POOL_SIZE || _poolTotalBytes() > MAX_PUPPET_POOL_BYTES) &&
+      candidates.length
+    ) {
       const [evictKey, evictEntry] = candidates.shift();
       PUPPET_ASSET_POOL.delete(evictKey);
       _closeImagesMap(evictEntry.images);
@@ -913,7 +939,13 @@
         imagesMap = new Map(loaded);
         if (this._destroyed || loadSeq !== this._loadSeq) {
           if (!PUPPET_ASSET_POOL.has(poolKey)) {
-            PUPPET_ASSET_POOL.set(poolKey, { manifest, images: imagesMap, lastUsed: performance.now(), refCount: 0 });
+            PUPPET_ASSET_POOL.set(poolKey, {
+              manifest,
+              images: imagesMap,
+              bytes: _estimateImagesBytes(imagesMap),
+              lastUsed: performance.now(),
+              refCount: 0,
+            });
             _evictPuppetPoolIfNeeded(poolKey);
           } else {
             _closeImagesMap(imagesMap);
@@ -927,7 +959,13 @@
           imagesMap = raceWinner.images;
           raceWinner.lastUsed = performance.now();
         } else {
-          PUPPET_ASSET_POOL.set(poolKey, { manifest, images: imagesMap, lastUsed: performance.now(), refCount: 0 });
+          PUPPET_ASSET_POOL.set(poolKey, {
+            manifest,
+            images: imagesMap,
+            bytes: _estimateImagesBytes(imagesMap),
+            lastUsed: performance.now(),
+            refCount: 0,
+          });
         }
       }
 

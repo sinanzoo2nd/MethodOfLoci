@@ -44,13 +44,42 @@ DEFAULT_COUNCIL_ROUNDS = 3
 MIN_COUNCIL_ROUNDS = 1
 MAX_COUNCIL_ROUNDS = 3
 MAX_COUNCIL_PARTICIPANTS = 4
+MAX_CASUAL_PARTICIPANTS = 5
 VALID_CASUAL_EFFORTS: Tuple[str, ...] = ("auto", "low", "medium", "high")
 DEFAULT_CASUAL_EFFORT_PREF = "auto"
 DEFAULT_CASUAL_MAX_SPEAKERS_PREF = 3
 MIN_CASUAL_MAX_SPEAKERS = 1
-MAX_CASUAL_MAX_SPEAKERS = MAX_COUNCIL_PARTICIPANTS
+MAX_CASUAL_MAX_SPEAKERS = 4
+DEFAULT_CASUAL_INJECT_MEMORY = False
 EXACT_MODEL_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9.]+)+$")
 MODEL_EFFORT_SUFFIXES: Tuple[str, ...] = ("xhigh", "high", "medium", "low", "max", "none")
+
+
+def max_participants_for_mode(mode: Optional[str]) -> int:
+    """Returns participant cap per mode (`casual`=5, `council`=4)."""
+    return MAX_CASUAL_PARTICIPANTS if str(mode or "").strip().lower() == "casual" else MAX_COUNCIL_PARTICIPANTS
+
+
+def normalize_wakeup_exclude(raw: Any) -> List[str]:
+    """Normalizes optional `wing` or `wing/room` blacklist paths from persona `meta.json`."""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    cleaned: List[str] = []
+    seen = set()
+    for item in raw:
+        val = str(item or "").strip().lower().replace("\\", "/").strip("/")
+        if not val or ".." in val or val.startswith("."):
+            continue
+        parts = [p.strip() for p in val.split("/") if p.strip()]
+        if not parts or len(parts) > 2:
+            continue
+        canon = "/".join(parts)
+        if canon not in seen:
+            seen.add(canon)
+            cleaned.append(canon)
+            if len(cleaned) >= 32:
+                break
+    return cleaned
 
 
 def is_council_tier(model: Optional[str]) -> bool:
@@ -157,6 +186,8 @@ def normalize_council_prefs(
             casual_max_speakers = DEFAULT_CASUAL_MAX_SPEAKERS_PREF
     casual_max_speakers = max(MIN_CASUAL_MAX_SPEAKERS, min(MAX_CASUAL_MAX_SPEAKERS, casual_max_speakers))
 
+    mode_cap = max_participants_for_mode(mode)
+    inject_memory = bool(src.get("inject_memory", DEFAULT_CASUAL_INJECT_MEMORY))
     raw_personas = src.get("personas")
     cleaned: List[str] = []
     if isinstance(raw_personas, (list, tuple)):
@@ -170,7 +201,7 @@ def normalize_council_prefs(
                 continue
             seen.add(pid)
             cleaned.append(pid)
-            if len(cleaned) >= MAX_COUNCIL_PARTICIPANTS:
+            if len(cleaned) >= mode_cap:
                 break
 
     out: Dict[str, Any] = {
@@ -180,6 +211,7 @@ def normalize_council_prefs(
         "rounds": rounds,
         "casual_effort": casual_effort,
         "casual_max_speakers": casual_max_speakers,
+        "inject_memory": inject_memory,
     }
     if isinstance(src.get("updated_at"), (int, float)) and float(src["updated_at"]) > 0:
         out["updated_at"] = round(float(src["updated_at"]), 3)
@@ -600,6 +632,7 @@ class PersonaStore:
         rounds: Optional[int] = None,
         casual_effort: Optional[str] = None,
         casual_max_speakers: Optional[int] = None,
+        inject_memory: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Updates and persists Stage council remote preferences in `personas/config.json`."""
         self.ensure_initialized()
@@ -611,6 +644,7 @@ class PersonaStore:
             next_raw["enabled"] = bool(enabled)
         if mode is not None:
             next_raw["mode"] = normalize_council_mode(mode, strict=True)
+        mode_cap = max_participants_for_mode(next_raw.get("mode"))
         if personas is not None:
             dedup_valid: List[str] = []
             seen_ids = set()
@@ -621,8 +655,10 @@ class PersonaStore:
                     continue
                 seen_ids.add(pid)
                 dedup_valid.append(pid)
-            if len(dedup_valid) > MAX_COUNCIL_PARTICIPANTS:
-                raise ValueError(f"Persona Council allows at most {MAX_COUNCIL_PARTICIPANTS} participants.")
+            if len(dedup_valid) > mode_cap:
+                raise ValueError(
+                    f"Persona {next_raw.get('mode')} mode allows at most {mode_cap} participants."
+                )
             next_raw["personas"] = dedup_valid
         if rounds is not None:
             next_raw["rounds"] = rounds
@@ -644,6 +680,8 @@ class PersonaStore:
                     f"casual_max_speakers must be between {MIN_CASUAL_MAX_SPEAKERS} and {MAX_CASUAL_MAX_SPEAKERS}."
                 )
             next_raw["casual_max_speakers"] = sp_val
+        if inject_memory is not None:
+            next_raw["inject_memory"] = bool(inject_memory)
         next_raw["updated_at"] = round(time.time(), 3)
         normalized = normalize_council_prefs(next_raw, valid_ids=valid_ids)
         cfg["council"] = normalized
@@ -711,6 +749,7 @@ class PersonaStore:
             "visuals": visuals_meta,
             "relations": relations_meta,
             "style_lint": style_lint_meta,
+            "wakeup_exclude": normalize_wakeup_exclude(meta.get("wakeup_exclude")),
             "prompt": prompt,
             "addons": addons_prompts,
             "avatar_path": str(avatar_path) if avatar_path else "",
@@ -867,6 +906,7 @@ class PersonaStore:
         addons: Optional[Dict[str, str]] = None,
         relations: Optional[Dict[str, Any]] = None,
         style_lint: Optional[Dict[str, Any]] = None,
+        wakeup_exclude: Optional[List[str]] = None,
     ) -> Dict[str, Any]:
         self.ensure_initialized()
         pid = slugify_persona_id(persona_id)
@@ -926,6 +966,9 @@ class PersonaStore:
         merged_style_lint: Dict[str, Any] = dict(
             style_lint if style_lint is not None else ((existing or {}).get("style_lint") or {})
         )
+        merged_wakeup_exclude: List[str] = normalize_wakeup_exclude(
+            wakeup_exclude if wakeup_exclude is not None else (existing or {}).get("wakeup_exclude")
+        )
         clean_specialty = (
             str(specialty).strip()
             if specialty is not None
@@ -959,6 +1002,8 @@ class PersonaStore:
             meta["relations"] = merged_relations
         if merged_style_lint:
             meta["style_lint"] = merged_style_lint
+        if merged_wakeup_exclude:
+            meta["wakeup_exclude"] = merged_wakeup_exclude
         _atomic_write_json(pdir / "meta.json", meta)
         _atomic_write_text(pdir / "prompt.md", str(prompt or "").rstrip() + ("\n" if str(prompt or "").strip() else ""))
 
