@@ -819,6 +819,8 @@ class SidecarState:
         mode: Optional[str] = None,
         personas: Optional[Sequence[str]] = None,
         rounds: Optional[int] = None,
+        casual_effort: Optional[str] = None,
+        casual_max_speakers: Optional[int] = None,
     ) -> Dict[str, Any]:
         with self._switch_lock:
             prefs = self.store.set_council_prefs(
@@ -826,6 +828,8 @@ class SidecarState:
                 mode=mode,
                 personas=list(personas) if personas is not None else None,
                 rounds=rounds,
+                casual_effort=casual_effort,
+                casual_max_speakers=casual_max_speakers,
             )
             return {"ok": True, "prefs": prefs}
 
@@ -1436,11 +1440,28 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                             parsed_rounds = int(raw_rounds)
                         except (TypeError, ValueError) as exc:
                             raise ValueError("rounds must be an integer between 1 and 3") from exc
+                    raw_casual_effort = body.get("casual_effort") if "casual_effort" in body else None
+                    parsed_casual_effort: Optional[str] = None
+                    if raw_casual_effort is not None:
+                        if not isinstance(raw_casual_effort, str) or not raw_casual_effort.strip():
+                            raise ValueError("casual_effort must be one of 'auto', 'low', 'medium', 'high'")
+                        parsed_casual_effort = raw_casual_effort.strip()
+                    raw_max_sp = body.get("casual_max_speakers") if "casual_max_speakers" in body else None
+                    parsed_max_sp: Optional[int] = None
+                    if raw_max_sp is not None:
+                        if isinstance(raw_max_sp, bool):
+                            raise ValueError("casual_max_speakers must be an integer between 1 and 4")
+                        try:
+                            parsed_max_sp = int(raw_max_sp)
+                        except (TypeError, ValueError) as exc:
+                            raise ValueError("casual_max_speakers must be an integer between 1 and 4") from exc
                     res = state.update_council_prefs(
                         enabled=raw_enabled,
                         mode=parsed_mode,
                         personas=parsed_personas,
                         rounds=parsed_rounds,
+                        casual_effort=parsed_casual_effort,
+                        casual_max_speakers=parsed_max_sp,
                     )
                     self._send_json(res, status=200)
                 except ValueError as exc:

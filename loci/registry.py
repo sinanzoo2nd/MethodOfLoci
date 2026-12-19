@@ -44,6 +44,11 @@ DEFAULT_COUNCIL_ROUNDS = 3
 MIN_COUNCIL_ROUNDS = 1
 MAX_COUNCIL_ROUNDS = 3
 MAX_COUNCIL_PARTICIPANTS = 4
+VALID_CASUAL_EFFORTS: Tuple[str, ...] = ("auto", "low", "medium", "high")
+DEFAULT_CASUAL_EFFORT_PREF = "auto"
+DEFAULT_CASUAL_MAX_SPEAKERS_PREF = 3
+MIN_CASUAL_MAX_SPEAKERS = 1
+MAX_CASUAL_MAX_SPEAKERS = MAX_COUNCIL_PARTICIPANTS
 EXACT_MODEL_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9.]+)+$")
 MODEL_EFFORT_SUFFIXES: Tuple[str, ...] = ("xhigh", "high", "medium", "low", "max", "none")
 
@@ -112,6 +117,20 @@ def normalize_council_mode(raw: Optional[str], *, strict: bool = False) -> str:
     )
 
 
+def normalize_casual_effort_pref(raw: Optional[str], *, strict: bool = False) -> str:
+    """Normalizes Stage casual-mode reasoning effort preference (`auto`|`low`|`medium`|`high`)."""
+    val = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if not val or val == "default":
+        return DEFAULT_CASUAL_EFFORT_PREF
+    if val in VALID_CASUAL_EFFORTS:
+        return val
+    if strict:
+        raise ValueError(
+            f"Unsupported casual_effort '{raw}'. Valid values: {', '.join(VALID_CASUAL_EFFORTS)}"
+        )
+    return DEFAULT_CASUAL_EFFORT_PREF
+
+
 def normalize_council_prefs(
     raw: Any,
     *,
@@ -126,6 +145,17 @@ def normalize_council_prefs(
     except (TypeError, ValueError):
         rounds = DEFAULT_COUNCIL_ROUNDS
     rounds = max(MIN_COUNCIL_ROUNDS, min(MAX_COUNCIL_ROUNDS, rounds))
+
+    casual_effort = normalize_casual_effort_pref(src.get("casual_effort"), strict=False)
+    raw_max_sp = src.get("casual_max_speakers", DEFAULT_CASUAL_MAX_SPEAKERS_PREF)
+    if isinstance(raw_max_sp, bool):
+        casual_max_speakers = DEFAULT_CASUAL_MAX_SPEAKERS_PREF
+    else:
+        try:
+            casual_max_speakers = int(raw_max_sp)
+        except (TypeError, ValueError):
+            casual_max_speakers = DEFAULT_CASUAL_MAX_SPEAKERS_PREF
+    casual_max_speakers = max(MIN_CASUAL_MAX_SPEAKERS, min(MAX_CASUAL_MAX_SPEAKERS, casual_max_speakers))
 
     raw_personas = src.get("personas")
     cleaned: List[str] = []
@@ -148,6 +178,8 @@ def normalize_council_prefs(
         "mode": mode,
         "personas": cleaned,
         "rounds": rounds,
+        "casual_effort": casual_effort,
+        "casual_max_speakers": casual_max_speakers,
     }
     if isinstance(src.get("updated_at"), (int, float)) and float(src["updated_at"]) > 0:
         out["updated_at"] = round(float(src["updated_at"]), 3)
@@ -566,6 +598,8 @@ class PersonaStore:
         mode: Optional[str] = None,
         personas: Optional[List[str]] = None,
         rounds: Optional[int] = None,
+        casual_effort: Optional[str] = None,
+        casual_max_speakers: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Updates and persists Stage council remote preferences in `personas/config.json`."""
         self.ensure_initialized()
@@ -592,6 +626,24 @@ class PersonaStore:
             next_raw["personas"] = dedup_valid
         if rounds is not None:
             next_raw["rounds"] = rounds
+        if casual_effort is not None:
+            next_raw["casual_effort"] = normalize_casual_effort_pref(casual_effort, strict=True)
+        if casual_max_speakers is not None:
+            if isinstance(casual_max_speakers, bool):
+                raise ValueError(
+                    f"casual_max_speakers must be an integer between {MIN_CASUAL_MAX_SPEAKERS} and {MAX_CASUAL_MAX_SPEAKERS}."
+                )
+            try:
+                sp_val = int(casual_max_speakers)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"casual_max_speakers must be an integer between {MIN_CASUAL_MAX_SPEAKERS} and {MAX_CASUAL_MAX_SPEAKERS}."
+                ) from exc
+            if sp_val < MIN_CASUAL_MAX_SPEAKERS or sp_val > MAX_CASUAL_MAX_SPEAKERS:
+                raise ValueError(
+                    f"casual_max_speakers must be between {MIN_CASUAL_MAX_SPEAKERS} and {MAX_CASUAL_MAX_SPEAKERS}."
+                )
+            next_raw["casual_max_speakers"] = sp_val
         next_raw["updated_at"] = round(time.time(), 3)
         normalized = normalize_council_prefs(next_raw, valid_ids=valid_ids)
         cfg["council"] = normalized

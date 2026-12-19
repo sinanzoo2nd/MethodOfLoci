@@ -426,11 +426,25 @@ def _build_council_mode_message(
         args_obj["personas"] = selected_ids
 
     if is_casual:
+        raw_casual_eff = str(council_cfg.get("casual_effort") or "auto").strip().lower()
+        casual_effort = raw_casual_eff if raw_casual_eff in ("auto", "low", "medium", "high") else "auto"
+        raw_max_sp = council_cfg.get("casual_max_speakers", 3)
+        if isinstance(raw_max_sp, bool):
+            casual_max_speakers = 3
+        else:
+            try:
+                casual_max_speakers = int(raw_max_sp)
+            except (TypeError, ValueError):
+                casual_max_speakers = 3
+        casual_max_speakers = max(1, min(4, casual_max_speakers))
+        args_obj["max_speakers"] = casual_max_speakers
+        if casual_effort != "auto":
+            args_obj["casual_effort"] = casual_effort
         lines = [
             "[LOCI_COUNCIL_MODE: ON | mode=casual]",
             "Persona Stage 티타임 · 일상 수다 리모컨이 활성화되어 있습니다.",
             f"- 설정된 참여 페르소나: {roster_desc}",
-            f"- 설정된 모드: 티타임 · 일상 수다 (mode=casual · {rounds}R)",
+            f"- 설정된 모드: 티타임 · 일상 수다 (mode=casual · {rounds}R · 사고={casual_effort} · 최대발화={casual_max_speakers}명)",
             (
                 "사용자가 이번 턴에서 명시적으로 모드 중단이나 단독 답변을 지시한 경우가 아니라면, "
                 "먼저 `run_workflow`로 티타임 · 일상 수다 워크플로를 실행한 뒤 보고서·합의안 형식 없이 "

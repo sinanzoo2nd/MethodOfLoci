@@ -137,6 +137,26 @@
             <button type="button" class="round-btn" data-rounds="3" aria-pressed="true">3R</button>
           </div>
         </div>
+        <div class="council-casual-toolbar hidden" id="council-casual-toolbar" role="toolbar" aria-label="티타임 사고 수준 및 최대 발화 인원">
+          <div class="council-casual-group" id="council-effort-group" role="group" aria-label="티타임 사고 수준">
+            <span class="council-mini-label" aria-hidden="true">사고</span>
+            <div class="council-seg-group">
+              <button type="button" class="effort-btn" data-effort="auto" aria-pressed="true">자동</button>
+              <button type="button" class="effort-btn" data-effort="low" aria-pressed="false">낮음</button>
+              <button type="button" class="effort-btn" data-effort="medium" aria-pressed="false">보통</button>
+              <button type="button" class="effort-btn" data-effort="high" aria-pressed="false">높음</button>
+            </div>
+          </div>
+          <div class="council-casual-group" id="council-speakers-group" role="group" aria-label="티타임 최대 발화 인원">
+            <span class="council-mini-label" aria-hidden="true">발화</span>
+            <div class="council-seg-group">
+              <button type="button" class="speaker-btn" data-speakers="1" aria-pressed="false">1명</button>
+              <button type="button" class="speaker-btn" data-speakers="2" aria-pressed="false">2명</button>
+              <button type="button" class="speaker-btn" data-speakers="3" aria-pressed="true">3명</button>
+              <button type="button" class="speaker-btn" data-speakers="4" aria-pressed="false">4명</button>
+            </div>
+          </div>
+        </div>
         <div class="council-member-pills" id="council-member-pills" role="group" aria-label="참여 페르소나 선택"></div>
         <div class="council-footer-row">
           <span class="mono-meta council-hint" id="council-hint">꺼짐 · 1:1 대화</span>

@@ -640,30 +640,61 @@ def resolve_casual_effort(
     model: str,
     configured_effort: str = DEFAULT_COUNCIL_EFFORT,
     *,
+    preferred_effort: str = DEFAULT_COUNCIL_EFFORT,
     catalog: Optional[Mapping[str, Any]] = None,
 ) -> str:
-    """Computes a safe low-reasoning effort for casual mode with catalog-backed fallback."""
+    """Computes a safe casual-mode reasoning effort with catalog-backed fallback.
+
+    - When `preferred_effort` is `"auto"` (default), preserves the legacy low-latency downgrade:
+      keeps explicit `none`/`low`, otherwise downgrades to `low` (or nearest supported catalog level).
+    - When `preferred_effort` is explicitly `"low"`, `"medium"`, or `"high"`, applies that level
+      (falling back to the nearest supported effort if a catalog entry restricts options).
+    """
     m = normalize_council_model(model, strict=False)
     e = normalize_council_effort(configured_effort, strict=False)
-    if e in ("none", "low"):
-        return e
+    pref = normalize_council_effort(preferred_effort, strict=False)
 
     base, _embedded = split_model_effort_suffix(m)
     if "orchestrator" in base:
         return DEFAULT_COUNCIL_EFFORT
 
+    supported: Optional[List[str]] = None
     if isinstance(catalog, Mapping):
         for entry in catalog.get("base_models") or ():
             if not isinstance(entry, Mapping):
                 continue
             if str(entry.get("id") or "").strip().lower() == base:
                 supported = [str(x).strip().lower() for x in (entry.get("efforts") or ()) if str(x).strip()]
-                if not supported:
-                    return DEFAULT_COUNCIL_EFFORT
-                for preferred in ("low", "none", "medium"):
-                    if preferred in supported:
-                        return preferred
-                return normalize_council_effort(supported[0], strict=False)
+                break
+
+    if pref in ("none", "low", "medium", "high"):
+        if supported is None:
+            return pref
+        if not supported:
+            return DEFAULT_COUNCIL_EFFORT
+        if pref in supported:
+            return pref
+        fallback_order = {
+            "none": ("none", "low", "medium"),
+            "low": ("low", "none", "medium"),
+            "medium": ("medium", "low", "high", "none"),
+            "high": ("high", "medium", "xhigh", "low"),
+        }[pref]
+        for candidate in fallback_order:
+            if candidate in supported:
+                return candidate
+        return normalize_council_effort(supported[0], strict=False)
+
+    if e in ("none", "low"):
+        return e
+
+    if supported is not None:
+        if not supported:
+            return DEFAULT_COUNCIL_EFFORT
+        for preferred in ("low", "none", "medium"):
+            if preferred in supported:
+                return preferred
+        return normalize_council_effort(supported[0], strict=False)
     return "low"
 
 
@@ -672,9 +703,11 @@ def apply_casual_efforts(
     *,
     explicit_efforts: Optional[Mapping[str, Any]] = None,
     catalog: Optional[Mapping[str, Any]] = None,
+    default_effort: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    """Returns participant copies with low-latency casual efforts unless explicitly overridden."""
+    """Returns participant copies with casual-mode efforts unless explicitly overridden per member."""
     explicit_keys = {slugify_persona_id(str(k)) for k in (explicit_efforts or {}).keys()}
+    pref_effort = normalize_council_effort(default_effort, strict=False) if default_effort else DEFAULT_COUNCIL_EFFORT
     out: List[Dict[str, Any]] = []
     for p in participants:
         cp = dict(p)
@@ -682,6 +715,7 @@ def apply_casual_efforts(
             cp["effort"] = resolve_casual_effort(
                 cp.get("model", DEFAULT_COUNCIL_MODEL),
                 cp.get("effort", DEFAULT_COUNCIL_EFFORT),
+                preferred_effort=pref_effort,
                 catalog=catalog,
             )
         out.append(cp)

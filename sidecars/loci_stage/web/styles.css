@@ -1333,16 +1333,102 @@ input[type="checkbox"][switch].council-switch.is-switch-fallback:checked::before
   color: var(--volt-on-tea);
 }
 
+.council-casual-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.council-casual-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-inline-size: 0;
+}
+
+.council-mini-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--volt-tea-soft);
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.council-seg-group {
+  display: inline-flex;
+  align-items: center;
+  border: 1px solid var(--volt-border);
+  border-radius: 7px;
+  overflow: clip;
+  background: var(--volt-canvas);
+  flex-shrink: 0;
+}
+
+.effort-btn,
+.speaker-btn {
+  min-block-size: 26px;
+  min-inline-size: 32px;
+  padding: 2px 7px;
+  border: 0;
+  border-inline-end: 1px solid var(--volt-border);
+  background: transparent;
+  color: var(--volt-mute);
+  font-size: 10.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  touch-action: pan-y;
+}
+
+.effort-btn:last-child,
+.speaker-btn:last-child {
+  border-inline-end: 0;
+}
+
+.effort-btn[aria-pressed="true"],
+.speaker-btn[aria-pressed="true"] {
+  background: var(--volt-tea);
+  color: var(--volt-on-tea);
+}
+
+.effort-btn[aria-disabled="true"],
+.speaker-btn[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.effort-btn:focus-visible,
+.speaker-btn:focus-visible {
+  outline: 2px solid var(--volt-ink-strong);
+  outline-offset: -2px;
+}
+
+@media (hover: hover) {
+  .effort-btn[aria-pressed="false"]:not([aria-disabled="true"]):hover,
+  .speaker-btn[aria-pressed="false"]:not([aria-disabled="true"]):hover {
+    color: var(--volt-ink);
+    background: var(--volt-surface-2);
+  }
+}
+
 @media (pointer: coarse) {
   .mode-btn,
-  .round-btn {
+  .round-btn,
+  .effort-btn,
+  .speaker-btn {
     min-block-size: 38px;
   }
 }
 
 @media (forced-colors: active) {
   .mode-btn[aria-pressed="true"],
-  .round-btn[aria-pressed="true"] {
+  .round-btn[aria-pressed="true"],
+  .effort-btn[aria-pressed="true"],
+  .speaker-btn[aria-pressed="true"] {
     background: Highlight;
     color: HighlightText;
     outline: 2px solid ButtonText;

@@ -1148,10 +1148,18 @@ class TestPersonaStageSidecar(unittest.TestCase):
             self.assertEqual(ctx_over.exception.code, 400)
             ctx_over.exception.close()
 
-            # 7. Switching to casual mode (`티타임 · 일상 수다`) persists mode & exposes casual live fields
+            # 7. Switching to casual mode (`티타임 · 일상 수다`) persists mode, effort, max_speakers & exposes casual live fields
             req_casual = urllib.request.Request(
                 f"{base}/api/council/prefs",
-                data=json.dumps({"enabled": True, "mode": "casual", "rounds": 1}).encode("utf-8"),
+                data=json.dumps(
+                    {
+                        "enabled": True,
+                        "mode": "casual",
+                        "rounds": 1,
+                        "casual_effort": "medium",
+                        "casual_max_speakers": 2,
+                    }
+                ).encode("utf-8"),
                 headers={"Content-Type": "application/json", "X-Sidecar-Token": "council-tok-123"},
                 method="POST",
             )
@@ -1160,17 +1168,26 @@ class TestPersonaStageSidecar(unittest.TestCase):
                 self.assertTrue(cas_body["ok"])
                 self.assertEqual(cas_body["prefs"]["mode"], "casual")
                 self.assertEqual(cas_body["prefs"]["rounds"], 1)
+                self.assertEqual(cas_body["prefs"]["casual_effort"], "medium")
+                self.assertEqual(cas_body["prefs"]["casual_max_speakers"], 2)
 
-            req_bad_mode = urllib.request.Request(
-                f"{base}/api/council/prefs",
-                data=json.dumps({"mode": "invalid_tea"}).encode("utf-8"),
-                headers={"Content-Type": "application/json", "X-Sidecar-Token": "council-tok-123"},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx_bad_mode:
-                urllib.request.urlopen(req_bad_mode, timeout=5)
-            self.assertEqual(ctx_bad_mode.exception.code, 400)
-            ctx_bad_mode.exception.close()
+            for bad_payload in (
+                {"mode": "invalid_tea"},
+                {"casual_effort": "xhigh"},
+                {"casual_max_speakers": 0},
+                {"casual_max_speakers": 5},
+                {"casual_max_speakers": True},
+            ):
+                req_bad = urllib.request.Request(
+                    f"{base}/api/council/prefs",
+                    data=json.dumps(bad_payload).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Sidecar-Token": "council-tok-123"},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                    urllib.request.urlopen(req_bad, timeout=5)
+                self.assertEqual(ctx_bad.exception.code, 400)
+                ctx_bad.exception.close()
 
             cstore.start_session(
                 session_id="sess-casual-1",

@@ -1,6 +1,6 @@
 """Method of Loci — Zero-dependency app-neutral memory palace & persona hub."""
 
-__version__ = "4.5.1"
+__version__ = "4.5.2"
 DEFAULT_GITHUB_REPO = "sinanzoo2nd/MethodOfLoci"
 
 from .addons import (
@@ -206,22 +206,28 @@ from .remote import (
     mask_token,
 )
 from .registry import (
+    DEFAULT_CASUAL_EFFORT_PREF,
+    DEFAULT_CASUAL_MAX_SPEAKERS_PREF,
     DEFAULT_COUNCIL_EFFORT,
     DEFAULT_COUNCIL_MODE,
     DEFAULT_COUNCIL_MODEL,
     DEFAULT_COUNCIL_ROUNDS,
     DEFAULT_PERSONAS_DIR,
     DEFAULT_PERSONAS_PATH,
+    MAX_CASUAL_MAX_SPEAKERS,
     MAX_COUNCIL_PARTICIPANTS,
     MAX_COUNCIL_ROUNDS,
+    MIN_CASUAL_MAX_SPEAKERS,
     MIN_COUNCIL_ROUNDS,
     PersonaRegistry,
     PersonaStore,
+    VALID_CASUAL_EFFORTS,
     VALID_COUNCIL_EFFORTS,
     VALID_COUNCIL_MODES,
     VALID_COUNCIL_MODELS,
     VALID_COUNCIL_TIERS,
     is_council_tier,
+    normalize_casual_effort_pref,
     normalize_council_effort,
     normalize_council_mode,
     normalize_council_model,
@@ -300,6 +306,8 @@ __all__ = [
     "DEFAULT_ADDONS_DIR",
     "DEFAULT_BACKUP_DIR",
     "DEFAULT_BACKUP_KEEP",
+    "DEFAULT_CASUAL_EFFORT_PREF",
+    "DEFAULT_CASUAL_MAX_SPEAKERS_PREF",
     "DEFAULT_CASUAL_MEDIUM_TIMEOUT_SEC",
     "DEFAULT_CASUAL_SESSIONS_PATH",
     "DEFAULT_CASUAL_TIMEOUT_SEC",
@@ -403,6 +411,10 @@ __all__ = [
     "mask_hub_token",
     "mask_sensitive_text",
     "mask_token",
+    "MAX_CASUAL_MAX_SPEAKERS",
+    "MIN_CASUAL_MAX_SPEAKERS",
+    "VALID_CASUAL_EFFORTS",
+    "normalize_casual_effort_pref",
     "normalize_council_effort",
     "normalize_council_mode",
     "normalize_council_model",

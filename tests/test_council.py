@@ -736,9 +736,28 @@ print(json.dumps({{"conversation_id": f"cid-{{model}}", "status": "SUCCESS", "re
         with self.assertRaises(ValueError):
             normalize_council_mode("unknown_mode", strict=True)
 
-        prefs = self.store.set_council_prefs(enabled=True, mode="casual", rounds=1)
+        prefs = self.store.set_council_prefs(
+            enabled=True,
+            mode="casual",
+            rounds=1,
+            casual_effort="medium",
+            casual_max_speakers=2,
+        )
         self.assertEqual(prefs["mode"], "casual")
-        self.assertEqual(self.store.get_council_prefs()["mode"], "casual")
+        self.assertEqual(prefs["casual_effort"], "medium")
+        self.assertEqual(prefs["casual_max_speakers"], 2)
+        loaded_prefs = self.store.get_council_prefs()
+        self.assertEqual(loaded_prefs["mode"], "casual")
+        self.assertEqual(loaded_prefs["casual_effort"], "medium")
+        self.assertEqual(loaded_prefs["casual_max_speakers"], 2)
+        with self.assertRaises(ValueError):
+            self.store.set_council_prefs(casual_effort="xhigh")
+        with self.assertRaises(ValueError):
+            self.store.set_council_prefs(casual_max_speakers=0)
+        with self.assertRaises(ValueError):
+            self.store.set_council_prefs(casual_max_speakers=5)
+        with self.assertRaises(ValueError):
+            self.store.set_council_prefs(casual_max_speakers=True)  # type: ignore[arg-type]
 
         # 2. Safe low-reasoning effort mapping with catalog fallback
         sample_catalog = {
@@ -750,6 +769,14 @@ print(json.dumps({{"conversation_id": f"cid-{{model}}", "status": "SUCCESS", "re
         }
         self.assertEqual(resolve_casual_effort("gemini-4-neon-xhigh", "xhigh", catalog=sample_catalog), "low")
         self.assertEqual(resolve_casual_effort("gemini-pro-orchestrator-neon", "high", catalog=sample_catalog), "auto")
+        self.assertEqual(
+            resolve_casual_effort("gemini-4-neon-xhigh", "low", preferred_effort="high", catalog=sample_catalog),
+            "high",
+        )
+        self.assertEqual(
+            resolve_casual_effort("gemini-pro-orchestrator-neon", "high", preferred_effort="high", catalog=sample_catalog),
+            "auto",
+        )
         parts = resolve_council_participants(
             self.store,
             requested=["angela", "helena", "cattleya"],
@@ -765,6 +792,27 @@ print(json.dumps({{"conversation_id": f"cid-{{model}}", "status": "SUCCESS", "re
         self.assertEqual(by_id["angela"]["effort"], "low")
         self.assertEqual(by_id["helena"]["effort"], "auto")
         self.assertEqual(by_id["cattleya"]["effort"], "medium")
+
+        pref_med = apply_casual_efforts(
+            parts,
+            explicit_efforts={"cattleya": "medium"},
+            catalog=sample_catalog,
+            default_effort="medium",
+        )
+        by_id_med = {p["id"]: p for p in pref_med}
+        self.assertEqual(by_id_med["angela"]["effort"], "medium")
+        self.assertEqual(by_id_med["helena"]["effort"], "auto")
+        self.assertEqual(by_id_med["cattleya"]["effort"], "medium")
+
+        pref_high = apply_casual_efforts(
+            parts,
+            catalog=sample_catalog,
+            default_effort="high",
+        )
+        by_id_high = {p["id"]: p for p in pref_high}
+        self.assertEqual(by_id_high["angela"]["effort"], "high")
+        self.assertEqual(by_id_high["helena"]["effort"], "auto")
+        self.assertEqual(by_id_high["cattleya"]["effort"], "high")
 
         # 3. Latency-first sanitization: preserve full speech (no truncation), log over_limit, guard reply_to
         long_speech = "좋은 아침입니다, 주인님. " * 12

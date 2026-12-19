@@ -93,7 +93,12 @@ from loci.council import (  # noqa: E402
     summarize_casual_metrics,
 )
 from loci.mood import PersonaMoodStore  # noqa: E402
-from loci.registry import PersonaStore, is_council_tier, normalize_council_mode  # noqa: E402
+from loci.registry import (  # noqa: E402
+    PersonaStore,
+    is_council_tier,
+    normalize_casual_effort_pref,
+    normalize_council_mode,
+)
 
 personas_dir = Path(str(raw_args.get("personas_dir") or (loci_root / "personas")))
 data_dir = Path(str(raw_args.get("data_dir") or (loci_root / "data")))
@@ -151,9 +156,17 @@ else:
 
 raw_max_speakers = raw_args.get("max_speakers")
 if raw_max_speakers is None or str(raw_max_speakers).strip() == "":
-    max_speakers = CASUAL_DEFAULT_MAX_SPEAKERS
+    max_speakers = max(1, int(stage_council_prefs.get("casual_max_speakers") or CASUAL_DEFAULT_MAX_SPEAKERS))
 else:
     max_speakers = max(1, int(raw_max_speakers))
+
+raw_casual_effort = raw_args.get("casual_effort")
+if raw_casual_effort is not None and str(raw_casual_effort).strip():
+    casual_effort_pref = normalize_casual_effort_pref(str(raw_casual_effort), strict=False)
+elif raw_args.get("default_effort") is not None and str(raw_args.get("default_effort")).strip():
+    casual_effort_pref = str(raw_args.get("default_effort")).strip().lower()
+else:
+    casual_effort_pref = normalize_casual_effort_pref(stage_council_prefs.get("casual_effort"), strict=False)
 
 mood_store = PersonaMoodStore(data_dir / "persona_mood.json", personas_dir=personas_dir)
 council_store = CouncilStateStore(data_dir / "council_state.json")
@@ -183,6 +196,7 @@ if is_casual and use_runner:
         participants,
         explicit_efforts=raw_args.get("efforts"),
         catalog=cached_catalog,
+        default_effort=casual_effort_pref,
     )
     chair_member = next(p for p in participants if p["id"] == chair_id)
 
@@ -192,7 +206,7 @@ roster_line = ", ".join(
 )
 if is_casual:
     log(f"[{CASUAL_MODE_LABEL} | {active_backend}] 대화: {topic}")
-    log(f"[{CASUAL_MODE_LABEL}] 참여({len(participants)}명 · {rounds}R · 최대발화={min(len(participants), max_speakers)}명): {roster_line}")
+    log(f"[{CASUAL_MODE_LABEL}] 참여({len(participants)}명 · {rounds}R · 사고={casual_effort_pref} · 최대발화={min(len(participants), max_speakers)}명): {roster_line}")
 else:
     log(f"[Persona Council | {active_backend}] 안건: {topic}")
     log(f"[Persona Council] 참여({len(participants)}명 · {rounds}R · 의장={chair_member['display_name']}): {roster_line}")
