@@ -1423,44 +1423,88 @@
       if (blinkVal < 0.08) return;
       const skin = (this.manifest && this.manifest.skin_color) || "#f8eae5";
       const eyesCfg = (this.manifest && this.manifest.eyes) || {};
-      const list = [
-        eyesCfg.left || { cx: 981, cy: 498, rx: 39, ry: 30 },
-        eyesCfg.right || { cx: 1133, cy: 498, rx: 39, ry: 30 },
+      const entries = [
+        ["l", eyesCfg.left || { cx: 981, cy: 498, rx: 39, ry: 30 }],
+        ["r", eyesCfg.right || { cx: 1133, cy: 498, rx: 39, ry: 30 }],
       ];
       const clamped = Math.min(1.0, blinkVal);
+      const ec = this.eyeCtx;
       ctx.save();
-      for (const eye of list) {
+      for (const [side, eye] of entries) {
         const topY = (typeof eye.lash_y === "number" ? eye.lash_y : eye.cy - eye.ry) - 4;
-        const botY = (typeof eye.close_y === "number" ? eye.close_y : eye.cy + eye.ry * 0.65) + 8;
+        const botY = (typeof eye.close_y === "number" ? eye.close_y : eye.cy + eye.ry * 0.65) + 6;
         const spanH = Math.max(12, botY - topY);
         const curY = topY + spanH * clamped;
 
-        // Clip strictly to the almond eye socket so skin curtain never bleeds onto brow, cheek, or hair
-        ctx.save();
-        ctx.beginPath();
-        ctx.ellipse(eye.cx, eye.cy, eye.rx + 7, eye.ry + 7, 0, 0, Math.PI * 2);
-        ctx.clip();
-
-        ctx.fillStyle = skin;
-        ctx.fillRect(eye.cx - eye.rx - 10, topY - 4, (eye.rx + 10) * 2, curY - (topY - 4));
-        if (clamped < 0.92) {
-          ctx.fillStyle = "rgba(140, 100, 115, 0.16)";
-          ctx.fillRect(eye.cx - eye.rx - 10, curY, (eye.rx + 10) * 2, 2.5);
+        // Soft-feathered eyelid curtain rendered in eyeBuf so skin blends seamlessly with zero hard patch edges
+        const pad = 18;
+        const rxEff = eye.rx + 4;
+        const ryEff = Math.max(eye.ry + 4, (botY - topY) * 0.54);
+        const cxEff = eye.cx;
+        const cyEff = (topY + botY) * 0.5;
+        const bw = Math.ceil((rxEff + pad) * 2);
+        const bh = Math.ceil((ryEff + pad) * 2);
+        if (this.eyeBuf.width < bw || this.eyeBuf.height < bh) {
+          this.eyeBuf.width = Math.max(this.eyeBuf.width, bw);
+          this.eyeBuf.height = Math.max(this.eyeBuf.height, bh);
         }
-        ctx.restore();
+        const ox = cxEff - rxEff - pad;
+        const oy = cyEff - ryEff - pad;
+        ec.clearRect(0, 0, bw, bh);
+        ec.save();
+        ec.globalCompositeOperation = "source-over";
+        ec.fillStyle = skin;
+        const localCurY = curY - oy;
+        const localTopY = Math.max(0, topY - 8 - oy);
+        ec.fillRect(0, localTopY, bw, Math.max(0, localCurY - localTopY + 3));
+        if (clamped < 0.92) {
+          ec.fillStyle = "rgba(140, 100, 118, 0.14)";
+          ec.fillRect(0, localCurY, bw, 2.5);
+        }
+        // Soft elliptical radial feather mask (fully opaque inside eye opening, smooth fade along outer rim)
+        ec.globalCompositeOperation = "destination-in";
+        ec.save();
+        ec.translate(cxEff - ox, cyEff - oy);
+        ec.scale(rxEff, ryEff);
+        const rad = ec.createRadialGradient(0, 0, 0.68, 0, 0, 1.08);
+        rad.addColorStop(0.0, "rgba(0,0,0,1)");
+        rad.addColorStop(0.82, "rgba(0,0,0,0.96)");
+        rad.addColorStop(1.0, "rgba(0,0,0,0)");
+        ec.fillStyle = rad;
+        ec.beginPath();
+        ec.arc(0, 0, 1.1, 0, Math.PI * 2);
+        ec.fill();
+        ec.restore();
+        ec.restore();
 
-        // Sleek curved upper-eyelash arch sweeping smoothly down as eyelid closes
-        if (clamped > 0.25) {
+        ctx.drawImage(this.eyeBuf, 0, 0, bw, bh, ox, oy, bw, bh);
+
+        // Prefer the character's authentic extracted upper eyelash sprite when present for Live2D-grade blink!
+        const laName = `eye_lash_${side}`;
+        const laMeta = this.manifest && this.manifest.parts && this.manifest.parts[laName];
+        const laImg = this.images.get(laName);
+        if (laMeta && laImg && clamped > 0.16) {
+          const lashAlpha = Math.min(1.0, (clamped - 0.16) / 0.24);
+          const scaleY = 1.0 - clamped * 0.56;
+          const targetAnchorY = curY - 1.5;
+          ctx.save();
+          ctx.globalAlpha = lashAlpha;
+          ctx.translate(laMeta.x + laMeta.w * 0.5, targetAnchorY);
+          ctx.scale(1.0, scaleY);
+          ctx.drawImage(laImg, -laMeta.w * 0.5, -laMeta.h * 0.42, laMeta.w, laMeta.h);
+          ctx.restore();
+        } else if (clamped > 0.25) {
+          // Smooth tapered curve fallback for minimal puppets without extracted lash sprites
           const lineAlpha = Math.min(1.0, (clamped - 0.25) / 0.35);
-          const curveSag = -3.0 + clamped * 6.5;
+          const curveSag = -2.5 + clamped * 6.0;
           ctx.save();
           ctx.globalAlpha = lineAlpha;
           ctx.strokeStyle = "#261a24";
-          ctx.lineWidth = Math.max(2.8, Math.min(4.8, eye.ry * 0.24));
+          ctx.lineWidth = Math.max(2.6, Math.min(4.4, eye.ry * 0.22));
           ctx.lineCap = "round";
           ctx.beginPath();
-          ctx.moveTo(eye.cx - eye.rx + 2, curY - 2.5);
-          ctx.quadraticCurveTo(eye.cx, curY + curveSag, eye.cx + eye.rx - 2, curY - 2.5);
+          ctx.moveTo(eye.cx - eye.rx + 4, curY - 2.0);
+          ctx.quadraticCurveTo(eye.cx, curY + curveSag, eye.cx + eye.rx - 4, curY - 2.0);
           ctx.stroke();
           ctx.restore();
         }
