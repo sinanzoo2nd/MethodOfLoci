@@ -32,9 +32,13 @@ addons/*
 !addons/risuai/
 !addons/risuai/**
 
-# High-res local source artwork & personal reaction GIF (keep optimized icon.png / icon.ico tracked)
-assets/angela.*
-assets/angela_*
+# High-res local source artwork & personal reaction GIF (allowlist only public release assets)
+assets/*
+!assets/icon.png
+!assets/icon.ico
+!assets/cattleya_live2d_target.png
+!assets/helena_live2d_target.png
+!assets/sophia_live2d_target.png
 
 # Local proprietary Live2D Cubism Core vendor scripts (user-supplied offline runtime)
 sidecars/loci_stage/vendor/*.js

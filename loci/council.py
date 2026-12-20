@@ -555,6 +555,44 @@ def _count_korean_sentences(text: str) -> int:
     return max(1, len(parts))
 
 
+_CASUAL_DEV_TOPIC_RE = re.compile(
+    r"(?:릴리스|릴리즈|release|버전|version|패치|patch|업데이트|update|개발|작업|진행\s*중|진행중|"
+    r"후속|로드맵|roadmap|할\s*일|todo|wip|커밋|commit|태그|tag|푸시|push|버그|bug|테스트|test|"
+    r"이슈|issue|스펙|spec|리팩토|refactor|코드|code|모듈|플러그인|아키텍처|브랜치|branch|\bpr\b)",
+    re.IGNORECASE,
+)
+_CASUAL_TOKEN_RE = re.compile(r"[0-9a-zA-Z]+(?:[._-][0-9a-zA-Z]+)*|[가-힣]+")
+_CASUAL_KO_JOSA_RE = re.compile(
+    r"(?:에서는|에서의|에서도|에게는|까지는|부터는|처럼은|으로는|이라서|에서|에게|한테|까지|부터|처럼|으로|이랑|하고|보다|조차|마저|은|는|이|가|을|를|의|에|도|랑|와|과|로|만)$"
+)
+_CASUAL_STOPWORDS = frozenset(
+    {
+        "주인님", "파트너", "그대", "영식", "공녀", "오늘", "어제", "내일", "지금", "방금", "아까",
+        "정말", "진짜", "가장", "제일", "다들", "모두", "전부", "저도", "저희", "우리", "역시",
+        "이거", "저거", "그거", "아직", "이미", "먼저", "있어", "없어", "같아", "그래", "맞아",
+        "그럼", "근데", "혹시", "조금", "많이", "매우", "너무", "생각", "기억", "기억나", "이야기",
+        "시간", "거죠", "겁니까", "있습니다", "합니다", "입니다", "해요", "네요", "군요", "있어요",
+        "없어요", "같아요", "생생합니다", "선명하네요", "들어있다구", "기억해요", "다녀온", "나눠",
+        "먹던", "모인", "같이", "보고", "와서", "것도", "까지", "부터", "있는", "없는", "하는",
+        "되는", "했던", "대한", "위해", "통해", "관해", "대해",
+    }
+)
+
+
+def _extract_casual_content_tokens(text: str) -> set[str]:
+    tokens: set[str] = set()
+    for raw in _CASUAL_TOKEN_RE.findall(str(text or "").lower()):
+        tok = raw
+        if re.fullmatch(r"[가-힣]{3,}", tok):
+            stripped = _CASUAL_KO_JOSA_RE.sub("", tok)
+            if len(stripped) >= 2:
+                tok = stripped
+        if len(tok) < 2 or tok in _CASUAL_STOPWORDS:
+            continue
+        tokens.add(tok)
+    return tokens
+
+
 def evaluate_casual_speech_quality(
     persona_id: str,
     speech: str,
@@ -584,6 +622,8 @@ def evaluate_casual_speech_quality(
             "forbidden_hit": False,
             "empty_agreement": False,
             "repetitive": False,
+            "echo_overlap": 0.0,
+            "echo_terms": [],
             "issues": [],
         }
 
@@ -607,16 +647,34 @@ def evaluate_casual_speech_quality(
         issues.append("empty_agreement")
 
     repetitive = False
+    echo_overlap = 0.0
+    echo_terms: List[str] = []
     cur_norm = re.sub(r"[^0-9a-z가-힣]+", "", text.lower())
+    cur_tokens = _extract_casual_content_tokens(text)
     if len(cur_norm) >= 8:
         for prev in prev_speeches:
-            prev_norm = re.sub(r"[^0-9a-z가-힣]+", "", str(prev or "").lower())
+            prev_text = str(prev or "")
+            prev_norm = re.sub(r"[^0-9a-z가-힣]+", "", prev_text.lower())
             if not prev_norm:
                 continue
             if cur_norm == prev_norm or (len(cur_norm) >= 12 and cur_norm in prev_norm):
                 repetitive = True
-                issues.append("repetitive_phrase")
+                if "repetitive_phrase" not in issues:
+                    issues.append("repetitive_phrase")
+                echo_overlap = 1.0
+                echo_terms = sorted(cur_tokens)[:6]
                 break
+            prev_tokens = _extract_casual_content_tokens(prev_text)
+            min_len = min(len(cur_tokens), len(prev_tokens))
+            if min_len >= 4:
+                shared = cur_tokens & prev_tokens
+                ratio = len(shared) / min_len
+                if ratio > echo_overlap:
+                    echo_overlap = round(ratio, 3)
+                    echo_terms = sorted(shared)[:6]
+                if len(shared) >= 4 and ratio >= 0.45 and not repetitive:
+                    repetitive = True
+                    issues.append("echo_paraphrase")
 
     if over_char_limit:
         issues.append("over_char_limit")
@@ -635,6 +693,8 @@ def evaluate_casual_speech_quality(
         "forbidden_hit": forbidden_hit,
         "empty_agreement": empty_agreement,
         "repetitive": repetitive,
+        "echo_overlap": echo_overlap,
+        "echo_terms": echo_terms,
         "issues": issues,
     }
 
@@ -1179,7 +1239,7 @@ def order_casual_speakers(
 
 
 _MEMORY_BOUNDARY_TAG_RE = re.compile(r"</?\s*loci_memory_snapshot\b[^>]*>", re.IGNORECASE)
-DEFAULT_CASUAL_MEMORY_MAX_CHARS = 800
+DEFAULT_CASUAL_MEMORY_MAX_CHARS = 1800
 
 
 def escape_casual_memory_block(raw_text: str) -> str:
@@ -1190,12 +1250,116 @@ def escape_casual_memory_block(raw_text: str) -> str:
     )
 
 
+def _is_dev_related_casual_topic(topic: str) -> bool:
+    return bool(_CASUAL_DEV_TOPIC_RE.search(str(topic or "")))
+
+
+def _fetch_casual_topic_dev_digest(
+    palace: Any,
+    *,
+    exclude_paths: Sequence[str] = (),
+    budget_chars: int = 560,
+) -> str:
+    """Fetches compact shared dev/release context only for dev-related casual topics.
+
+    Strictly respects per-persona `exclude_paths` (`wing` or `wing/room`), keeps
+    `scope == shared`, and never reads private scopes.
+    """
+    from .storage import decompress_text
+
+    excl_wings: set[str] = set()
+    excl_rooms: set[str] = set()
+    for raw_p in exclude_paths:
+        norm = str(raw_p or "").strip().lower().replace("\\", "/").strip("/")
+        if not norm:
+            continue
+        if "/" in norm:
+            excl_rooms.add(norm)
+        else:
+            excl_wings.add(norm)
+
+    shared_scope = str(getattr(getattr(palace, "registry", None), "shared_scope", "shared") or "shared")
+    conn = palace.storage.conn
+    picked: List[str] = []
+    seen_ids: set[int] = set()
+
+    def _append_row(row: Any, body_limit: int = 96) -> None:
+        rid = int(row["id"])
+        if rid in seen_ids:
+            return
+        wing = str(row["wing"] or "").strip().lower()
+        room = str(row["room"] or "").strip().lower()
+        if wing in excl_wings or f"{wing}/{room}" in excl_rooms:
+            return
+        seen_ids.add(rid)
+        title = re.sub(r"\s+", " ", str(row["title"] or "").strip())
+        body_raw = decompress_text(row["body_compressed"]) if row["body_compressed"] else ""
+        snippet = re.sub(r"\s+", " ", str(body_raw or "").strip())
+        if len(snippet) > body_limit:
+            snippet = snippet[: body_limit - 1].rstrip() + "…"
+        line = f"- #{rid}[{wing}/{room}] {title}"
+        if snippet and snippet != title:
+            line += f": {snippet}"
+        picked.append(line)
+
+    if "lounge" not in excl_wings and "lounge/dev" not in excl_rooms:
+        dev_rows = conn.execute(
+            """
+            SELECT id, wing, room, title, body_compressed
+            FROM drawers
+            WHERE scope = ? AND wing = 'lounge' AND room = 'dev' AND status = 'active'
+            ORDER BY created_at DESC, id DESC
+            LIMIT 2
+            """,
+            (shared_scope,),
+        ).fetchall()
+        for r in dev_rows:
+            _append_row(r, body_limit=84)
+
+    if "projects" not in excl_wings:
+        proj_rows = conn.execute(
+            """
+            SELECT id, wing, room, title, body_compressed
+            FROM drawers
+            WHERE scope = ? AND wing = 'projects' AND status = 'active' AND importance >= 3
+            ORDER BY updated_at DESC, id DESC
+            LIMIT 5
+            """,
+            (shared_scope,),
+        ).fetchall()
+        added_proj = 0
+        for r in proj_rows:
+            before = len(picked)
+            _append_row(r, body_limit=108)
+            if len(picked) > before:
+                added_proj += 1
+                if added_proj >= 2:
+                    break
+
+    if not picked:
+        return ""
+    header = "RECENT[topic-dev]:"
+    lines = [header]
+    used = len(header)
+    for ln in picked:
+        need = 1 + len(ln)
+        if used + need > max(120, int(budget_chars)):
+            avail = max(0, int(budget_chars) - used - 2)
+            if avail >= 28 and len(lines) == 1:
+                lines.append(ln[: avail - 1].rstrip() + "…")
+            break
+        lines.append(ln)
+        used += need
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
 def build_casual_memory_snapshots(
     participants: Sequence[Dict[str, Any]],
     *,
     db_path: Path | str = DEFAULT_DB_PATH,
     personas_dir: Optional[Path | str] = None,
     max_chars: int = DEFAULT_CASUAL_MEMORY_MAX_CHARS,
+    topic: str = "",
     palace_factory: Optional[Callable[[], Any]] = None,
 ) -> Dict[str, Dict[str, Any]]:
     """Extracts isolated per-member wakeup snapshots before spawning casual workers.
@@ -1205,6 +1369,8 @@ def build_casual_memory_snapshots(
     - Scope boundary violation (any scope outside `{'shared', 'persona:<self>'}` or wrong persona)
       -> `fail_closed` (blocks injection strictly for that member).
     Never copies snapshot body text into shared logs or Stage payloads.
+    When `topic` explicitly asks about dev/release status, appends a compact shared
+    `lounge/dev` + recent `projects/*` digest while strictly honoring each member's `wakeup_exclude`.
     """
     out: Dict[str, Dict[str, Any]] = {}
     member_list = list(participants)
@@ -1226,6 +1392,7 @@ def build_casual_memory_snapshots(
         return MemoryPalace(db_path=db_file, personas_dir=pdir)
 
     safe_cap = max(160, min(1800, int(max_chars or DEFAULT_CASUAL_MEMORY_MAX_CHARS)))
+    want_dev_digest = _is_dev_related_casual_topic(topic)
     try:
         with _open() as palace:
             # Enforce query-only guard on single shared connection before reading any persona scope
@@ -1237,11 +1404,23 @@ def build_casual_memory_snapshots(
                 pid = str(p["id"])
                 excl = normalize_wakeup_exclude(p.get("wakeup_exclude"))
                 try:
+                    dev_digest = ""
+                    if want_dev_digest and hasattr(palace, "storage") and hasattr(palace.storage, "conn"):
+                        try:
+                            dev_digest = _fetch_casual_topic_dev_digest(
+                                palace,
+                                exclude_paths=excl,
+                                budget_chars=min(560, max(120, safe_cap // 3)),
+                            )
+                        except Exception:
+                            dev_digest = ""
+                    wake_cap = max(160, safe_cap - (len(dev_digest) + 1)) if dev_digest else safe_cap
                     wake = palace.wakeup(
                         persona=pid,
-                        max_chars=safe_cap,
+                        max_chars=wake_cap,
                         include_health_signal=False,
                         exclude_paths=excl or None,
+                        lounge_rooms=("main",),
                         floor_digest_mode=True,
                         min_personal_ratio=0.40,
                     )
@@ -1251,7 +1430,10 @@ def build_casual_memory_snapshots(
                     if resolved_pid != pid.lower() or not raw_scopes.issubset(allowed):
                         out[pid] = {"text": "", "status": "fail_closed", "char_count": 0}
                         continue
-                    safe_body = escape_casual_memory_block(str(wake.get("text") or "").strip())
+                    combined_raw = str(wake.get("text") or "").strip()
+                    if dev_digest:
+                        combined_raw = f"{combined_raw}\n{dev_digest}".strip() if combined_raw else dev_digest
+                    safe_body = escape_casual_memory_block(combined_raw)
                     if not safe_body:
                         out[pid] = {"text": "", "status": "ok", "char_count": 0}
                         continue
@@ -2395,6 +2577,7 @@ async def run_agy_casual_async(
                 db_path=memory_db_path or DEFAULT_DB_PATH,
                 personas_dir=memory_personas_dir,
                 max_chars=memory_max_chars,
+                topic=topic,
             )
             if replay_logger is not None:
                 replay_logger.record(
@@ -2499,6 +2682,7 @@ async def run_agy_casual_async(
                                     db_path=memory_db_path or DEFAULT_DB_PATH,
                                     personas_dir=memory_personas_dir,
                                     max_chars=memory_max_chars,
+                                    topic=topic,
                                 )
                                 memory_snapshots.update(fetched)
                                 mem_entry = fetched.get(pid)
@@ -3101,6 +3285,7 @@ def build_casual_standing_prompt(
             f"- 답변은 실제 옆에서 차 마시며 나누는 자연스러운 짧은 대화로 작성하십시오 (권장 1~3문장, 한국어 약 {CASUAL_SOFT_CHAR_LIMIT}자 내외).",
             "- 보고서 말투, 항목 나열, 분석 요약, 메타 설명('AI로서~')을 절대 쓰지 마십시오.",
             "- 길이보다 본인 고유의 말투와 어미, 개성을 지키는 것이 최우선입니다. '맞아요, 좋은 생각이에요' 같은 밋밋한 빈 맞장구도 금지합니다.",
+            "- 앞사람이 이미 꺼낸 사실·고유명사 목록이나 도입부 구조를 그대로 재복창하지 마십시오. 아직 나오지 않은 다른 기억이나 본인 시선 하나를 얹거나, 앞사람 말꼬리를 직접 받아쳐(`reply_to`에 멤버 ID 지정) 대화를 앞으로 굴리십시오.",
             "- 대화에 참여하고 있다고 반드시 매번 말을 해야 하는 것은 아닙니다. 앞사람들이 이미 분위기를 잘 받았거나 굳이 끼어들 말이 없으면 `speak: false`, `speech: \"\"`로 비워 두고 표정(`mood`)만으로 자연스럽게 반응하십시오.",
             "- 말을 할 때는 주로 누구에게 건네는 말인지 `reply_to`에 `'user'` 또는 다른 참여자 ID 하나를 적으십시오.",
             "- 주인님이 갑자기 깊은 아키텍처 설계나 코드 디버깅 등 무거운 작업을 요청했을 때만 `escalate: true`를 켜고, 평소 잡담에서는 `false`로 두십시오.",
@@ -3176,7 +3361,14 @@ def build_casual_turn_prompt(
     if must_speak:
         lines.append(
             f"이제 '{name}'이 먼저 가볍게 말문을 열 차례입니다. "
-            f"`speak: true`로 본인 고유 말투 1~3문장(약 {CASUAL_SOFT_CHAR_LIMIT}자 내외) 대사와 `mood`, `reply_to`를 채워 {submit_tail}"
+            f"기억을 줄줄이 나열하지 말고 가장 먼저 떠오르는 한두 가지만 본인 고유 말투 1~3문장(약 {CASUAL_SOFT_CHAR_LIMIT}자 내외)으로 꺼내 다른 멤버들이 이어받을 여지를 남기십시오. "
+            f"`speak: true`로 대사와 `mood`, `reply_to`를 채워 {submit_tail}"
+        )
+    elif transcript_so_far:
+        lines.append(
+            f"이제 '{name}'의 차례입니다. 이미 앞선 발언에서 나온 사건·고유명사 목록이나 문장 도입부를 그대로 되풀이하지 마십시오. "
+            f"앞사람 말에 직접 받아칠 때는 `reply_to`에 그 멤버 ID를 적고, 아직 언급되지 않은 다른 기억이나 본인 관점의 디테일 하나만 얹어 1~3문장(약 {CASUAL_SOFT_CHAR_LIMIT}자 내외) 답하십시오. "
+            f"새로 보탤 다른 이야기나 반응이 없으면 억지로 겹치는 말을 지어내지 말고 `speak: false`, `speech: \"\"`로 표정(`mood`)만 반응하고 넘겨도 좋습니다. {submit_tail}"
         )
     else:
         lines.append(
