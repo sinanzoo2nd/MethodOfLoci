@@ -9,6 +9,7 @@ Layer 2 Feature Module:
 from __future__ import annotations
 
 import hashlib
+import re
 from datetime import datetime, tzinfo
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
@@ -41,6 +42,142 @@ ADGUARD_WFP_HINT = (
     "Windows에서 AdGuard(WFP 드라이버)나 로컬 프록시가 127.0.0.1 통신을 가로챌 경우 "
     "AdGuard 네트워크 설정에서 로컬 루프백 또는 Node/Python 실행 파일을 필터링 예외에 추가하십시오."
 )
+
+# Mode-invariant canonical grounding principle (zero hardcoded names, counts, or relationship words)
+_STATIC_CONTINUITY_BLOCK = (
+    "[LOCI MEMORY CONTINUITY]\n"
+    "- Registered entries and grounded Memory Palace records are the canonical source for real-world facts, identities, and recorded history; never overwrite them with card fiction, summaries, or external memory blocks.\n"
+    "- Do not invent relationships or familiarity beyond grounded records, and treat persona roster metadata strictly as silent reference unless directly relevant."
+)
+
+_TECH_QUERY_RE = re.compile(
+    r"\bv?\d+\.\d+(?:\.\d+)?\b"
+    r"|\b(?:bug|fix|commit|release|tag|api|sql|sqlite|fts|db|cache|hook|cli|mcp|git|error|test|build|schema|module|plugin|router|hub|studio|puppet|deploy|pr|merge|diff|refactor|log|hash|token|doctor|wakeup|recall)\b"
+    r"|버그|커밋|릴리스|릴리즈|태그|패치|테스트|퍼펫|코드|에러|오류|빌드|설정|규칙|아키텍처|설계|모듈|플러그인|허브|스튜디오|버전|푸시|리팩|스키마|마이그레이션|백업|진단|캐시|토큰|프롬프트|원탁|깃|로어북",
+    re.IGNORECASE,
+)
+
+
+def _is_tech_query(query_text: str) -> bool:
+    return bool(_TECH_QUERY_RE.search(str(query_text or "")))
+
+
+def _classify_recall_bucket(row: Mapping[str, Any]) -> Tuple[str, Tuple[str, str, str]]:
+    scope = str(row.get("scope") or "").strip().lower()
+    wing = str(row.get("wing") or "").strip().lower()
+    room = str(row.get("room") or "").strip().lower()
+    hall = str(row.get("hall") or "").strip().lower()
+    tags = {t.strip().lower() for t in str(row.get("tags") or "").split(",") if t.strip()}
+    room_key = (scope, wing, room)
+
+    if room == "ooc" and (wing == "risuai" or "ooc" in tags or "pure_ooc" in tags or "rp_guest" in tags):
+        return "ooc_log", room_key
+    if wing in ("projects", "coding") or (wing == "lounge" and room == "dev"):
+        return "dev_project", room_key
+    if (wing == "lounge" and room == "main") or (scope.startswith("persona:") and hall in ("episode", "emotion")) or wing == "private":
+        return "daily_social", room_key
+    return "other", room_key
+
+
+def _select_risuai_recall_rows(
+    palace: MemoryPalace,
+    *,
+    query: str,
+    persona: str,
+    limit: int,
+) -> List[Dict[str, Any]]:
+    """Selects recall rows for RisuAI RP/OOC context via 1+conditional-1 hybrid quota bucketing.
+
+    Keeps global `loci/search.py` BM25 weights untouched while protecting social/episodic
+    continuity from development logs and OOC echo flooding:
+    - Always overfetches `max(20, limit * 4)` candidates in 1 query.
+    - Guarantees `daily_social` slots on non-tech queries; runs at most 1 conditional fallback
+      query on `lounge/main` only when overfetch yields fewer than the daily target.
+    - Hard-caps `ooc_log` at 1 entry per `(scope, wing, room)`.
+    - Soft-caps `dev_project` at 1 entry on non-tech queries (unlocked on tech/version queries
+      or when needed to fill empty slots for personas without daily memories).
+    """
+    eff_limit = max(1, int(limit))
+    is_tech = _is_tech_query(query)
+    overfetch_limit = max(20, eff_limit * 4)
+
+    candidates = list(
+        palace.recall(
+            query=query,
+            persona=persona,
+            scope_mode="default",
+            limit=overfetch_limit,
+        )
+    )
+    seen_ids = {int(r.get("id") or 0) for r in candidates}
+    daily_target = 0 if is_tech else min(3, max(2, eff_limit // 2))
+    dev_cap = eff_limit if is_tech else 1
+
+    def _daily_count(rows: List[Dict[str, Any]]) -> int:
+        return sum(1 for r in rows if _classify_recall_bucket(r)[0] == "daily_social")
+
+    # Conditional +1 query only when overfetch failed to satisfy daily_social quota
+    if daily_target > 0 and _daily_count(candidates) < daily_target:
+        extra_rows = palace.recall(
+            query=query,
+            persona=persona,
+            scope_mode="shared",
+            wing="lounge",
+            room="main",
+            limit=max(4, daily_target * 2),
+        )
+        for er in extra_rows:
+            eid = int(er.get("id") or 0)
+            if eid and eid not in seen_ids:
+                seen_ids.add(eid)
+                candidates.append(er)
+
+    chosen: List[Dict[str, Any]] = []
+    chosen_ids: set[int] = set()
+    ooc_room_counts: Dict[Tuple[str, str, str], int] = {}
+    dev_count = 0
+
+    def _try_pick(row: Dict[str, Any], *, enforce_dev_cap: bool, enforce_ooc_cap: bool) -> bool:
+        nonlocal dev_count
+        rid = int(row.get("id") or 0)
+        if rid in chosen_ids:
+            return False
+        bucket, rkey = _classify_recall_bucket(row)
+        if enforce_ooc_cap and bucket == "ooc_log" and ooc_room_counts.get(rkey, 0) >= 1:
+            return False
+        if enforce_dev_cap and bucket == "dev_project" and dev_count >= dev_cap:
+            return False
+        chosen.append(row)
+        chosen_ids.add(rid)
+        if bucket == "ooc_log":
+            ooc_room_counts[rkey] = ooc_room_counts.get(rkey, 0) + 1
+        elif bucket == "dev_project":
+            dev_count += 1
+        return True
+
+    # Pass 1: reserve daily_social slots on non-tech queries
+    if daily_target > 0:
+        for row in candidates:
+            if len(chosen) >= daily_target or len(chosen) >= eff_limit:
+                break
+            if _classify_recall_bucket(row)[0] == "daily_social":
+                _try_pick(row, enforce_dev_cap=True, enforce_ooc_cap=True)
+
+    # Pass 2: fill remaining slots under OOC=1/room and dev soft cap
+    if len(chosen) < eff_limit:
+        for row in candidates:
+            if len(chosen) >= eff_limit:
+                break
+            _try_pick(row, enforce_dev_cap=True, enforce_ooc_cap=True)
+
+    # Pass 3: empty-bucket fallback (relax dev soft cap; keep OOC=1/room hard cap)
+    if len(chosen) < eff_limit:
+        for row in candidates:
+            if len(chosen) >= eff_limit:
+                break
+            _try_pick(row, enforce_dev_cap=False, enforce_ooc_cap=True)
+
+    return chosen
 
 
 def _header_get(headers: Mapping[str, str], name: str) -> str:
@@ -333,6 +470,7 @@ class HubRouter:
                 rem_items = [
                     f"[LOCI TURN REMINDER | mode=rp_guest | companion={resolved_pid}]",
                     f"- Stay strictly in {display_name}'s voice and end with a single-paragraph `<loci_ooc companion=\"{resolved_pid}\">...</loci_ooc>` reflection (optional inline `<loci_mood>`).",
+                    "- In-scene rule: never mention roster or storage metadata unprompted; keep fictional RP separate from grounded palace facts.",
                 ]
                 if reminder_lines >= 3:
                     rem_items.append("- Do NOT copy RP narration inside `<loci_ooc>` or blend fictional RP dates with real-world memories.")
@@ -350,6 +488,7 @@ class HubRouter:
                 rem_items = [
                     f"[LOCI TURN REMINDER | mode=pure_ooc | companion={resolved_pid}]",
                     f"- OVERRIDE RP card: reply directly 1-on-1 as {display_name} ({resolved_pid}) strictly following the static speech rules above (no novel chapter formatting).",
+                    "- Memory priority: grounded palace records override conflicting card/external summaries; do not treat registered personas as strangers.",
                 ]
                 if reminder_lines >= 3:
                     rem_items.append("- Do NOT slip into preset OOC personas or third-person narration unless the user explicitly asks.")
@@ -364,7 +503,8 @@ class HubRouter:
                 )
                 mode_reminder = (
                     f"[LOCI TURN REMINDER | mode=hybrid_ooc | companion={resolved_pid}]\n"
-                    f"- Continue RP normally and end with `<loci_ooc companion=\"{resolved_pid}\">...</loci_ooc>` in {display_name}'s voice."
+                    f"- Continue RP normally and end with `<loci_ooc companion=\"{resolved_pid}\">...</loci_ooc>` in {display_name}'s voice.\n"
+                    "- Keep fictional RP separate in prose; use grounded palace facts inside `<loci_ooc>` without inventing unrecorded relationships."
                 )
 
             sections.append(mode_header)
@@ -374,6 +514,11 @@ class HubRouter:
                 profile_block = f"[LOCI ACTIVE COMPANION PROFILE: {display_name} ({resolved_pid})]\n{composed}"
                 sections.append(profile_block)
                 static_sections.append(profile_block)
+        elif origin_mode == "companion_card":
+            mode_reminder = (
+                f"[LOCI TURN REMINDER | mode=companion_card | companion={resolved_pid}]\n"
+                "- Stay in character without mentioning roster or storage metadata; grounded palace records override conflicting external summaries."
+            )
 
         raw_now = self._now_provider()
         local_now = raw_now if raw_now.tzinfo is not None else raw_now.astimezone()
@@ -396,10 +541,16 @@ class HubRouter:
 
         recall_block = ""
         with self._open_palace() as palace:
+            roster_block = palace.registry.format_registered_roster()
+            if roster_block:
+                sections.append(roster_block)
+            sections.append(_STATIC_CONTINUITY_BLOCK)
+
             wake = palace.wakeup(
                 persona=resolved_pid,
                 max_chars=max_wakeup_chars,
                 include_health_signal=False,
+                lounge_rooms=("main",),
             )
             if wake.get("text"):
                 sections.append(str(wake["text"]).strip())
@@ -408,18 +559,22 @@ class HubRouter:
                 persona=resolved_pid,
                 max_static_tokens=max_wakeup_static_tokens,
                 max_dynamic_tokens=max_wakeup_dynamic_tokens,
+                lounge_rooms=("main",),
             )
             if wake_split.get("static_text"):
                 static_sections.append(str(wake_split["static_text"]).strip())
+            if roster_block:
+                static_sections.append(roster_block)
+            static_sections.append(_STATIC_CONTINUITY_BLOCK)
             if wake_split.get("dynamic_text"):
                 dynamic_sections.append(str(wake_split["dynamic_text"]).strip())
 
             recall_rows: List[Dict[str, Any]] = []
             if len(query_text) >= 2:
-                raw_rows = palace.recall(
+                raw_rows = _select_risuai_recall_rows(
+                    palace,
                     query=query_text,
                     persona=resolved_pid,
-                    scope_mode="default",
                     limit=recall_limit,
                 )
                 recall_rows = _annotate_recall_origins(raw_rows)

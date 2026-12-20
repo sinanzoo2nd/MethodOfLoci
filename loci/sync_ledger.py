@@ -176,6 +176,77 @@ def strip_mood_tags(text: Any) -> str:
     return _MOOD_TAG_STRIP_RE.sub(_replace, s).strip()
 
 
+_INJECTED_MEMORY_BLOCK_RE = re.compile(
+    r"<loci:memory(?::(?:static|dynamic))?\b[^>]*>[\s\S]*?</loci:memory(?::(?:static|dynamic))?\s*>",
+    re.IGNORECASE,
+)
+
+
+def strip_injected_memory_echo(text: Any) -> str:
+    """Prevents self-amplifying recall echo loops by stripping echoed injected memory blocks.
+
+    Operates strictly outside Markdown code fences/inline code on saved body text (never alters
+    `pre_display_raw_hash` inputs so idempotency and reroll supersession stay untouched).
+    """
+    s = str(text or "")
+    if not s:
+        return ""
+    has_tag = "<loci:memory" in s.lower()
+    has_hdr = ("[LOCI RECALL]" in s) or ("[REGISTERED PERSONAS (" in s) or ("[LOCI MEMORY CONTINUITY]" in s)
+    if not has_tag and not has_hdr:
+        return s.strip()
+
+    _, _, code_ranges = _find_code_ranges(s)
+    if has_tag:
+        s = _INJECTED_MEMORY_BLOCK_RE.sub(
+            lambda m: m.group(0) if _in_ranges(m.start(), code_ranges) else "",
+            s,
+        )
+
+    if has_hdr:
+        # Drop echoed metadata blocks outside code fences strictly for bullet/roster lines
+        _, _, code_ranges = _find_code_ranges(s)
+        kept: List[str] = []
+        skip_mode = ""  # "", "bullets", "roster"
+        roster_lines_left = 0
+        offset = 0
+        for line in s.splitlines(keepends=True):
+            line_no_nl = line.rstrip("\r\n")
+            stripped_ln = line_no_nl.strip()
+            in_code = _in_ranges(offset, code_ranges)
+            offset += len(line)
+            if not in_code:
+                if stripped_ln == "[LOCI RECALL]" or stripped_ln == "[LOCI MEMORY CONTINUITY]":
+                    skip_mode = "bullets"
+                    continue
+                if re.match(r"^\[REGISTERED PERSONAS \(total=\d+\)\]$", stripped_ln):
+                    skip_mode = "roster"
+                    roster_lines_left = 2
+                    continue
+            if skip_mode == "bullets":
+                if not stripped_ln:
+                    skip_mode = ""
+                    continue
+                if stripped_ln.startswith("- "):
+                    continue
+                # Normal prose resumed without blank line; stop skipping and keep this line
+                skip_mode = ""
+            elif skip_mode == "roster":
+                if not stripped_ln or roster_lines_left <= 0:
+                    skip_mode = ""
+                    if not stripped_ln:
+                        continue
+                else:
+                    if roster_lines_left == 1 and not stripped_ln.startswith("Distinct palace entries;"):
+                        skip_mode = ""
+                    else:
+                        roster_lines_left -= 1
+                        continue
+            kept.append(line)
+        s = "".join(kept)
+    return s.strip()
+
+
 def extract_ooc_segments(
     raw_text: str,
     *,
@@ -901,8 +972,12 @@ class SyncLedgerService:
 
         # 2. Official Loci Companion Card (verified via CCv3 extensions.loci.companion_id)
         if eff_card_cid and eff_mode == "companion_card":
-            clean_body_text = strip_mood_tags(clean_raw) or clean_raw
-            body = f"User: {clean_user}\n{eff_card_cid}: {clean_body_text}" if clean_user else clean_body_text
+            clean_body_text = strip_injected_memory_echo(strip_mood_tags(clean_raw)) or ""
+            body = (
+                f"User: {clean_user}\n{eff_card_cid}: {clean_body_text}"
+                if (clean_user and clean_body_text)
+                else (f"User: {clean_user}" if clean_user else clean_body_text)
+            )
             item = self._commit_segment(
                 source_app=app,
                 chat_id=cid,
@@ -978,12 +1053,13 @@ class SyncLedgerService:
             tag_str = ",".join(tag_parts)
             items = []
             for sidx, seg in enumerate(segs):
-                clean_seg = strip_mood_tags(seg) or seg
-                body = (
-                    f"[OOC] User: {clean_user}\n{eff_ooc_cid}: {clean_seg}"
-                    if (clean_user and sidx == 0)
-                    else f"[OOC] {clean_seg}"
-                )
+                clean_seg = strip_injected_memory_echo(strip_mood_tags(seg))
+                if not clean_seg and clean_user and sidx == 0:
+                    body = f"[OOC] User: {clean_user}"
+                elif clean_user and sidx == 0:
+                    body = f"[OOC] User: {clean_user}\n{eff_ooc_cid}: {clean_seg}"
+                else:
+                    body = f"[OOC] {clean_seg}" if clean_seg else "[OOC]"
                 seg_hash = compute_raw_hash(seg) if len(segs) > 1 else raw_hash
                 items.append(
                     self._commit_segment(
@@ -1058,8 +1134,8 @@ class SyncLedgerService:
 
             items = []
             for sidx, seg in enumerate(parsed["segments"]):
-                clean_seg = strip_mood_tags(seg) or seg
-                body = f"[{body_label} chat={cid[:16]} turn={tidx}] {clean_seg}"
+                clean_seg = strip_injected_memory_echo(strip_mood_tags(seg))
+                body = f"[{body_label} chat={cid[:16]} turn={tidx}] {clean_seg}".strip()
                 seg_hash = compute_raw_hash(seg)
                 items.append(
                     self._commit_segment(

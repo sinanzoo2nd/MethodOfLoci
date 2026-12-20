@@ -73,6 +73,20 @@ def _resolve_pin_limits(
     return legacy_mode, eff_shared, eff_private, eff_total
 
 
+def _normalize_lounge_rooms(lounge_rooms: Optional[List[str] | Tuple[str, ...]]) -> Optional[set[str]]:
+    """Normalizes optional `lounge_rooms` allowlist (strips optional `lounge/` prefix)."""
+    if lounge_rooms is None:
+        return None
+    norm: set[str] = set()
+    for raw_r in lounge_rooms:
+        clean_r = str(raw_r or "").strip().lower().replace("\\", "/").strip("/")
+        if clean_r.startswith("lounge/"):
+            clean_r = clean_r.split("/", 1)[1].strip("/")
+        if clean_r and "/" not in clean_r:
+            norm.add(clean_r)
+    return norm
+
+
 def _format_l1_entry(line: str, *, is_pinned: bool, pin_line_max_chars: int) -> str:
     if is_pinned and pin_line_max_chars > 0 and len(line) > pin_line_max_chars:
         return trim_text(line, pin_line_max_chars)
@@ -934,15 +948,7 @@ class MemoryPalace:
         health_line = health_warning if include_health_signal else ""
 
         # Normalize optional lounge room filter (scopes L1[lounge] auto-push only; MAP & recall stay intact)
-        norm_lounge_rooms: Optional[set[str]] = None
-        if lounge_rooms is not None:
-            norm_lounge_rooms = set()
-            for raw_r in lounge_rooms:
-                clean_r = str(raw_r or "").strip().lower().replace("\\", "/").strip("/")
-                if clean_r.startswith("lounge/"):
-                    clean_r = clean_r.split("/", 1)[1].strip("/")
-                if clean_r and "/" not in clean_r:
-                    norm_lounge_rooms.add(clean_r)
+        norm_lounge_rooms = _normalize_lounge_rooms(lounge_rooms)
 
         # Fetch extra rows when room/wing filtering is active so excluded lounge/dev rows never starve lounge/main
         lounge_fetch_limit = max(0, int(lounge_limit)) * (4 if (excl_wings or excl_paths) else 1)
@@ -1176,6 +1182,7 @@ class MemoryPalace:
         private_limit: int = 4,
         pin_line_max_chars: int = DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS,
         include_map: bool = True,
+        lounge_rooms: Optional[List[str] | Tuple[str, ...]] = None,
     ) -> Dict[str, Any]:
         """Returns deterministic `static_text` and volatile `dynamic_text` wakeup fragments.
 
@@ -1233,8 +1240,24 @@ class MemoryPalace:
             static_tokens = estimate_tokens(static_raw)
 
         # Dynamic fragment: volatile lounge, non-pinned recent private, non-pinned anchors, room map
-        recent_lounge = (
-            self.storage.conn.execute(
+        norm_lounge_rooms = _normalize_lounge_rooms(lounge_rooms)
+        if lounge_limit <= 0 or norm_lounge_rooms == set():
+            recent_lounge = []
+        elif norm_lounge_rooms is not None:
+            room_placeholders = ",".join("?" for _ in norm_lounge_rooms)
+            recent_lounge = self.storage.conn.execute(
+                f"""
+                SELECT id, room, author, title, created_at
+                FROM drawers
+                WHERE scope = ? AND wing = 'lounge' AND status = 'active'
+                  AND LOWER(room) IN ({room_placeholders})
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (self.registry.shared_scope, *sorted(norm_lounge_rooms), max(0, int(lounge_limit))),
+            ).fetchall()
+        else:
+            recent_lounge = self.storage.conn.execute(
                 """
                 SELECT id, room, author, title, created_at
                 FROM drawers
@@ -1244,9 +1267,6 @@ class MemoryPalace:
                 """,
                 (self.registry.shared_scope, max(0, int(lounge_limit))),
             ).fetchall()
-            if lounge_limit > 0
-            else []
-        )
         private_rows = (
             self.storage.conn.execute(
                 """

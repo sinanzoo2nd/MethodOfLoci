@@ -24,6 +24,7 @@ import re
 import shutil
 import threading
 import time
+import unicodedata
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -51,8 +52,66 @@ DEFAULT_CASUAL_MAX_SPEAKERS_PREF = 3
 MIN_CASUAL_MAX_SPEAKERS = 1
 MAX_CASUAL_MAX_SPEAKERS = 4
 DEFAULT_CASUAL_INJECT_MEMORY = False
+DEFAULT_ROSTER_MAX_ENTRIES = 12
+DEFAULT_ROSTER_MAX_CHARS = 240
+DEFAULT_ROSTER_NAME_MAX_CHARS = 24
 EXACT_MODEL_ID_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9.]+)+$")
 MODEL_EFFORT_SUFFIXES: Tuple[str, ...] = ("xhigh", "high", "medium", "low", "max", "none")
+_ROSTER_FORBIDDEN_DELIMS_RE = re.compile(r"[\[\]<>,;|`]")
+_ROSTER_WS_RE = re.compile(r"\s+")
+
+
+def normalize_roster_visible(raw: Any) -> bool:
+    """Parses optional `meta.json.roster_visible` (default True opt-out; exposure control only)."""
+    if raw is None:
+        return True
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and raw in (0, 1):
+        return bool(int(raw))
+    if isinstance(raw, str):
+        val = raw.strip().lower()
+        if val in ("false", "0", "no", "off"):
+            return False
+        if val in ("true", "1", "yes", "on", ""):
+            return True
+    return True
+
+
+def sanitize_roster_display_name(
+    raw_name: Any,
+    *,
+    persona_id: str,
+    max_chars: int = DEFAULT_ROSTER_NAME_MAX_CHARS,
+) -> str:
+    """Sanitizes a public `display_name` for deterministic prompt-roster inclusion.
+
+    - Applies NFC normalization
+    - Strips Unicode control (`Cc`) and format/bidi-override (`Cf`) characters
+    - Strips structural delimiters (`[ ] < > , ; |` and backticks)
+    - Collapses all whitespace/newlines into single ASCII spaces
+    - Truncates to `max_chars` (default 24)
+    - Falls back to `persona_id` when blank or generic `"assistant"`
+    """
+    s = unicodedata.normalize("NFC", str(raw_name or ""))
+    filtered_chars: List[str] = []
+    for ch in s:
+        if ch in ("\r", "\n", "\t"):
+            filtered_chars.append(" ")
+            continue
+        cat = unicodedata.category(ch)
+        if cat in ("Cc", "Cf"):
+            continue
+        filtered_chars.append(ch)
+    s = "".join(filtered_chars)
+    s = _ROSTER_FORBIDDEN_DELIMS_RE.sub(" ", s)
+    s = _ROSTER_WS_RE.sub(" ", s).strip()
+    cap = max(1, int(max_chars))
+    if len(s) > cap:
+        s = s[:cap].rstrip()
+    if not s or s.lower() == "assistant":
+        return str(persona_id or "").strip()
+    return s
 
 
 def max_participants_for_mode(mode: Optional[str]) -> int:
@@ -414,6 +473,7 @@ class PersonaRegistry:
                         meta["specialty"] = str(meta.get("specialty") or "").strip()
                         meta["council_model"] = normalize_council_model(meta.get("council_model"), strict=False)
                         meta["council_effort"] = normalize_council_effort(meta.get("council_effort"), strict=False)
+                        meta["roster_visible"] = normalize_roster_visible(meta.get("roster_visible"))
                         meta["addon_meta"] = _extract_addon_meta(meta)
                         personas[pid] = meta
                 except Exception:
@@ -530,6 +590,76 @@ class PersonaRegistry:
         self.reload()
         personas = self.data.get("personas") or {}
         return {k: dict(v) for k, v in personas.items() if isinstance(v, dict)}
+
+    def format_registered_roster(
+        self,
+        *,
+        max_entries: int = DEFAULT_ROSTER_MAX_ENTRIES,
+        max_chars: int = DEFAULT_ROSTER_MAX_CHARS,
+        name_max_chars: int = DEFAULT_ROSTER_NAME_MAX_CHARS,
+        include_note: bool = True,
+    ) -> str:
+        """Builds a byte-deterministic, neutral, relationship-free persona roster block.
+
+        - Includes only personas with `roster_visible=True` (default opt-out).
+        - Emits identical bytes regardless of active persona (zero self-exclusion / self-markers).
+        - Returns empty string when fewer than 2 visible personas are registered (0-byte solo overhead).
+        - Sorts strictly by ASCII/UTF-8 `id` ascending and applies dual caps (`max_entries`, `max_chars`).
+        - Reads strictly public metadata (`id`, `display_name`, `roster_visible`) — never prompts/memories.
+        """
+        personas = self.list_personas()
+        visible_pairs: List[Tuple[str, str]] = []
+        for pid in sorted(personas.keys(), key=lambda x: str(x).encode("utf-8")):
+            meta = personas[pid]
+            if not normalize_roster_visible(meta.get("roster_visible")):
+                continue
+            clean_label = sanitize_roster_display_name(
+                meta.get("display_name"),
+                persona_id=pid,
+                max_chars=name_max_chars,
+            )
+            visible_pairs.append((pid, clean_label))
+
+        total = len(visible_pairs)
+        if total < 2:
+            return ""
+
+        # Disambiguate colliding sanitized display names (case-insensitive) by appending `(id)`
+        label_counts: Dict[str, int] = {}
+        for _pid, lbl in visible_pairs:
+            key = lbl.lower()
+            label_counts[key] = label_counts.get(key, 0) + 1
+        rendered_items = [
+            f"{lbl} ({pid})" if (label_counts[lbl.lower()] > 1 and lbl.lower() != pid.lower()) else lbl
+            for pid, lbl in visible_pairs
+        ]
+
+        entry_cap = max(1, int(max_entries))
+        char_cap = max(40, int(max_chars))
+        header = f"[REGISTERED PERSONAS (total={total})]"
+        note_line = (
+            "Distinct palace entries; do not invent unrecorded relationships or familiarity."
+            if include_note
+            else ""
+        )
+
+        # Dual cap: entry count + character budget for the header and roster list line
+        chosen: List[str] = []
+        for item in rendered_items[:entry_cap]:
+            candidate_list = ", ".join(chosen + [item])
+            projected_len = len(header) + 1 + len(candidate_list) + 28
+            if chosen and projected_len > char_cap:
+                break
+            chosen.append(item)
+
+        shown = len(chosen)
+        list_line = ", ".join(chosen)
+        if shown < total:
+            list_line = f"{list_line} (showing first {shown} of {total})"
+        lines = [header, list_line]
+        if note_line:
+            lines.append(note_line)
+        return "\n".join(lines)
 
 
 class PersonaStore:
@@ -750,6 +880,7 @@ class PersonaStore:
             "relations": relations_meta,
             "style_lint": style_lint_meta,
             "wakeup_exclude": normalize_wakeup_exclude(meta.get("wakeup_exclude")),
+            "roster_visible": normalize_roster_visible(meta.get("roster_visible")),
             "prompt": prompt,
             "addons": addons_prompts,
             "avatar_path": str(avatar_path) if avatar_path else "",
@@ -907,6 +1038,7 @@ class PersonaStore:
         relations: Optional[Dict[str, Any]] = None,
         style_lint: Optional[Dict[str, Any]] = None,
         wakeup_exclude: Optional[List[str]] = None,
+        roster_visible: Optional[bool] = None,
     ) -> Dict[str, Any]:
         self.ensure_initialized()
         pid = slugify_persona_id(persona_id)
@@ -969,6 +1101,9 @@ class PersonaStore:
         merged_wakeup_exclude: List[str] = normalize_wakeup_exclude(
             wakeup_exclude if wakeup_exclude is not None else (existing or {}).get("wakeup_exclude")
         )
+        merged_roster_visible: bool = normalize_roster_visible(
+            roster_visible if roster_visible is not None else (existing or {}).get("roster_visible")
+        )
         clean_specialty = (
             str(specialty).strip()
             if specialty is not None
@@ -1004,6 +1139,8 @@ class PersonaStore:
             meta["style_lint"] = merged_style_lint
         if merged_wakeup_exclude:
             meta["wakeup_exclude"] = merged_wakeup_exclude
+        if not merged_roster_visible:
+            meta["roster_visible"] = False
         _atomic_write_json(pdir / "meta.json", meta)
         _atomic_write_text(pdir / "prompt.md", str(prompt or "").rstrip() + ("\n" if str(prompt or "").strip() else ""))
 
