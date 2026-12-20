@@ -180,6 +180,84 @@ class TestLocalHubAndSyncLedger(unittest.TestCase):
         clean_title = _make_memory_title("RP 체험", "<loci_mood>blush_shy</loci_mood>칵테일 향을 핑계로 입을 맞추다니!")
         self.assertEqual(clean_title, "RP 체험: 칵테일 향을 핑계로 입을 맞추다니!")
 
+    def test_make_memory_title_sanitization_pipeline_edge_cases(self) -> None:
+        from loci.sync_ledger import _make_memory_title
+
+        # Plain text byte-for-byte preservation & topical/short meaningful preservation
+        self.assertEqual(_make_memory_title("OOC", "평범한 본문 그대로입니다."), "OOC: 평범한 본문 그대로입니다.")
+        self.assertEqual(_make_memory_title("OOC", "# 응답 속도 개선\n세부 내용"), "OOC: # 응답 속도 개선")
+        self.assertEqual(_make_memory_title("OOC", "결론\n상세 설명"), "OOC: 결론")
+        self.assertEqual(_make_memory_title("OOC", "원인\n분석"), "OOC: 원인")
+        self.assertEqual(_make_memory_title("OOC", "결과: 성능 30% 향상"), "OOC: 결과: 성능 30% 향상")
+        self.assertEqual(_make_memory_title("OOC", "본문: 핵심 요약 문장"), "OOC: 본문: 핵심 요약 문장")
+
+        # Real-world OOC '# 응답' regression + multilingual standalone boilerplate skipping
+        self.assertEqual(
+            _make_memory_title("OOC", "# 응답\n\n## 볼륨 10: 새 에피소드"),
+            "OOC: ## 볼륨 10: 새 에피소드",
+        )
+        self.assertEqual(
+            _make_memory_title(
+                "OOC",
+                "### Response\n## 답변\n## 回答\n応答\nReply -\nOOC:\n출력\n---\n***\n| --- | --- |\n#\n실제 내용",
+            ),
+            "OOC: 실제 내용",
+        )
+
+        # Colon-prefixed response labels stripped while preserving body
+        self.assertEqual(_make_memory_title("OOC", "# 응답: 핵심 내용"), "OOC: 핵심 내용")
+        self.assertEqual(_make_memory_title("OOC", "## 답변：수정 완료"), "OOC: 수정 완료")
+        self.assertEqual(_make_memory_title("OOC", "Response: Fixed the race"), "OOC: Fixed the race")
+        self.assertEqual(_make_memory_title("OOC", "OOC: 중복 접두 방지"), "OOC: 중복 접두 방지")
+
+        # Reasoning blocks, XML wrappers, and code-fence delimiter lines
+        self.assertEqual(
+            _make_memory_title("OOC", "<think>\n긴 추론\n여러 줄\n</think>\n실제 답변"),
+            "OOC: 실제 답변",
+        )
+        self.assertEqual(
+            _make_memory_title("OOC", "<thought>생각 중</thought>\n본문 시작"),
+            "OOC: 본문 시작",
+        )
+        self.assertEqual(
+            _make_memory_title("OOC", "<ooc># 응답</ooc>\n<ooc>진짜 문장</ooc>"),
+            "OOC: 진짜 문장",
+        )
+        self.assertEqual(
+            _make_memory_title("OOC", "<ooc><response>중첩 문장</response></ooc>"),
+            "OOC: 중첩 문장",
+        )
+        self.assertEqual(
+            _make_memory_title("OOC", "```python\nprint('hi')\n```"),
+            "OOC: print('hi')",
+        )
+        self.assertEqual(
+            _make_memory_title("OOC", "```markdown\n# 응답\n코드 펜스 내부 본문\n```"),
+            "OOC: 코드 펜스 내부 본문",
+        )
+
+        # Empty & boilerplate-only deterministic fallbacks + skip line cap (12 lines)
+        self.assertEqual(_make_memory_title("OOC", ""), "OOC: 대화 기록")
+        self.assertEqual(_make_memory_title("OOC", "   \n\t  "), "OOC: 대화 기록")
+        fb_a1 = _make_memory_title("OOC", "# 응답\n---")
+        fb_a2 = _make_memory_title("OOC", "# 응답\n---")
+        fb_b = _make_memory_title("OOC", "### Response\n***")
+        self.assertEqual(fb_a1, fb_a2)
+        self.assertNotEqual(fb_a1, fb_b)
+        self.assertRegex(fb_a1, r"^OOC: 기록 [0-9a-f]{6}$")
+        capped = _make_memory_title("OOC", "\n".join(["# 응답"] * 15))
+        self.assertRegex(capped, r"^OOC: 기록 [0-9a-f]{6}$")
+        self.assertNotIn("# 응답", capped)
+
+        # Excessively long prefix capping preserves distinct body budget inside max_len=72
+        long_prefix = "아주긴접두사" * 20
+        t1 = _make_memory_title(long_prefix, "첫번째고유본문ABC", max_len=72)
+        t2 = _make_memory_title(long_prefix, "두번째고유본문XYZ", max_len=72)
+        self.assertLessEqual(len(t1), 72)
+        self.assertLessEqual(len(t2), 72)
+        self.assertNotEqual(t1, t2)
+        self.assertLessEqual(len(_make_memory_title("OOC", "매우긴본문" * 10, max_len=10)), 10)
+
     def test_sync_ledger_idempotency_supersede_fork_dedupe_groupchat_and_delete(self) -> None:
         with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
             svc = SyncLedgerService(palace)

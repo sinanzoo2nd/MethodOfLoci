@@ -4198,7 +4198,9 @@ class PersonaStudioApp:
         content_host = tk.Frame(body, bg=VoltTheme.CANVAS)
         content_host.pack(fill=tk.BOTH, expand=True)
 
-        note_var = tk.StringVar(value="읽기 전용 진단 · 기억 본문은 열람하지 않으며 지표와 무결성만 점검합니다.")
+        note_var = tk.StringVar(
+            value="읽기 전용 진단 · 사적 서랍의 제목·본문·커스텀 방 이름은 열람하거나 노출하지 않습니다."
+        )
 
         def _grade_color(grade: str) -> str:
             if grade == "CRITICAL":
@@ -4301,13 +4303,17 @@ class PersonaStudioApp:
                     "방 지도 (MAP)",
                     f"{r['count']} / {r['max_rooms']} rooms",
                     f"단건 방 {r['singleton_count']}개",
-                    VoltTheme.WARN if r["count"] > r["max_rooms"] else VoltTheme.INK_STRONG,
+                    VoltTheme.PRIMARY_SOFT if r["count"] > r["max_rooms"] else VoltTheme.INK_STRONG,
                 ),
                 (
                     "검색 위생",
-                    f"무태그 {s['untagged_active_count']} · 중복 {len(s['duplicate_title_groups'])}",
-                    "본문 스캔 여유" if not s["body_scan_overflow"] else "300건 한도 초과",
-                    VoltTheme.WARN if (s["untagged_active_count"] >= 5 or s["duplicate_title_groups"]) else VoltTheme.INK_STRONG,
+                    f"무태그 {s['untagged_active_count']} · 중복 {s.get('duplicate_group_count', len(s['duplicate_title_groups']))}",
+                    "본문 단문 스캔 여유"
+                    if not s["body_scan_overflow"]
+                    else "단문 스캔 300건 초과 (중복·태그 전수)",
+                    VoltTheme.WARN
+                    if (s["untagged_active_count"] >= 20 or s.get("duplicate_group_count", len(s["duplicate_title_groups"])))
+                    else VoltTheme.INK_STRONG,
                 ),
                 (
                     "DB 용량 · 압축",
@@ -4433,6 +4439,30 @@ class PersonaStudioApp:
                         wraplength=560,
                         anchor="w",
                     ).pack(fill=tk.X)
+                    if item.get("targets"):
+                        t_lines: List[str] = []
+                        for t in (item.get("targets") or [])[:5]:
+                            halls = ",".join(str(h) for h in (t.get("halls") or [])) or "-"
+                            cnt = int(t.get("count") or 0)
+                            if t.get("scope_class") == "shared":
+                                t_lines.append(f"• 공용 {t.get('wing', '')}/{t.get('room', '')} ({halls}) · {cnt}건")
+                            else:
+                                t_lines.append(
+                                    f"• 사적 persona:{t.get('persona_id', '')} ({halls}) · {cnt}건 · 해당 페르소나에 위임 점검"
+                                )
+                        extra_cnt = len(item.get("targets") or []) - 5
+                        if extra_cnt > 0:
+                            t_lines.append(f"• 외 {extra_cnt}건")
+                        tk.Label(
+                            row,
+                            text="\n".join(t_lines),
+                            bg=VoltTheme.CANVAS_SOFT,
+                            fg=VoltTheme.MUTE,
+                            font=self.f_mono_sm,
+                            justify=tk.LEFT,
+                            wraplength=560,
+                            anchor="w",
+                        ).pack(fill=tk.X, pady=(3, 0))
                     if item.get("hint"):
                         tk.Label(
                             row,

@@ -239,19 +239,125 @@ def extract_ooc_segments(
     return {"status": "ok", "reason": "", "segments": segments}
 
 
+_LEADING_REASONING_BLOCK_RE = re.compile(
+    r"^\s*<(think|thought|thinking)\b[^>]*>[\s\S]*?</\1\s*>\s*",
+    re.IGNORECASE,
+)
+_CODE_FENCE_LINE_RE = re.compile(r"^\s*(?:```+|~~~+)[^\n]*$")
+_MARKDOWN_RULE_LINE_RE = re.compile(
+    r"^\s*(?:[-*_=\u2500-\u2503]{3,}|(?:\|\s*:?-{2,}:?\s*)+\|?|:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)+)\s*$"
+)
+_WRAPPER_TAG_ONLY_RE = re.compile(
+    r"^\s*</?(?:ooc|response|answer|output|result|reply|think|thought|thinking)\b[^>]*>\s*$",
+    re.IGNORECASE,
+)
+_WRAPPER_TAG_EDGE_RE = re.compile(
+    r"^\s*<(ooc|response|answer|output|result|reply)\b[^>]*>([\s\S]*?)</\1\s*>\s*$",
+    re.IGNORECASE,
+)
+_BOILERPLATE_ONLY_LABELS = (
+    r"응답|답변|출력|response|output|answer|reply|result|assistant|ooc|回答|応答|返答|出力"
+)
+_BOILERPLATE_PREFIX_LABELS = (
+    r"응답|답변|response|output|answer|reply|assistant|ooc|回答|応答|返答"
+)
+_BOILERPLATE_ONLY_LINE_RE = re.compile(
+    rf"^\s*(?:#{{1,6}}\s*)?(?:{_BOILERPLATE_ONLY_LABELS})\s*[:：\-—]*\s*$",
+    re.IGNORECASE,
+)
+_BOILERPLATE_COLON_PREFIX_RE = re.compile(
+    rf"^\s*(?:#{{1,6}}\s*)?(?:{_BOILERPLATE_PREFIX_LABELS})\s*[:：]\s*(.+?)\s*$",
+    re.IGNORECASE,
+)
+_EMPTY_MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s*$")
+_MAX_TITLE_SKIP_LINES = 12
+_MIN_TITLE_BODY_BUDGET = 12
+
+
 def _make_memory_title(prefix: str, body: str, max_len: int = 72) -> str:
+    """Extracts a clean deterministic memory title via a 3-stage sanitization pipeline.
+
+    Stage 1: Strip leading mood tags, closed `<think>/<thought>/<thinking>` reasoning blocks,
+             code-fence delimiter lines, markdown/table horizontal rules, and standalone XML wrapper tags.
+    Stage 2: Skip standalone multilingual boilerplate headers (e.g. `# 응답`, `### Response`) up to a
+             bounded line cap, and unwrap colon-prefixed boilerplate labels (`# 응답: 내용` -> `내용`)
+             while preserving meaningful short words (`결론`, `원인`) and topical headers (`# 응답 속도 개선`).
+    Stage 3: Produce a deterministic fallback (`기록 <hash6>` or `대화 기록`) when nothing remains, and cap
+             excessively long prefixes so `max_len` still preserves meaningful body characters.
+    Plain non-boilerplate bodies produce byte-for-byte identical titles to the legacy implementation.
+    """
     cleaned = strip_mood_tags(body)
-    first_line = ""
-    for line in cleaned.splitlines():
-        cand = line.strip()
-        if cand:
-            first_line = cand
+    work = cleaned
+    for _ in range(4):
+        stripped = _LEADING_REASONING_BLOCK_RE.sub("", work, count=1)
+        if stripped == work:
             break
-    snippet = first_line or "대화 기록"
-    raw = f"{prefix}: {snippet}" if prefix else snippet
-    if len(raw) <= max_len:
+        work = stripped
+
+    first_line = ""
+    skipped = 0
+    for line in work.splitlines():
+        cand = line.strip()
+        if not cand:
+            continue
+        for _ in range(2):
+            unwrapped = _WRAPPER_TAG_EDGE_RE.match(cand)
+            if not unwrapped:
+                break
+            cand = unwrapped.group(2).strip()
+        if not cand:
+            if skipped >= _MAX_TITLE_SKIP_LINES:
+                break
+            skipped += 1
+            continue
+
+        is_structural_skip = (
+            _CODE_FENCE_LINE_RE.match(cand) is not None
+            or _MARKDOWN_RULE_LINE_RE.match(cand) is not None
+            or _WRAPPER_TAG_ONLY_RE.match(cand) is not None
+            or _EMPTY_MD_HEADING_RE.match(cand) is not None
+            or _BOILERPLATE_ONLY_LINE_RE.match(cand) is not None
+        )
+        if is_structural_skip:
+            if skipped >= _MAX_TITLE_SKIP_LINES:
+                break
+            skipped += 1
+            continue
+
+        colon_match = _BOILERPLATE_COLON_PREFIX_RE.match(cand)
+        if colon_match:
+            tail = colon_match.group(1).strip()
+            if tail:
+                first_line = tail
+                break
+            if skipped >= _MAX_TITLE_SKIP_LINES:
+                break
+            skipped += 1
+            continue
+
+        first_line = cand
+        break
+
+    if not first_line:
+        if cleaned.strip():
+            short_hash = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:6]
+            first_line = f"기록 {short_hash}"
+        else:
+            first_line = "대화 기록"
+
+    eff_max_len = max(1, int(max_len))
+    eff_prefix = str(prefix or "").strip()
+    if eff_prefix:
+        if eff_max_len >= _MIN_TITLE_BODY_BUDGET + 4:
+            max_prefix = eff_max_len - (_MIN_TITLE_BODY_BUDGET + 2)
+            if len(eff_prefix) > max_prefix:
+                eff_prefix = eff_prefix[: max(1, max_prefix - 1)].rstrip() + "…"
+        raw = f"{eff_prefix}: {first_line}"
+    else:
+        raw = first_line
+    if len(raw) <= eff_max_len:
         return raw
-    return raw[: max_len - 1].rstrip() + "…"
+    return raw[: max(1, eff_max_len - 1)].rstrip() + "…"
 
 
 class SyncLedgerService:

@@ -88,6 +88,15 @@ def _format_drawers_compact(rows: List[dict]) -> str:
     return "\n".join(lines)
 
 
+def _format_doctor_target(target: dict) -> str:
+    halls = ",".join(str(h) for h in (target.get("halls") or [])) or "-"
+    cnt = int(target.get("count") or 0)
+    if target.get("scope_class") == "shared":
+        return f"공용 {target.get('wing', '')}/{target.get('room', '')} ({halls}) · {cnt}건"
+    pid = str(target.get("persona_id") or "")
+    return f"사적 persona:{pid} ({halls}) · {cnt}건 [방 경로·제목 비노출]"
+
+
 def _format_doctor_report(rep: dict) -> str:
     c = rep["counts"]
     a = rep["l1_anchors"]
@@ -95,6 +104,7 @@ def _format_doctor_report(rep: dict) -> str:
     r = rep["rooms"]
     s = rep["search_hygiene"]
     st = rep["storage"]
+    dup_total = int(s.get("duplicate_group_count", len(s["duplicate_title_groups"])))
 
     if a.get("pin_limit_mode") == "legacy_total":
         pin_desc = f"pinned={a['pinned_count']}/{a['max_pinned']}"
@@ -112,7 +122,7 @@ def _format_doctor_report(rep: dict) -> str:
         f"  L1 anchors       : {pin_desc} · high_imp={a['high_importance_count']}/{a['max_highlights']} (overflow={a['overflow_count']})",
         f"  Wakeup budget    : {w['raw_chars']}/{w['max_chars']} chars ({w['usage_pct']}%, ~{w['est_tokens']} tok, truncated={w['truncated']})",
         f"  Room map         : {r['count']}/{r['max_rooms']} rooms (singleton={r['singleton_count']})",
-        f"  Search hygiene   : untagged={s['untagged_active_count']} · dup_groups={len(s['duplicate_title_groups'])} · body_scan_overflow={s['body_scan_overflow']}",
+        f"  Search hygiene   : untagged={s['untagged_active_count']} · dup_groups={dup_total} · body_scan_overflow={s['body_scan_overflow']}",
         f"  Storage          : {st['db_file_bytes'] / 1024:.1f} KB (compression={st['compression_ratio']}, reclaimable={st['reclaimable_bytes'] / 1024:.1f} KB)",
     ]
     findings = rep.get("findings") or []
@@ -123,6 +133,11 @@ def _format_doctor_report(rep: dict) -> str:
         for f in findings:
             lvl = str(f.get("level", "info")).upper()
             lines.append(f"    - [{lvl}] {f.get('code')}: {f.get('message')}")
+            targets = f.get("targets") or []
+            for t in targets[:5]:
+                lines.append(f"      target: {_format_doctor_target(t)}")
+            if len(targets) > 5:
+                lines.append(f"      target: ... 외 {len(targets) - 5}건")
             if f.get("hint"):
                 lines.append(f"      hint: {f['hint']}")
     return "\n".join(lines)

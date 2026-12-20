@@ -35,10 +35,11 @@ from .token_budget import (
 VALID_HALLS = {"fact", "preference", "decision", "episode", "chat", "emotion", "rule"}
 NON_DEDUPE_HALLS = {"chat", "episode", "emotion"}
 DEFAULT_SOURCE_APP = "unknown"
-DEFAULT_WAKEUP_MAX_CHARS = 1800
+DEFAULT_WAKEUP_MAX_CHARS = 2000
 DEFAULT_MAX_SHARED_PINNED = 3
 DEFAULT_MAX_PRIVATE_PINNED = 3
 DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS = 100
+DEFAULT_UNTAGGED_WARN_THRESHOLD = 20
 DEDUPE_MAJOR_CHANGE_RATIO_THRESHOLD = 0.55
 
 
@@ -1746,7 +1747,7 @@ class MemoryPalace:
         # 3. L1 anchor density & overflow check
         anchor_rows = conn.execute(
             f"""
-            SELECT id, scope, wing, room, title, importance, pinned
+            SELECT id, scope, wing, room, hall, title, importance, pinned
             FROM drawers
             WHERE scope IN ({placeholders})
               AND status = 'active'
@@ -1769,15 +1770,64 @@ class MemoryPalace:
             max_private_pinned=max_private_pinned,
             max_pinned=max_pinned,
         )
-        overflow_anchors = [
-            {
-                "id": int(r["id"]),
-                "wing": r["wing"],
-                "room": r["room"],
-                "title": r["title"],
-                "importance": int(r["importance"]),
+        shared_scope = self.registry.shared_scope
+
+        def _mask_target_entry(
+            scope_val: str,
+            wing_pub: str,
+            room_pub: str,
+            halls: List[str],
+            count: int,
+        ) -> Dict[str, Any]:
+            if scope_val == shared_scope:
+                return {
+                    "scope_class": "shared",
+                    "wing": wing_pub,
+                    "room": room_pub,
+                    "halls": halls,
+                    "count": int(count),
+                }
+            target_pid = scope_val.split(":", 1)[1] if scope_val.startswith("persona:") else pid
+            return {
+                "scope_class": "private",
+                "persona_id": target_pid,
+                "halls": halls,
+                "count": int(count),
             }
-            for r in anchor_rows[max_highlights:]
+
+        overflow_anchors: List[Dict[str, Any]] = []
+        overflow_targets_map: Dict[Tuple[str, str, str, str], int] = {}
+        for r in anchor_rows[max_highlights:]:
+            r_scope = str(r["scope"])
+            r_hall = str(r["hall"] or "")
+            if r_scope == shared_scope:
+                overflow_anchors.append(
+                    {
+                        "scope_class": "shared",
+                        "id": int(r["id"]),
+                        "wing": r["wing"],
+                        "room": r["room"],
+                        "hall": r_hall,
+                        "title": r["title"],
+                        "importance": int(r["importance"]),
+                    }
+                )
+                tkey = (r_scope, str(r["wing"] or ""), str(r["room"] or ""), r_hall)
+            else:
+                target_pid = r_scope.split(":", 1)[1] if r_scope.startswith("persona:") else pid
+                overflow_anchors.append(
+                    {
+                        "scope_class": "private",
+                        "persona_id": target_pid,
+                        "hall": r_hall,
+                        "importance": int(r["importance"]),
+                    }
+                )
+                tkey = (r_scope, "", "", r_hall)
+            overflow_targets_map[tkey] = overflow_targets_map.get(tkey, 0) + 1
+        overflow_targets = [
+            _mask_target_entry(s_val, w_pub, r_pub, [h_val] if h_val else [], cnt)
+            for (s_val, w_pub, r_pub, h_val), cnt in overflow_targets_map.items()
         ]
 
         if legacy_pin_mode:
@@ -1819,6 +1869,7 @@ class MemoryPalace:
                         f"{len(overflow_anchors)}건 초과해 일부가 부팅 시 가려집니다."
                     ),
                     "hint": "오래된 결정 서랍은 supersede로 갱신하거나 reprioritize로 정리하십시오.",
+                    "targets": overflow_targets,
                 }
             )
 
@@ -1860,35 +1911,87 @@ class MemoryPalace:
         if room_count > max_rooms:
             findings.append(
                 {
-                    "level": "warn",
+                    "level": "info",
                     "code": "room_sprawl",
                     "message": f"활성 방(wing/room)이 {room_count}개로 권장 한도({max_rooms}개)를 초과했습니다.",
                     "hint": "비슷한 주제의 방을 표준 분류(master, coding, projects, private, lounge)로 통합하십시오.",
                 }
             )
 
-        # 6. Search blindspots (untagged drawers, Pass-3 body scan overflow, near-duplicate titles)
-        untagged_rows = conn.execute(
+        # 6. Search hygiene (SQL-level SSOT filtering via NON_DEDUPE_HALLS + #97 projection masking)
+        non_dedupe_sorted = sorted(NON_DEDUPE_HALLS)
+        nd_placeholders = ",".join("?" for _ in non_dedupe_sorted)
+
+        untagged_agg_rows = conn.execute(
             f"""
-            SELECT id, wing, room, title
+            SELECT
+                scope,
+                CASE WHEN scope = ? THEN wing ELSE '' END AS wing_pub,
+                CASE WHEN scope = ? THEN room ELSE '' END AS room_pub,
+                hall,
+                COUNT(*) AS cnt,
+                CASE WHEN scope = ? THEN GROUP_CONCAT(id) ELSE '' END AS shared_ids_csv
             FROM drawers
             WHERE scope IN ({placeholders})
               AND status = 'active'
-              AND wing != 'lounge'
+              AND hall NOT IN ({nd_placeholders})
               AND TRIM(COALESCE(tags, '')) = ''
-            ORDER BY importance DESC, updated_at DESC
+            GROUP BY
+                scope,
+                CASE WHEN scope = ? THEN wing ELSE '' END,
+                CASE WHEN scope = ? THEN room ELSE '' END,
+                hall
+            ORDER BY cnt DESC, MIN(id) ASC
             """,
-            scopes,
+            [
+                shared_scope,
+                shared_scope,
+                shared_scope,
+                *scopes,
+                *non_dedupe_sorted,
+                shared_scope,
+                shared_scope,
+            ],
         ).fetchall()
-        untagged_count = len(untagged_rows)
+        untagged_count = sum(int(r["cnt"]) for r in untagged_agg_rows)
+        untagged_shared_ids: List[int] = []
+        untagged_targets: List[Dict[str, Any]] = []
+        for r in untagged_agg_rows:
+            r_scope = str(r["scope"])
+            r_hall = str(r["hall"] or "")
+            cnt = int(r["cnt"])
+            if r_scope == shared_scope and r["shared_ids_csv"]:
+                untagged_shared_ids.extend(
+                    int(tok) for tok in str(r["shared_ids_csv"]).split(",") if tok.strip().isdigit()
+                )
+            untagged_targets.append(
+                _mask_target_entry(
+                    r_scope,
+                    str(r["wing_pub"] or ""),
+                    str(r["room_pub"] or ""),
+                    [r_hall] if r_hall else [],
+                    cnt,
+                )
+            )
+        untagged_sample_ids = sorted(untagged_shared_ids)[:5]
         if untagged_count > 0:
-            sample_ids = ", ".join(f"#{int(r['id'])}" for r in untagged_rows[:5])
+            has_private_untagged = any(t["scope_class"] == "private" for t in untagged_targets)
+            sample_suffix = ""
+            if untagged_sample_ids:
+                ids_txt = ", ".join(f"#{i}" for i in untagged_sample_ids)
+                sample_suffix = f" (공용 {ids_txt}" + (", 사적 포함)" if has_private_untagged else ")")
+            elif has_private_untagged:
+                sample_suffix = " (사적 서랍 — 경로 비노출)"
             findings.append(
                 {
-                    "level": "warn" if untagged_count >= 5 else "info",
+                    "level": "warn" if untagged_count >= DEFAULT_UNTAGGED_WARN_THRESHOLD else "info",
                     "code": "untagged_drawers",
-                    "message": f"태그가 비어 있는 활성 서랍이 {untagged_count}건 있습니다 ({sample_ids}).",
-                    "hint": "나중에 동의어/단문 검색 누락을 막으려면 핵심 키워드와 영문 약어를 tags에 함께 저장하십시오.",
+                    "message": f"태그가 비어 있는 지식 서랍이 {untagged_count}건 있습니다{sample_suffix}.",
+                    "hint": (
+                        "동의어/단문 검색 누락을 막으려면 핵심 키워드와 영문 약어를 tags에 함께 저장하십시오. "
+                        + ("사적 서랍은 해당 페르소나 세션에서 자가 점검하십시오." if has_private_untagged else "")
+                    ).strip(),
+                    "targets": untagged_targets,
                 }
             )
 
@@ -1899,36 +2002,98 @@ class MemoryPalace:
                     "code": "body_scan_limit_exceeded",
                     "message": (
                         f"활성 서랍({scoped_active}건)이 1~2글자 본문 폴백 스캔 한도({body_scan_limit}건)를 넘었습니다."
+                        " (중복·태그 진단은 DB 전수 집계로 한도와 무관하게 검사됩니다.)"
                     ),
                     "hint": "오래된 서랍의 1~2글자 핵심어가 누락되지 않도록 제목과 tags에 키워드를 명시하십시오.",
                 }
             )
 
-        # Detect normalized duplicate titles within the same (scope, wing, room)
-        active_titles = conn.execute(
+        # Detect normalized duplicate titles within the same (scope, wing, room) strictly for
+        # static knowledge halls (NON_DEDUPE_HALLS excluded at SQL WHERE to match remember() SSOT).
+        # DB-level GROUP BY isolates this check from body_scan_limit, and SQL CASE projection ensures
+        # private wing/room/title never leave SQLite into Python/JSON/CLI/UI.
+        norm_title_sql = (
+            "LOWER(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE("
+            "TRIM(COALESCE(title, '')), ' ', ''), CHAR(9), ''), CHAR(10), ''), CHAR(13), ''), "
+            "CHAR(160), ''), CHAR(12288), ''))"
+        )
+        dup_rows = conn.execute(
             f"""
-            SELECT id, scope, wing, room, title
+            SELECT
+                scope,
+                CASE WHEN scope = ? THEN wing ELSE '' END AS wing_pub,
+                CASE WHEN scope = ? THEN room ELSE '' END AS room_pub,
+                CASE WHEN scope = ? THEN MIN(title) ELSE '' END AS title_pub,
+                CASE WHEN scope = ? THEN GROUP_CONCAT(id) ELSE '' END AS shared_ids_csv,
+                GROUP_CONCAT(DISTINCT hall) AS halls_csv,
+                COUNT(*) AS cnt
             FROM drawers
-            WHERE scope IN ({placeholders}) AND status = 'active' AND wing != 'lounge'
-            ORDER BY id ASC
+            WHERE scope IN ({placeholders})
+              AND status = 'active'
+              AND hall NOT IN ({nd_placeholders})
+              AND {norm_title_sql} != ''
+            GROUP BY scope, wing, room, {norm_title_sql}
+            HAVING COUNT(*) > 1
+            ORDER BY cnt DESC, MIN(id) ASC
             """,
-            scopes,
+            [shared_scope, shared_scope, shared_scope, shared_scope, *scopes, *non_dedupe_sorted],
         ).fetchall()
-        norm_groups: Dict[tuple, List[Dict[str, Any]]] = {}
-        for r in active_titles:
-            norm_t = re.sub(r"\s+", "", str(r["title"] or "").lower())
-            if not norm_t:
-                continue
-            key = (r["scope"], r["wing"], r["room"], norm_t)
-            norm_groups.setdefault(key, []).append({"id": int(r["id"]), "title": r["title"]})
-        duplicate_groups = [grp for grp in norm_groups.values() if len(grp) > 1]
+
+        duplicate_groups: List[Dict[str, Any]] = []
+        dup_targets: List[Dict[str, Any]] = []
+        for r in dup_rows:
+            r_scope = str(r["scope"])
+            cnt = int(r["cnt"])
+            halls = sorted(h.strip() for h in str(r["halls_csv"] or "").split(",") if h.strip())
+            if r_scope == shared_scope:
+                s_ids = sorted(
+                    int(tok) for tok in str(r["shared_ids_csv"] or "").split(",") if tok.strip().isdigit()
+                )
+                duplicate_groups.append(
+                    {
+                        "scope_class": "shared",
+                        "wing": str(r["wing_pub"] or ""),
+                        "room": str(r["room_pub"] or ""),
+                        "halls": halls,
+                        "count": cnt,
+                        "ids": s_ids,
+                        "title": str(r["title_pub"] or ""),
+                    }
+                )
+            else:
+                target_pid = r_scope.split(":", 1)[1] if r_scope.startswith("persona:") else pid
+                duplicate_groups.append(
+                    {
+                        "scope_class": "private",
+                        "persona_id": target_pid,
+                        "halls": halls,
+                        "count": cnt,
+                    }
+                )
+            dup_targets.append(
+                _mask_target_entry(
+                    r_scope,
+                    str(r["wing_pub"] or ""),
+                    str(r["room_pub"] or ""),
+                    halls,
+                    cnt,
+                )
+            )
         if duplicate_groups:
+            has_shared_dup = any(t["scope_class"] == "shared" for t in dup_targets)
+            has_private_dup = any(t["scope_class"] == "private" for t in dup_targets)
+            hint_parts: List[str] = []
+            if has_shared_dup:
+                hint_parts.append("공용 지식 서랍은 최신 내용만 남기고 구 서랍을 supersede 또는 archive로 정리하십시오.")
+            if has_private_dup:
+                hint_parts.append("사적 서랍은 제목·방 경로가 비노출 처리되므로 해당 페르소나 세션에 자가 점검과 정리를 위임하십시오.")
             findings.append(
                 {
                     "level": "warn",
                     "code": "duplicate_titles",
-                    "message": f"같은 방 안에 제목이 사실상 중복된 활성 서랍 그룹이 {len(duplicate_groups)}개 있습니다.",
-                    "hint": "최신 내용만 남기고 구 서랍은 supersede 또는 archive로 정리하십시오.",
+                    "message": f"같은 방 안에 제목이 사실상 중복된 지식 서랍 그룹이 {len(duplicate_groups)}개 있습니다.",
+                    "hint": " ".join(hint_parts),
+                    "targets": dup_targets,
                 }
             )
 
@@ -1998,9 +2163,10 @@ class MemoryPalace:
             },
             "search_hygiene": {
                 "untagged_active_count": untagged_count,
-                "untagged_sample_ids": [int(r["id"]) for r in untagged_rows[:5]],
+                "untagged_sample_ids": untagged_sample_ids,
                 "body_scan_limit": body_scan_limit,
                 "body_scan_overflow": scoped_active > body_scan_limit,
+                "duplicate_group_count": len(duplicate_groups),
                 "duplicate_title_groups": duplicate_groups[:5],
             },
             "storage": {

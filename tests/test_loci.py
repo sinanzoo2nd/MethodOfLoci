@@ -316,7 +316,7 @@ class TestMethodOfLoci(unittest.TestCase):
                 importance=5,
                 pinned=(i < 4),
             )
-        # Same-room normalized duplicate titles via episode hall (non-dedupe)
+        # Non-dedupe episode hall with duplicate titles must NOT trigger duplicate_titles WARN
         self.palace.remember(
             persona="alpha",
             wing="private",
@@ -337,6 +337,29 @@ class TestMethodOfLoci(unittest.TestCase):
             tags="dup",
             importance=3,
         )
+        # Static knowledge hall with same-room normalized duplicate titles MUST trigger WARN
+        self.palace.remember(
+            persona="alpha",
+            wing="coding",
+            room="rules",
+            hall="fact",
+            title="중복 지식 제목",
+            body="구버전 지식",
+            tags="dup",
+            importance=3,
+            dedupe=False,
+        )
+        self.palace.remember(
+            persona="alpha",
+            wing="coding",
+            room="rules",
+            hall="fact",
+            title="중복지식제목",
+            body="신버전 지식",
+            tags="dup",
+            importance=3,
+            dedupe=False,
+        )
 
         before_count = self.palace.stats()["breakdown"]
         rep_warn = self.palace.doctor(
@@ -351,13 +374,17 @@ class TestMethodOfLoci(unittest.TestCase):
         self.assertEqual(before_count, after_count)
         self.assertEqual(rep_warn["grade"], "WARN")
         self.assertFalse(rep_warn["healthy"])
-        codes = {f["code"] for f in rep_warn["findings"]}
-        self.assertIn("pinned_overload", codes)
-        self.assertIn("l1_anchor_overflow", codes)
-        self.assertIn("wakeup_truncated", codes)
-        self.assertIn("room_sprawl", codes)
-        self.assertIn("untagged_drawers", codes)
-        self.assertIn("duplicate_titles", codes)
+        by_code = {f["code"]: f for f in rep_warn["findings"]}
+        self.assertIn("pinned_overload", by_code)
+        self.assertIn("l1_anchor_overflow", by_code)
+        self.assertIn("wakeup_truncated", by_code)
+        self.assertIn("room_sprawl", by_code)
+        self.assertEqual(by_code["room_sprawl"]["level"], "info")
+        self.assertIn("untagged_drawers", by_code)
+        self.assertEqual(by_code["untagged_drawers"]["level"], "info")
+        self.assertIn("duplicate_titles", by_code)
+        self.assertEqual(by_code["duplicate_titles"]["level"], "warn")
+        self.assertEqual(rep_warn["search_hygiene"]["duplicate_group_count"], 1)
 
         # CLI doctor returns 0 by default on WARN, and 1 with --strict
         rc_default = cli_main(
@@ -581,9 +608,9 @@ class TestMethodOfLoci(unittest.TestCase):
         wake_tight = self.palace.wakeup(persona="alpha", max_chars=260)
         self.assertLessEqual(len(wake_tight["text"]), 260)
 
-        # Default wakeup budget (1800 chars) carries full crowded signal cleanly
+        # Default wakeup budget (2000 chars) carries full crowded signal cleanly
         wake_default = self.palace.wakeup(persona="alpha")
-        self.assertLessEqual(len(wake_default["text"]), 1800)
+        self.assertLessEqual(len(wake_default["text"]), 2000)
         self.assertTrue(wake_default["health_signal_included"])
 
         # Reprioritizing 3 pinned shared milestones back to library (with 2-stage confirmation) clears warning
@@ -847,6 +874,323 @@ class TestMethodOfLoci(unittest.TestCase):
         self.assertTrue(
             any(w.get("code") == "core_app_leak_mcp_tool_reference" for w in lint_res.get("warnings", []))
         )
+
+    def test_doctor_ssot_grades_privacy_masking_and_300_plus_scale(self) -> None:
+        import contextlib
+        import io
+        import json
+
+        from adapters.cli import _format_doctor_report
+        from loci.sync_ledger import _make_memory_title
+
+        def _new_palace(name: str) -> MemoryPalace:
+            return MemoryPalace(db_path=self.root / name, personas_dir=self.personas_dir)
+
+        # 1. All 7 halls parity + legacy 'OOC: # 응답' 3-turn fixture + new 4th turn extraction
+        with _new_palace("halls.db") as p:
+            for h in ("chat", "episode", "emotion"):
+                for idx in range(3):
+                    p.remember(
+                        persona="alpha",
+                        wing="risuai",
+                        room=f"r_{h}",
+                        hall=h,
+                        title="OOC: # 응답",
+                        body=f"연속된 서로 다른 {h} 턴 {idx}",
+                        tags="ooc,risuai",
+                        dedupe=False,
+                    )
+            # Lounge non-dedupe logs ignored cleanly
+            for idx in range(2):
+                p.remember(
+                    scope="shared",
+                    wing="lounge",
+                    room="main",
+                    hall="chat",
+                    title="라운지 동일 제목",
+                    body=f"라운지 채팅 {idx}",
+                    tags="lounge",
+                )
+            # 4th turn uses new title extractor
+            t4 = _make_memory_title("OOC", "# 응답\n\n## 볼륨 10: 네 번째 턴")
+            self.assertEqual(t4, "OOC: ## 볼륨 10: 네 번째 턴")
+            p.remember(
+                persona="alpha",
+                wing="risuai",
+                room="r_episode",
+                hall="episode",
+                title=t4,
+                body="네 번째 본문",
+                tags="ooc,risuai",
+                dedupe=False,
+            )
+            rep_nd = p.doctor(persona="alpha")
+            self.assertEqual(rep_nd["grade"], "HEALTHY")
+            self.assertEqual({f["code"] for f in rep_nd["findings"]}, set())
+
+            # Every static knowledge hall triggers duplicate_titles WARN, including inside lounge/
+            for h in ("fact", "preference", "decision", "rule"):
+                wing = "lounge" if h == "decision" else "knowledge"
+                room = "main" if h == "decision" else f"k_{h}"
+                for idx in range(2):
+                    p.remember(
+                        scope="shared",
+                        wing=wing,
+                        room=room,
+                        hall=h,
+                        title=f"지식  {h}" if idx == 0 else f"지식\t\u3000{h.upper()}",
+                        body=f"내용 {idx}",
+                        tags="k",
+                        dedupe=False,
+                    )
+            # Cross-hall same-room duplicate (fact + decision)
+            p.remember(scope="shared", wing="coding", room="mix", hall="fact", title="혼합 제목", body="a", tags="k", dedupe=False)
+            p.remember(scope="shared", wing="coding", room="mix", hall="decision", title="혼합제목", body="b", tags="k", dedupe=False)
+            # Whitespace-only (including full-width space) legacy title rows inserted directly to test SQL guard
+            from loci.storage import compress_text, now_iso
+            ts_now = now_iso()
+            with p.storage.write_tx() as conn:
+                for raw_blank, raw_body in (("\u3000 \t ", "x"), ("  \n ", "y")):
+                    comp, blen = compress_text(raw_body)
+                    cur = conn.execute(
+                        """
+                        INSERT INTO drawers (
+                            scope, wing, room, hall, author, source_app, title,
+                            body_compressed, body_bytes, tags, importance, pinned,
+                            status, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+                        """,
+                        (
+                            "shared", "coding", "blank", "fact", "alpha", "test", raw_blank,
+                            comp, blen, "k", 3, 0, ts_now, ts_now,
+                        ),
+                    )
+                    p.storage.sync_fts(
+                        int(cur.lastrowid),
+                        title=raw_blank,
+                        body_text=raw_body,
+                        tags="k",
+                        wing="coding",
+                        room="blank",
+                    )
+            # Extra group to verify duplicate_group_count=6 > cap 5
+            for idx in range(2):
+                p.remember(scope="shared", wing="coding", room="extra", hall="fact", title="추가중복", body=f"e{idx}", tags="k", dedupe=False)
+
+            rep_k = p.doctor(persona="alpha")
+            by_code = {f["code"]: f for f in rep_k["findings"]}
+            self.assertEqual(rep_k["grade"], "WARN")
+            self.assertEqual(by_code["duplicate_titles"]["level"], "warn")
+            self.assertEqual(rep_k["search_hygiene"]["duplicate_group_count"], 6)
+            self.assertEqual(len(rep_k["search_hygiene"]["duplicate_title_groups"]), 5)
+            shared_targets = by_code["duplicate_titles"]["targets"]
+            self.assertTrue(any(t["scope_class"] == "shared" and t["wing"] == "lounge" and t["room"] == "main" for t in shared_targets))
+            self.assertTrue(any(t["scope_class"] == "shared" and t["room"] == "mix" and t["halls"] == ["decision", "fact"] for t in shared_targets))
+            cli_txt = _format_doctor_report(rep_k)
+            self.assertIn("dup_groups=6", cli_txt)
+
+        # 2. Grade thresholds: room_sprawl=INFO, untagged non-dedupe excluded, untagged 19=INFO vs 20=WARN
+        with _new_palace("grades.db") as p:
+            for i in range(21):
+                p.remember(
+                    scope="shared",
+                    wing="org",
+                    room=f"r{i}",
+                    hall="fact",
+                    title=f"방 {i}",
+                    body=f"본문 {i}",
+                    tags="t",
+                    importance=2,
+                )
+            for i in range(25):
+                p.remember(
+                    persona="alpha",
+                    wing="risuai",
+                    room="ooc",
+                    hall="episode",
+                    title=f"무태그 에피소드 {i}",
+                    body=f"로그 {i}",
+                    tags="",
+                    dedupe=False,
+                )
+            rep_sprawl = p.doctor(persona="alpha", max_rooms=20)
+            self.assertEqual(rep_sprawl["grade"], "HEALTHY")
+            sp_map = {f["code"]: f for f in rep_sprawl["findings"]}
+            self.assertEqual(sp_map["room_sprawl"]["level"], "info")
+            self.assertEqual(rep_sprawl["search_hygiene"]["untagged_active_count"], 0)
+
+            for i in range(19):
+                p.remember(
+                    scope="shared",
+                    wing="notes",
+                    room="u",
+                    hall="fact",
+                    title=f"무태그 지식 {i}",
+                    body=f"지식 {i}",
+                    tags="",
+                    dedupe=False,
+                )
+            rep_19 = p.doctor(persona="alpha", max_rooms=30)
+            self.assertEqual(rep_19["grade"], "HEALTHY")
+            self.assertEqual({f["code"]: f for f in rep_19["findings"]}["untagged_drawers"]["level"], "info")
+
+            p.remember(
+                scope="shared",
+                wing="notes",
+                room="u",
+                hall="fact",
+                title="무태그 지식 19",
+                body="지식 19",
+                tags="",
+                dedupe=False,
+            )
+            rep_20 = p.doctor(persona="alpha", max_rooms=30)
+            self.assertEqual(rep_20["grade"], "WARN")
+            self.assertEqual({f["code"]: f for f in rep_20["findings"]}["untagged_drawers"]["level"], "warn")
+
+        # 3. 300+ drawer scale: SQL DB aggregation stays accurate even when body_scan_limit overflows
+        with _new_palace("scale300.db") as p:
+            for idx in range(2):
+                p.remember(
+                    scope="shared",
+                    wing="old",
+                    room="seed",
+                    hall="fact",
+                    title="오래된 중복 지식",
+                    body=f"오래된 {idx}",
+                    tags="",
+                    dedupe=False,
+                )
+            for i in range(318):
+                p.remember(
+                    persona="alpha",
+                    wing="risuai",
+                    room="ooc",
+                    hall="episode",
+                    title=f"에피소드 {i}",
+                    body=f"본문 {i}",
+                    tags="ooc",
+                    dedupe=False,
+                )
+            rep_s = p.doctor(persona="alpha", body_scan_limit=300)
+            s_codes = {f["code"]: f for f in rep_s["findings"]}
+            self.assertTrue(rep_s["search_hygiene"]["body_scan_overflow"])
+            self.assertEqual(s_codes["body_scan_limit_exceeded"]["level"], "info")
+            self.assertEqual(rep_s["search_hygiene"]["duplicate_group_count"], 1)
+            self.assertEqual(s_codes["duplicate_titles"]["level"], "warn")
+            self.assertEqual(rep_s["search_hygiene"]["untagged_active_count"], 2)
+
+        # 4. #97 3-sentinel privacy test: private title, body, and custom room name NEVER leak
+        priv_db = self.root / "privacy97.db"
+        secret_room = "SECRET_ROOM_ZETA99"
+        secret_title = "SECRET_TITLE_OMEGA88"
+        secret_body = "SECRET_BODY_LAMBDA77"
+        with MemoryPalace(db_path=priv_db, personas_dir=self.personas_dir) as p:
+            for i in range(2):
+                p.remember(
+                    persona="alpha",
+                    wing="private",
+                    room=secret_room,
+                    hall="fact",
+                    title=secret_title,
+                    body=f"{secret_body}_{i}",
+                    tags="",
+                    importance=5,
+                    dedupe=False,
+                )
+            # Beta private duplicate must stay strictly isolated from alpha doctor()
+            for i in range(2):
+                p.remember(
+                    persona="beta",
+                    wing="private",
+                    room="BETA_SECRET_ROOM_11",
+                    hall="fact",
+                    title="BETA_SECRET_TITLE_22",
+                    body=f"BETA_SECRET_BODY_33_{i}",
+                    tags="",
+                    dedupe=False,
+                )
+            # Additional private room with same hall untagged must coalesce into 1 masked target (no room-count side-channel)
+            p.remember(
+                persona="alpha",
+                wing="private",
+                room="SECRET_ROOM_SECOND_44",
+                hall="fact",
+                title="SECRET_TITLE_SECOND_55",
+                body="SECRET_BODY_SECOND_66",
+                tags="",
+                importance=2,
+                dedupe=False,
+            )
+            rep_p = p.doctor(persona="alpha", max_highlights=1)
+            serialized = json.dumps(rep_p, ensure_ascii=False)
+            cli_text = _format_doctor_report(rep_p)
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                rc = cli_main(
+                    [
+                        "--db", str(priv_db),
+                        "--personas-dir", str(self.personas_dir),
+                        "-p", "alpha",
+                        "--json",
+                        "doctor",
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            cli_json_out = buf.getvalue()
+            buf_txt = io.StringIO()
+            with contextlib.redirect_stdout(buf_txt):
+                rc_txt = cli_main(
+                    [
+                        "--db", str(priv_db),
+                        "--personas-dir", str(self.personas_dir),
+                        "-p", "alpha",
+                        "doctor",
+                    ]
+                )
+            self.assertEqual(rc_txt, 0)
+            cli_stdout_txt = buf_txt.getvalue()
+
+            for surface_name, payload in (
+                ("doctor_dict_json", serialized),
+                ("cli_text", cli_text),
+                ("cli_stdout_text", cli_stdout_txt),
+                ("cli_json_stdout", cli_json_out),
+            ):
+                for sentinel in (
+                    secret_room,
+                    secret_title,
+                    secret_body,
+                    "SECRET_ROOM_SECOND_44",
+                    "SECRET_TITLE_SECOND_55",
+                    "SECRET_BODY_SECOND_66",
+                    "BETA_SECRET_ROOM_11",
+                    "BETA_SECRET_TITLE_22",
+                    "BETA_SECRET_BODY_33",
+                ):
+                    self.assertNotIn(sentinel, payload, f"Privacy leak of {sentinel} in {surface_name}")
+
+            # Verify structural masked metadata IS present and actionable
+            self.assertEqual(rep_p["search_hygiene"]["duplicate_group_count"], 1)
+            dup_grp = rep_p["search_hygiene"]["duplicate_title_groups"][0]
+            self.assertEqual(dup_grp, {"scope_class": "private", "persona_id": "alpha", "halls": ["fact"], "count": 2})
+            ov = rep_p["l1_anchors"]["overflow_sample"][0]
+            self.assertEqual(ov["scope_class"], "private")
+            self.assertEqual(ov["persona_id"], "alpha")
+            for forbidden_key in ("wing", "room", "title", "body"):
+                self.assertNotIn(forbidden_key, ov)
+                self.assertNotIn(forbidden_key, dup_grp)
+            p_codes = {f["code"]: f for f in rep_p["findings"]}
+            self.assertEqual(
+                p_codes["duplicate_titles"]["targets"],
+                [{"scope_class": "private", "persona_id": "alpha", "halls": ["fact"], "count": 2}],
+            )
+            self.assertEqual(
+                p_codes["untagged_drawers"]["targets"],
+                [{"scope_class": "private", "persona_id": "alpha", "halls": ["fact"], "count": 3}],
+            )
+            self.assertIn("사적 persona:alpha (fact) · 2건", cli_text)
+            self.assertIn("사적 persona:alpha (fact) · 3건", cli_text)
 
 
 if __name__ == "__main__":
