@@ -1,4 +1,4 @@
-"""Official Method of Loci RisuAI Plugin API v3 (`.js`, v2.5.0) builder.
+"""Official Method of Loci RisuAI Plugin API v3 (`.js`, v2.6.0) builder.
 
 Unified Plugin + Module architecture (zero per-persona `.charx` cards):
 - Strictly read-only inside RisuAI (zero `dbWrite` calls); uses `X-Loci-Hub-Token` header to avoid
@@ -51,7 +51,7 @@ def build_loci_plugin_js(
     default_companion: str = "angela",
     timeout_ms: int = DEFAULT_FAIL_OPEN_TIMEOUT_MS,
 ) -> str:
-    """Generates the standalone RisuAI Plugin API v3 `.js` script (v2.5.0)."""
+    """Generates the standalone RisuAI Plugin API v3 `.js` script (v2.6.0)."""
     clean_url = str(hub_url or DEFAULT_HUB_URL).strip().rstrip("/") or DEFAULT_HUB_URL
     clean_order = [slugify_persona_id(c) for c in companion_order if slugify_persona_id(c)]
     if not clean_order:
@@ -75,6 +75,7 @@ def build_loci_plugin_js(
 //@arg max_prompt_tokens string {{{{name::Max Prompt Tokens (0 = Hub default 6000)}}}}{{{{placeholder::6000}}}}
 //@arg max_wakeup_tokens string {{{{name::Max Wakeup Tokens (0 = Hub default 1200)}}}}{{{{placeholder::1200}}}}
 //@arg reminder_lines string {{{{name::Dynamic Reminder Lines (2-4)}}}}{{{{placeholder::2}}}}
+//@arg debug_wire_diag string {{{{name::Wire Cache Console Log (1 = ON)}}}}{{{{placeholder::0}}}}
 
 (() => {{
   const PLUGIN_NAME = {json.dumps(PLUGIN_NAME, ensure_ascii=False)};
@@ -95,8 +96,17 @@ def build_loci_plugin_js(
   const DEFAULT_LAYOUT_MODE = "split";
   const DEFAULT_MAX_PROMPT_TOKENS = 6000;
   const DEFAULT_MAX_WAKEUP_TOKENS = 1200;
-  const DEFAULT_MAX_RECALL_SNIPPET_TOKENS = 240;
+  const DEFAULT_MAX_RECALL_SNIPPET_TOKENS = 140;
+  const DEFAULT_MAX_RECALL_TOKENS = 700;
+  const DEFAULT_RECALL_LIMIT = 4;
   const DEFAULT_REMINDER_LINES = 2;
+  const WIRE_DIAG_STAGE = "after_loci_inject";
+  const WIRE_DIAG_NOTICE = "관측 지점 기준(after_loci_inject) — 이후 훅·request 트리거·HTTP body interceptor 변경은 보이지 않음";
+  const MODE_SWITCH_TTL_MS = 300000;
+  const LEGACY_BEFORE_CHAR_MARKERS = [
+    "[Method of Loci — RP Direct Guest Participation Protocol]",
+    "[Method of Loci — Pure OOC Direct Conversation Protocol]",
+  ];
   const MOOD_TAG_RE = /<loci[_-]mood>\\s*([a-zA-Z0-9_-]{{1,48}})\\s*<\\/loci[_-]mood>/i;
   const EXPLICIT_OOC_TAG_RE = /<loci[_-]ooc\\b[^>]*>[\\s\\S]*?<\\/loci[_-]ooc>/i;
   const LAST_PERSONA_CACHE_KEY = "loci_last_persona_cache_v2";
@@ -133,6 +143,199 @@ def build_loci_plugin_js(
       h2 = Math.imul(h2, 0x85ebca6b);
     }}
     return ((h1 >>> 0).toString(16).padStart(8, "0") + (h2 >>> 0).toString(16).padStart(8, "0"));
+  }}
+
+  function fnvAccCreate() {{
+    return {{ h1: 0x811c9dc5, h2: 0x9e3779b9, idx: 0 }};
+  }}
+
+  function fnvAccUpdate(acc, rawStr) {{
+    const s = String(rawStr === undefined || rawStr === null ? "" : rawStr);
+    let h1 = acc.h1;
+    let h2 = acc.h2;
+    let idx = acc.idx;
+    for (let i = 0; i < s.length; i++) {{
+      const c = s.charCodeAt(i);
+      h1 ^= c;
+      h1 = Math.imul(h1, 0x01000193);
+      h2 ^= c + idx;
+      h2 = Math.imul(h2, 0x85ebca6b);
+      idx += 1;
+    }}
+    acc.h1 = h1;
+    acc.h2 = h2;
+    acc.idx = idx;
+  }}
+
+  function fnvAccDigest12(acc) {{
+    return ((acc.h1 >>> 0).toString(16).padStart(8, "0") + (acc.h2 >>> 0).toString(16).padStart(8, "0")).slice(0, 12);
+  }}
+
+  function hashMessageIntoAcc(acc, msg) {{
+    if (!msg || typeof msg !== "object") {{
+      fnvAccUpdate(acc, "<null>");
+      return;
+    }}
+    fnvAccUpdate(acc, msg.role || "");
+    fnvAccUpdate(acc, "\\u001f");
+    if (msg.cache_control) {{
+      fnvAccUpdate(acc, `cc:${{typeof msg.cache_control === "object" ? String(msg.cache_control.type || "1") : "1"}}`);
+      fnvAccUpdate(acc, "\\u001f");
+    }}
+    if (typeof msg.content === "string") {{
+      fnvAccUpdate(acc, msg.content);
+    }} else if (Array.isArray(msg.content)) {{
+      for (const part of msg.content) {{
+        fnvAccUpdate(acc, "\\u001e");
+        if (typeof part === "string") {{
+          fnvAccUpdate(acc, part);
+        }} else if (part && typeof part === "object") {{
+          fnvAccUpdate(acc, part.type || "");
+          fnvAccUpdate(acc, ":");
+          if (part.cache_control) {{
+            fnvAccUpdate(acc, `cc=${{typeof part.cache_control === "object" ? String(part.cache_control.type || "1") : "1"}};`);
+          }}
+          if (typeof part.text === "string") {{
+            fnvAccUpdate(acc, part.text);
+          }}
+        }}
+      }}
+    }} else {{
+      fnvAccUpdate(acc, String(msg.content || ""));
+    }}
+    fnvAccUpdate(acc, "\\u001d");
+  }}
+
+  function messageContainsLegacyBeforeCharMarker(msg) {{
+    if (!msg || typeof msg !== "object") return false;
+    if (typeof msg.content === "string") {{
+      for (const mk of LEGACY_BEFORE_CHAR_MARKERS) {{
+        if (msg.content.includes(mk)) return true;
+      }}
+      return false;
+    }}
+    if (Array.isArray(msg.content)) {{
+      for (const part of msg.content) {{
+        if (part && typeof part === "object" && typeof part.text === "string") {{
+          for (const mk of LEGACY_BEFORE_CHAR_MARKERS) {{
+            if (part.text.includes(mk)) return true;
+          }}
+        }}
+      }}
+    }}
+    return false;
+  }}
+
+  function isLociStaticBlockMessage(msg) {{
+    if (!msg || msg.role !== "system" || typeof msg.content !== "string") return false;
+    const t = msg.content.trim();
+    return t.startsWith(MEMORY_STATIC_OPEN_TAG) && t.endsWith(MEMORY_STATIC_CLOSE_TAG);
+  }}
+
+  function computeWirePrefixSnapshot(messages, originMode) {{
+    const t0 = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+    if (!Array.isArray(messages) || messages.length === 0) {{
+      return {{
+        stage: WIRE_DIAG_STAGE,
+        originMode: String(originMode || ""),
+        lociStaticIdx: -1,
+        staticBound: -1,
+        segHashes: [],
+        beforeLociHash: "",
+        lociStaticWireHash: "",
+        wirePrefixHash: "",
+        legacyBeforeChar: false,
+        elapsedMs: 0,
+      }};
+    }}
+    let lociStaticIdx = -1;
+    let leadingSysEnd = -1;
+    let inLeadingSys = true;
+    for (let i = 0; i < messages.length; i++) {{
+      const m = messages[i];
+      if (inLeadingSys) {{
+        if (m && m.role === "system") leadingSysEnd = i;
+        else inLeadingSys = false;
+      }}
+      if (lociStaticIdx < 0 && isLociStaticBlockMessage(m)) {{
+        lociStaticIdx = i;
+      }}
+    }}
+    const staticBound = lociStaticIdx >= 0 ? lociStaticIdx : leadingSysEnd;
+    if (staticBound < 0) {{
+      const tEnd = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+      return {{
+        stage: WIRE_DIAG_STAGE,
+        originMode: String(originMode || ""),
+        lociStaticIdx,
+        staticBound: -1,
+        segHashes: [],
+        beforeLociHash: "",
+        lociStaticWireHash: "",
+        wirePrefixHash: "",
+        legacyBeforeChar: false,
+        elapsedMs: Math.round((tEnd - t0) * 100) / 100,
+      }};
+    }}
+    const rolling = fnvAccCreate();
+    const segHashes = [];
+    let legacyBeforeChar = false;
+    const preEnd = lociStaticIdx >= 0 ? lociStaticIdx - 1 : leadingSysEnd;
+    for (let i = 0; i <= staticBound; i++) {{
+      const m = messages[i];
+      hashMessageIntoAcc(rolling, m);
+      segHashes.push(fnvAccDigest12(rolling));
+      if (!legacyBeforeChar && i <= preEnd && messageContainsLegacyBeforeCharMarker(m)) {{
+        legacyBeforeChar = true;
+      }}
+    }}
+    let lociStaticWireHash = "";
+    if (lociStaticIdx >= 0) {{
+      const iso = fnvAccCreate();
+      hashMessageIntoAcc(iso, messages[lociStaticIdx]);
+      lociStaticWireHash = fnvAccDigest12(iso);
+    }}
+    const t1 = typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
+    return {{
+      stage: WIRE_DIAG_STAGE,
+      originMode: String(originMode || ""),
+      lociStaticIdx,
+      staticBound,
+      segHashes,
+      beforeLociHash: lociStaticIdx > 0 ? segHashes[lociStaticIdx - 1] : "",
+      lociStaticWireHash,
+      wirePrefixHash: segHashes[staticBound] || "",
+      legacyBeforeChar,
+      elapsedMs: Math.round((t1 - t0) * 100) / 100,
+    }};
+  }}
+
+  function compareWireSnapshots(prev, curr) {{
+    if (
+      !prev ||
+      !curr ||
+      curr.lociStaticIdx < 0 ||
+      prev.lociStaticIdx < 0 ||
+      curr.segHashes.length === 0 ||
+      prev.segHashes.length === 0
+    ) {{
+      return {{ status: "unknown", firstDiffIndex: -1 }};
+    }}
+    const maxLen = Math.max(prev.segHashes.length, curr.segHashes.length);
+    let firstDiffIndex = -1;
+    for (let i = 0; i < maxLen; i++) {{
+      if (prev.segHashes[i] !== curr.segHashes[i]) {{
+        firstDiffIndex = i;
+        break;
+      }}
+    }}
+    if (firstDiffIndex === -1) {{
+      return {{ status: "stable", firstDiffIndex: -1 }};
+    }}
+    if (firstDiffIndex < curr.lociStaticIdx || prev.beforeLociHash !== curr.beforeLociHash) {{
+      return {{ status: "drift_before_loci", firstDiffIndex }};
+    }}
+    return {{ status: "drift_in_loci", firstDiffIndex }};
   }}
 
   function parseDefaultVar(defaultVariables, key) {{
@@ -584,6 +787,8 @@ def build_loci_plugin_js(
     const lastResolvedPersonaByChat = new Map();
     const lastStagedMetaByChat = new Map();
     const lastSyncedMoodByChat = new Map();
+    const lastWireSnapByChat = new Map();
+    const lastModeMetaByChat = new Map();
     const inFlightByChat = new Map();
     const pendingAutoCommitTimers = new Map();
     const uiIds = [];
@@ -617,6 +822,19 @@ def build_loci_plugin_js(
       lastTransport: "",
       lastStaticHash: "",
       lastTokenSummary: "",
+      wireStage: WIRE_DIAG_STAGE,
+      wireStatus: "unknown",
+      wireFirstDiffIndex: -1,
+      wireBeforeLociHash: "",
+      wirePrefixHash: "",
+      wireLociStaticHash: "",
+      wireHashElapsedMs: 0,
+      wireNotice: WIRE_DIAG_NOTICE,
+      legacyBeforeCharDetected: false,
+      modeSwitchCount: 0,
+      modeSwitchWithin5mCount: 0,
+      lastModeSwitchGapMs: -1,
+      sameModeTurnGapMs: -1,
       cachePluginDetected: false,
       lastCacheWarning: "",
       updatedAt: "",
@@ -703,6 +921,7 @@ def build_loci_plugin_js(
       let rawMaxPromptTok = DEFAULT_MAX_PROMPT_TOKENS;
       let rawMaxWakeTok = DEFAULT_MAX_WAKEUP_TOKENS;
       let rawRemLines = DEFAULT_REMINDER_LINES;
+      let debugWireDiag = false;
       try {{
         const u = await api.getArgument("hub_url");
         if (u) rawUrl = String(u).trim();
@@ -740,6 +959,11 @@ def build_loci_plugin_js(
           if (Number.isFinite(parsed)) rawRemLines = Math.max(2, Math.min(4, Math.round(parsed)));
         }}
       }} catch {{}}
+      try {{
+        const dw = await api.getArgument("debug_wire_diag");
+        const normDw = String(dw === undefined || dw === null ? "" : dw).trim().toLowerCase();
+        debugWireDiag = normDw === "1" || normDw === "true";
+      }} catch {{}}
       return {{
         hubUrl: (rawUrl || DEFAULT_HUB_URL).replace(/\\/+$/, ""),
         hubToken: rawToken,
@@ -748,6 +972,7 @@ def build_loci_plugin_js(
         maxPromptTokens: Math.max(200, Math.min(16000, rawMaxPromptTok)),
         maxWakeupTokens: Math.max(240, Math.min(6000, rawMaxWakeTok)),
         reminderLines: Math.max(2, Math.min(4, rawRemLines)),
+        debugWireDiag,
       }};
     }}
 
@@ -1269,9 +1494,11 @@ def build_loci_plugin_js(
                   max_prompt_tokens: cfg.maxPromptTokens || DEFAULT_MAX_PROMPT_TOKENS,
                   max_wakeup_tokens: cfg.maxWakeupTokens || DEFAULT_MAX_WAKEUP_TOKENS,
                   max_recall_snippet_tokens: DEFAULT_MAX_RECALL_SNIPPET_TOKENS,
+                  max_recall_tokens: DEFAULT_MAX_RECALL_TOKENS,
                   max_wakeup_chars: 1100,
                   max_prompt_chars: 8000,
-                  recall_limit: 6,
+                  recall_limit: DEFAULT_RECALL_LIMIT,
+                  include_map: false,
                   include_prompt: routing.originMode !== "companion_card",
                 }},
                 cfg
@@ -1359,6 +1586,13 @@ def build_loci_plugin_js(
             routing.originMode === "pure_ooc" || routing.originMode === "rp_guest"
               ? "tail"
               : "after_system";
+          diag.wireStage = WIRE_DIAG_STAGE;
+          diag.wireStatus = "unknown";
+          diag.wireFirstDiffIndex = -1;
+          diag.wireBeforeLociHash = "";
+          diag.wirePrefixHash = "";
+          diag.wireLociStaticHash = "";
+          diag.legacyBeforeCharDetected = false;
           return injectLociMemoryNonInvasive(messages, injectedText, {{ position: injectPos }});
         }}
         const splitOut = injectLociMemorySplit(messages, staticPrefixText, dynamicTailText);
@@ -1370,6 +1604,52 @@ def build_loci_plugin_js(
         }} else {{
           diag.cachePluginDetected = false;
           diag.lastCacheWarning = "";
+        }}
+        // Local-only read-only wire prefix diagnostics (zero message text, zero Hub upload)
+        const wireKey = chatId || "__global__";
+        const nowMs = Date.now();
+        const prevModeMeta = lastModeMetaByChat.get(wireKey);
+        if (prevModeMeta) {{
+          const gapMs = Math.max(0, nowMs - prevModeMeta.ts);
+          if (prevModeMeta.originMode !== routing.originMode) {{
+            diag.modeSwitchCount += 1;
+            diag.lastModeSwitchGapMs = gapMs;
+            if (gapMs <= MODE_SWITCH_TTL_MS) {{
+              diag.modeSwitchWithin5mCount += 1;
+            }}
+          }} else {{
+            diag.sameModeTurnGapMs = gapMs;
+          }}
+        }}
+        lastModeMetaByChat.set(wireKey, {{ originMode: routing.originMode, ts: nowMs }});
+
+        const wireSnap = computeWirePrefixSnapshot(splitOut.messages, routing.originMode);
+        const prevWireSnap = lastWireSnapByChat.get(wireKey) || null;
+        const wireCmp = compareWireSnapshots(prevWireSnap, wireSnap);
+        lastWireSnapByChat.set(wireKey, wireSnap);
+
+        diag.wireStage = wireSnap.stage;
+        diag.wireStatus = wireCmp.status;
+        diag.wireFirstDiffIndex = wireCmp.firstDiffIndex;
+        diag.wireBeforeLociHash = wireSnap.beforeLociHash;
+        diag.wirePrefixHash = wireSnap.wirePrefixHash;
+        diag.wireLociStaticHash = wireSnap.lociStaticWireHash;
+        diag.wireHashElapsedMs = wireSnap.elapsedMs;
+        diag.legacyBeforeCharDetected = wireSnap.legacyBeforeChar;
+        if (wireSnap.legacyBeforeChar) {{
+          const legacyWarn = "구버전 before_char 로어북 감지 · 모드 전환 시 상단 캐시 변동 가능";
+          diag.lastCacheWarning = diag.lastCacheWarning ? `${{diag.lastCacheWarning}} · ${{legacyWarn}}` : legacyWarn;
+        }}
+        if (cfg.debugWireDiag) {{
+          const logMsg =
+            `[loci-wire] stage=${{diag.wireStage}} status=${{diag.wireStatus}} diff=${{diag.wireFirstDiffIndex}} ` +
+            `pre=${{diag.wireBeforeLociHash || "-"}} static=${{diag.wireLociStaticHash || "-"}} wire=${{diag.wirePrefixHash || "-"}} ` +
+            `ms=${{diag.wireHashElapsedMs}} legacy=${{diag.legacyBeforeCharDetected ? 1 : 0}} ` +
+            `sw=${{diag.modeSwitchCount}}(5m:${{diag.modeSwitchWithin5mCount}})`;
+          try {{
+            if (typeof api.log === "function") void api.log(logMsg);
+            else if (typeof console !== "undefined" && typeof console.info === "function") console.info(logMsg);
+          }} catch {{}}
         }}
         return splitOut.messages;
     }}
@@ -1737,7 +2017,18 @@ def build_loci_plugin_js(
         (diag.lastFailureCode ? ` · fail=${{diag.lastFailureCode}}` : "") +
         (diag.lastQuery ? ` · query="${{diag.lastQuery}}"` : "") +
         (diag.lastError ? ` · error=${{diag.lastError}}` : "");
-      badge.textContent = `${{modLine}}\\n${{studioLine}}\\n${{hookLine}}`;
+      const wireStatusLabels = {{
+        stable: "안정",
+        drift_before_loci: "Loci 앞 구간 변동",
+        drift_in_loci: "Loci 구간 변동",
+        unknown: "판정 불가",
+      }};
+      const wireLine =
+        `와이어 진단(${{diag.wireStage}}): 상태=${{wireStatusLabels[diag.wireStatus] || diag.wireStatus}} · ` +
+        `diff=${{diag.wireFirstDiffIndex}} · pre=${{diag.wireBeforeLociHash || "-"}} · wire=${{diag.wirePrefixHash || "-"}} · ` +
+        `ms=${{diag.wireHashElapsedMs}} · 전환=${{diag.modeSwitchCount}}(5분내:${{diag.modeSwitchWithin5mCount}}) · ` +
+        `구로어북=${{diag.legacyBeforeCharDetected ? "감지" : "없음"}} (${{diag.wireNotice}})`;
+      badge.textContent = `${{modLine}}\\n${{studioLine}}\\n${{hookLine}}\\n${{wireLine}}`;
 
       const makeField = (labelText, value, type, placeholder) => {{
         const box = document.createElement("div");
@@ -1983,6 +2274,8 @@ def build_loci_plugin_js(
       detectRuntimeCapabilities,
       classifyHubFailure,
       detectExternalCacheControl,
+      computeWirePrefixSnapshot,
+      compareWireSnapshots,
       extractLastUserQuery,
       extractMoodTag,
       createLociRuntime,

@@ -37,7 +37,10 @@ HUB_API_VERSION = "v1"
 DEFAULT_MAX_PROMPT_TOKENS = 6000
 DEFAULT_MAX_WAKEUP_STATIC_TOKENS = 600
 DEFAULT_MAX_WAKEUP_DYNAMIC_TOKENS = 600
-DEFAULT_MAX_RECALL_SNIPPET_TOKENS = 240
+DEFAULT_MAX_RECALL_SNIPPET_TOKENS = 140
+DEFAULT_MAX_RECALL_TOKENS = 700
+DEFAULT_RECALL_LIMIT = 4
+_WAKEUP_ITEM_ID_RE = re.compile(r"^- #(\d+)\b")
 ADGUARD_WFP_HINT = (
     "Windows에서 AdGuard(WFP 드라이버)나 로컬 프록시가 127.0.0.1 통신을 가로챌 경우 "
     "AdGuard 네트워크 설정에서 로컬 루프백 또는 Node/Python 실행 파일을 필터링 예외에 추가하십시오."
@@ -178,6 +181,41 @@ def _select_risuai_recall_rows(
             _try_pick(row, enforce_dev_cap=False, enforce_ooc_cap=True)
 
     return chosen
+
+
+def _strip_duplicate_wakeup_titles(dynamic_text: str, recall_ids: set[int]) -> Tuple[str, int]:
+    """Reverse dedup: keeps full `recall` bodies intact and omits duplicate title-only lines
+    from `wakeup_dynamic`, dropping any `L1[...]:` section header that becomes empty.
+    """
+    raw = str(dynamic_text or "").strip()
+    if not raw or not recall_ids:
+        return raw, 0
+
+    lines = raw.splitlines()
+    out_lines: List[str] = []
+    omitted = 0
+    idx = 0
+    while idx < len(lines):
+        ln = lines[idx]
+        if ln.startswith("L1[") and ln.endswith(":"):
+            header = ln
+            idx += 1
+            kept_items: List[str] = []
+            while idx < len(lines) and lines[idx].startswith("- "):
+                item = lines[idx]
+                m = _WAKEUP_ITEM_ID_RE.match(item)
+                if m and int(m.group(1)) in recall_ids:
+                    omitted += 1
+                else:
+                    kept_items.append(item)
+                idx += 1
+            if kept_items:
+                out_lines.append(header)
+                out_lines.extend(kept_items)
+            continue
+        out_lines.append(ln)
+        idx += 1
+    return "\n".join(out_lines).strip(), omitted
 
 
 def _header_get(headers: Mapping[str, str], name: str) -> str:
@@ -342,6 +380,7 @@ class HubRouter:
         req_wakeup_static_tokens = _opt_pos_int("max_wakeup_static_tokens")
         req_wakeup_dynamic_tokens = _opt_pos_int("max_wakeup_dynamic_tokens")
         req_recall_snip_tokens = _opt_pos_int("max_recall_snippet_tokens")
+        req_max_recall_tokens = _opt_pos_int("max_recall_tokens")
         use_token_budget = any(
             v is not None
             for v in (
@@ -350,12 +389,21 @@ class HubRouter:
                 req_wakeup_static_tokens,
                 req_wakeup_dynamic_tokens,
                 req_recall_snip_tokens,
+                req_max_recall_tokens,
             )
         )
         budget_mode = "tokens" if use_token_budget else "chars"
 
         raw_layout = str(body.get("layout_mode") or "split").strip().lower()
         layout_mode = "legacy_tail" if raw_layout == "legacy_tail" else "split"
+        is_legacy_call = (layout_mode == "legacy_tail") or (not use_token_budget)
+        raw_include_map = body.get("include_map")
+        if raw_include_map is None:
+            include_map = is_legacy_call
+        elif isinstance(raw_include_map, bool):
+            include_map = raw_include_map
+        else:
+            include_map = str(raw_include_map).strip().lower() in ("1", "true", "yes", "on")
         raw_rem_lines = body.get("reminder_lines")
         try:
             reminder_lines = max(2, min(4, int(raw_rem_lines))) if raw_rem_lines is not None else 2
@@ -388,7 +436,12 @@ class HubRouter:
             if req_recall_snip_tokens is not None
             else DEFAULT_MAX_RECALL_SNIPPET_TOKENS
         )
-        recall_limit = max(1, min(12, int(body.get("recall_limit") or 6)))
+        max_recall_tokens = (
+            max(120, min(2000, req_max_recall_tokens))
+            if req_max_recall_tokens is not None
+            else DEFAULT_MAX_RECALL_TOKENS
+        )
+        recall_limit = max(1, min(12, int(body.get("recall_limit") or DEFAULT_RECALL_LIMIT)))
         query_text = str(body.get("query") or "").strip()
 
         def _norm_lf(s: str) -> str:
@@ -540,36 +593,27 @@ class HubRouter:
         dynamic_sections.append(time_anchor_block)
 
         recall_block = ""
+        recall_rows: List[Dict[str, Any]] = []
+        recall_dropped_by_budget = 0
+        wakeup_dedup_omitted = 0
+        wakeup_chars = 0
+        eff_wakeup_dynamic_tokens = 0
         with self._open_palace() as palace:
             roster_block = palace.registry.format_registered_roster()
             if roster_block:
                 sections.append(roster_block)
             sections.append(_STATIC_CONTINUITY_BLOCK)
 
-            wake = palace.wakeup(
-                persona=resolved_pid,
-                max_chars=max_wakeup_chars,
-                include_health_signal=False,
-                lounge_rooms=("main",),
-            )
-            if wake.get("text"):
-                sections.append(str(wake["text"]).strip())
-
             wake_split = palace.wakeup_split(
                 persona=resolved_pid,
                 max_static_tokens=max_wakeup_static_tokens,
                 max_dynamic_tokens=max_wakeup_dynamic_tokens,
+                include_map=include_map,
                 lounge_rooms=("main",),
             )
-            if wake_split.get("static_text"):
-                static_sections.append(str(wake_split["static_text"]).strip())
-            if roster_block:
-                static_sections.append(roster_block)
-            static_sections.append(_STATIC_CONTINUITY_BLOCK)
-            if wake_split.get("dynamic_text"):
-                dynamic_sections.append(str(wake_split["dynamic_text"]).strip())
 
-            recall_rows: List[Dict[str, Any]] = []
+            # Build recall first so reverse dedup preserves full recall bodies and omits duplicate
+            # title-only lines from wakeup_dynamic without ever touching static_prefix.
             if len(query_text) >= 2:
                 raw_rows = _select_risuai_recall_rows(
                     palace,
@@ -577,10 +621,10 @@ class HubRouter:
                     persona=resolved_pid,
                     limit=recall_limit,
                 )
-                recall_rows = _annotate_recall_origins(raw_rows)
-                if recall_rows:
+                annotated_rows = _annotate_recall_origins(raw_rows)
+                if annotated_rows:
                     r_lines = ["[LOCI RECALL]"]
-                    for row in recall_rows:
+                    for row in annotated_rows:
                         tags = {t.strip().lower() for t in str(row.get("tags") or "").split(",") if t.strip()}
                         if "rp_guest" in tags:
                             prefix = "[RP 체험] "
@@ -599,10 +643,51 @@ class HubRouter:
                             )["text"]
                         else:
                             snippet = raw_snip[:260]
-                        r_lines.append(f"- {date_tag}{prefix}{row.get('title') or ''}: {snippet}")
-                    recall_block = "\n".join(r_lines)
-                    sections.append(recall_block)
-                    dynamic_sections.append(recall_block)
+                        cand_line = f"- {date_tag}{prefix}{row.get('title') or ''}: {snippet}"
+                        if use_token_budget:
+                            cand_block = "\n".join(r_lines + [cand_line])
+                            if estimate_tokens(cand_block) > max_recall_tokens:
+                                # Strict whole-item tail drop (zero double-truncation, rank-order preserved)
+                                recall_dropped_by_budget = len(annotated_rows) - len(recall_rows)
+                                break
+                        recall_rows.append(row)
+                        r_lines.append(cand_line)
+                    if recall_rows:
+                        recall_block = "\n".join(r_lines)
+
+            kept_recall_ids = {int(r.get("id") or 0) for r in recall_rows if int(r.get("id") or 0) > 0}
+            wake_static_text = str(wake_split.get("static_text") or "").strip()
+            wake_dyn_raw = str(wake_split.get("dynamic_text") or "").strip()
+            wake_dyn_text, wakeup_dedup_omitted = _strip_duplicate_wakeup_titles(wake_dyn_raw, kept_recall_ids)
+            eff_wakeup_dynamic_tokens = estimate_tokens(wake_dyn_text) if wake_dyn_text else 0
+
+            if is_legacy_call:
+                wake = palace.wakeup(
+                    persona=resolved_pid,
+                    max_chars=max_wakeup_chars,
+                    include_map=include_map,
+                    include_health_signal=False,
+                    lounge_rooms=("main",),
+                )
+                if wake.get("text"):
+                    sections.append(str(wake["text"]).strip())
+                wakeup_chars = int(wake.get("char_count") or 0)
+            else:
+                wake_combined = "\n\n".join(t for t in (wake_static_text, wake_dyn_text) if t)
+                if wake_combined:
+                    sections.append(wake_combined)
+                wakeup_chars = len(wake_combined)
+
+            if wake_static_text:
+                static_sections.append(wake_static_text)
+            if roster_block:
+                static_sections.append(roster_block)
+            static_sections.append(_STATIC_CONTINUITY_BLOCK)
+            if wake_dyn_text:
+                dynamic_sections.append(wake_dyn_text)
+            if recall_block:
+                sections.append(recall_block)
+                dynamic_sections.append(recall_block)
 
         if mode_reminder:
             dynamic_sections.append(mode_reminder)
@@ -630,8 +715,12 @@ class HubRouter:
             "context_tokens": context_tokens,
             "prompt_tokens": prompt_tokens,
             "wakeup_static_tokens": int(wake_split.get("static_tokens") or 0),
-            "wakeup_dynamic_tokens": int(wake_split.get("dynamic_tokens") or 0),
+            "wakeup_dynamic_tokens": eff_wakeup_dynamic_tokens,
             "recall_tokens": recall_tokens,
+            "max_recall_tokens": max_recall_tokens if use_token_budget else 0,
+            "recall_dropped_by_budget": recall_dropped_by_budget,
+            "wakeup_dedup_omitted": wakeup_dedup_omitted,
+            "include_map": include_map,
             "cache_thresholds": evaluate_cache_thresholds(static_tokens),
             "dos_capped": dos_capped,
         }
@@ -662,7 +751,7 @@ class HubRouter:
             "dynamic_tail": dynamic_tail,
             "static_hash": static_hash,
             "token_usage": token_usage,
-            "wakeup_chars": int(wake.get("char_count") or 0),
+            "wakeup_chars": wakeup_chars,
             "recall_count": len(recall_rows),
             "prompt_truncation": prompt_truncation_meta,
             "available_personas": available_personas,
