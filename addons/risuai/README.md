@@ -17,15 +17,15 @@
 - 호환 설계 및 미실측: 원본 RisuAI 데스크톱·Node, 기타 Plugin API v3.0 호환 포크
 - 실험적 및 opt-in: `https://risuai.xyz` 공식 웹 (`Local Hub` 모달의 `PRESET` 버튼에서 명시적으로 활성화한 경우에만 허용하며, 브라우저 LNA·Mixed Content 정책에 따라 미보증)
 
-다른 포크에서 문제가 발생하면 설정 패널 상단의 `훅 진단 (v2.6.0)` 1줄 전체와 사용 중인 포크 이름 및 버전만 제보하면 원인 진단과 어댑터 보강이 가능합니다.
+다른 포크에서 문제가 발생하면 설정 패널 상단의 `훅 진단 (v2.6.1)` 1줄 전체와 사용 중인 포크 이름 및 버전만 제보하면 원인 진단과 어댑터 보강이 가능합니다.
 
 ## Generated Bundle
 
-Persona Studio 또는 CLI에서 `risuai` 애드온 동기화를 실행하면 페르소나별 캐릭터 카드 분리 없이 지정한 `export_dir`에 통합 플러그인, 범용 모듈, 규약 문서만 단일 버전(`RISUAI_BUNDLE_VERSION = 2.6.0`)으로 생성됩니다.
+Persona Studio 또는 CLI에서 `risuai` 애드온 동기화를 실행하면 페르소나별 캐릭터 카드 분리 없이 지정한 `export_dir`에 통합 플러그인, 범용 모듈, 규약 문서만 단일 버전(`RISUAI_BUNDLE_VERSION = 2.6.1`)으로 생성됩니다.
 
-- `method_of_loci_hub.js`: RisuAI Plugin API v3 플러그인 v2.6.0, 마스터 스위치 `loci_enabled` 연동 차단 가드, `nativeFetch`→루프백 `fetch` 2단 폴백 어댑터, `split` 2분할 캐시 최적화 주입(`<loci:memory:static>` 및 비-`system` `<loci:memory:dynamic>`), 외부 `cache_control` 블록 보존 및 선두 브레이크포인트 직전 슬롯 자동 편입, `max_recall_tokens=700`·`recall_limit=4`·`snippet=140`·`include_map=false` 기본 다이어트, 원문 비노출 동기 와이어 해시 진단(`stage='after_loci_inject'`, 4상태·`firstDiffIndex`·5분 내 모드 전환 카운터·구버전 `before_char` 경고·opt-in `debug_wire_diag`), 실패 사유 코드 1줄 진단, 응답 완료 시 `output` 리스너 및 `afterRequest` 후속 감시 기반 최신 턴 자동 저장, 지연 N-1·오프라인 재접속 최대 3턴 룩백 복구, 예비용 수동 즉시 저장 버튼 전담
-- `method_of_loci.risum`: 포켓리스 및 RisuAI 모듈 메뉴에서 바로 가져올 수 있는 독립 모듈 번들 v2.6.0
-- `method_of_loci.module.charx`: 불변 네임스페이스 `method_of_loci`, 내장 `module.risum`, 커스텀 토글 UI, RP 직접 참가 및 순수 OOC 프레임 규약, `<order>` 우선순위·CSS 토글 기반 표시 정리 정규식을 담은 범용 모듈 아카이브 v2.6.0
+- `method_of_loci_hub.js`: RisuAI Plugin API v3 플러그인 v2.6.1, 마스터 스위치 `loci_enabled` 연동 차단 가드, `nativeFetch`→루프백 `fetch` 2단 폴백 어댑터, `split` 2분할 캐시 최적화 주입(`<loci:memory:static>` 및 비-`system` `<loci:memory:dynamic>`), 외부 `cache_control` 블록 보존 및 선두 브레이크포인트 직전 슬롯 자동 편입, `max_recall_tokens=700`·`recall_limit=4`·`snippet=140`·`include_map=false` 기본 다이어트, 원문 비노출 동기 와이어 해시 진단(`stage='after_loci_inject'`, 4상태·`firstDiffIndex`·5분 내 모드 전환 카운터·구버전 `before_char` 경고·opt-in `debug_wire_diag`), 실패 사유 코드 1줄 진단, 응답 완료 시 `output` 리스너 및 `afterRequest` 후속 감시 기반 최신 턴 자동 저장, 지연 N-1·오프라인 재접속 최대 3턴 룩백 복구, 예비용 수동 즉시 저장 버튼 전담
+- `method_of_loci.risum`: 포켓리스 및 RisuAI 모듈 메뉴에서 바로 가져올 수 있는 독립 모듈 번들 v2.6.1
+- `method_of_loci.module.charx`: 불변 네임스페이스 `method_of_loci`, 내장 `module.risum`, 커스텀 토글 UI, RP 직접 참가 및 순수 OOC 프레임 규약, `<order>` 우선순위·CSS 토글 기반 표시 정리 정규식을 담은 범용 모듈 아카이브 v2.6.1
 - `PRESET_AUTHOR_CONTRACT.md`: 프리셋 제작자용 3줄 `moduleenabled` 협력 규약 문서
 
 ## Windows Native Node Portable Setup
@@ -44,7 +44,7 @@ Persona Studio 또는 CLI에서 `risuai` 애드온 동기화를 실행하면 페
 - Chromium · Edge 브라우저 환경의 Private Network Access 프리플라이트 요청도 로컬 허브가 검증된 로컬 출처에 한해 자동 허용합니다.
 - Windows에서 AdGuard WFP 드라이버가 `127.0.0.1` 루프백을 가로채면 AdGuard 네트워크 필터링 예외 목록에 로컬 루프백 또는 Node·Python 실행 파일을 등록합니다.
 
-## Plugin Arguments and Cache Layout (`v2.6.0`)
+## Plugin Arguments and Cache Layout (`v2.6.1`)
 
 RisuAI 기본 플러그인 인자 화면에서 아래 선택 항목을 조정할 수 있습니다.
 

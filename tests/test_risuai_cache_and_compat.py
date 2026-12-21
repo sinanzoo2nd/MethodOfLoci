@@ -379,7 +379,7 @@ class TestPluginV250NodeContracts(unittest.TestCase):
             default_companion="angela",
             timeout_ms=300,
         )
-        self.assertEqual(PLUGIN_VERSION, "2.6.0")
+        self.assertEqual(PLUGIN_VERSION, "2.6.1")
 
         with tempfile.TemporaryDirectory() as tmp:
             plugin_path = Path(tmp) / "loci_plugin.js"
@@ -396,7 +396,7 @@ class TestPluginV250NodeContracts(unittest.TestCase):
                 const mod = require({json.dumps(str(plugin_path))});
 
                 async function main() {{
-                  assert.strictEqual(mod.PLUGIN_VERSION, "2.6.0");
+                  assert.strictEqual(mod.PLUGIN_VERSION, "2.6.1");
                   assert.strictEqual(mod.isLoopbackUrl("http://127.0.0.1:8765/api/v1/health"), true);
                   assert.strictEqual(mod.isLoopbackUrl("http://localhost:8765/"), true);
                   assert.strictEqual(mod.isLoopbackUrl("http://[::1]:8765/"), true);

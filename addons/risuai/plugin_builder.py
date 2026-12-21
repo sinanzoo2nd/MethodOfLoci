@@ -1,4 +1,4 @@
-"""Official Method of Loci RisuAI Plugin API v3 (`.js`, v2.6.0) builder.
+"""Official Method of Loci RisuAI Plugin API v3 (`.js`, v2.6.1) builder.
 
 Unified Plugin + Module architecture (zero per-persona `.charx` cards):
 - Strictly read-only inside RisuAI (zero `dbWrite` calls); uses `X-Loci-Hub-Token` header to avoid
@@ -51,7 +51,7 @@ def build_loci_plugin_js(
     default_companion: str = "angela",
     timeout_ms: int = DEFAULT_FAIL_OPEN_TIMEOUT_MS,
 ) -> str:
-    """Generates the standalone RisuAI Plugin API v3 `.js` script (v2.6.0)."""
+    """Generates the standalone RisuAI Plugin API v3 `.js` script (v2.6.1)."""
     clean_url = str(hub_url or DEFAULT_HUB_URL).strip().rstrip("/") or DEFAULT_HUB_URL
     clean_order = [slugify_persona_id(c) for c in companion_order if slugify_persona_id(c)]
     if not clean_order:
@@ -109,7 +109,7 @@ def build_loci_plugin_js(
   ];
   const MOOD_TAG_RE = /<loci[_-]mood>\\s*([a-zA-Z0-9_-]{{1,48}})\\s*<\\/loci[_-]mood>/i;
   const EXPLICIT_OOC_TAG_RE = /<loci[_-]ooc\\b[^>]*>[\\s\\S]*?<\\/loci[_-]ooc>/i;
-  const LAST_PERSONA_CACHE_KEY = "loci_last_persona_cache_v2";
+  const PERSONA_CACHE_KEY_PREFIX = "loci_persona_cache_v3:";
   const OFFLINE_LOOKBACK_MAX_TURNS = 3;
   const DEFAULT_AUTO_COMMIT_DELAYS_MS = [350, 900, 1800];
   // RisuAI `beforeRequest` / `afterRequest` pass ModelModeExtended (`"model"` for main chat, `"submodel"`/`"memory"`/`"translate"` etc. for aux).
@@ -742,6 +742,37 @@ def build_loci_plugin_js(
     return {{ messages: cleaned, cacheInfo, insertedBeforeCacheControl }};
   }}
 
+  function buildOfflineFallback(originMode, personaId, cached) {{
+    const pid = slugifyId(personaId) || "";
+    const label = String((cached && cached.display_name) || pid || "companion").trim();
+    const l0 = String((cached && cached.l0_summary) || "").trim();
+    let staticText = "";
+    if (cached && pid) {{
+      staticText = l0
+        ? `[LOCI OFFLINE CACHE | persona=${{pid}}]\\nL0[${{pid}}]: ${{l0}}`
+        : `[LOCI OFFLINE CACHE | persona=${{pid}}]`;
+    }}
+    let dynamicText = "";
+    const cidAttr = pid || "active";
+    const idSuffix = pid ? ` (${{pid}})` : "";
+    if (originMode === "pure_ooc") {{
+      dynamicText =
+        `[LOCI OFFLINE MODE FALLBACK | mode=pure_ooc | companion=${{cidAttr}}]\\n` +
+        `- Local Hub temporarily unavailable; OVERRIDE the RP card for this turn and pause fictional RP or novel chapter formatting.\\n` +
+        `- Reply directly 1-on-1 with the user as ${{label}}${{idSuffix}} and do NOT substitute another persona.`;
+    }} else if (originMode === "rp_guest") {{
+      dynamicText =
+        `[LOCI OFFLINE MODE FALLBACK | mode=rp_guest | companion=${{cidAttr}}]\\n` +
+        `- Local Hub temporarily unavailable; stay in the RP scene as guest companion ${{label}}${{idSuffix}} and keep fictional RP separate from real-world memories.\\n` +
+        `- Append a brief single-paragraph <loci_ooc companion="${{cidAttr}}">...</loci_ooc> reflection at the end.`;
+    }} else if (originMode === "hybrid_ooc") {{
+      dynamicText =
+        `[LOCI OFFLINE MODE FALLBACK | mode=hybrid_ooc | companion=${{cidAttr}}]\\n` +
+        `- Local Hub temporarily unavailable; continue RP normally and append <loci_ooc companion="${{cidAttr}}">...</loci_ooc> as ${{label}}${{idSuffix}}.`;
+    }}
+    return {{ staticText, dynamicText }};
+  }}
+
   function extractMoodTag(text) {{
     const m = MOOD_TAG_RE.exec(String(text || ""));
     return m ? slugifyId(m[1]) : "";
@@ -880,33 +911,41 @@ def build_loci_plugin_js(
       return "";
     }}
 
-    async function readLastPersonaCache() {{
+    async function readPersonaCache(expectedPersonaId) {{
+      const expectedId = slugifyId(expectedPersonaId);
+      if (!expectedId) return null;
       try {{
         if (api.safeLocalStorage && typeof api.safeLocalStorage.getItem === "function") {{
-          const raw = await api.safeLocalStorage.getItem(LAST_PERSONA_CACHE_KEY);
+          const raw = await api.safeLocalStorage.getItem(`${{PERSONA_CACHE_KEY_PREFIX}}${{expectedId}}`);
           if (raw) {{
             const parsed = JSON.parse(String(raw));
-            if (parsed && parsed.persona_id && parsed.l0_summary) return parsed;
+            if (parsed && slugifyId(parsed.persona_id) === expectedId) {{
+              return {{
+                persona_id: expectedId,
+                display_name: String(parsed.display_name || expectedId),
+                l0_summary: String(parsed.l0_summary || ""),
+              }};
+            }}
           }}
         }}
       }} catch {{}}
       return null;
     }}
 
-    async function writeLastPersonaCache(personaId, displayName, l0Summary) {{
+    async function writePersonaCache(personaId, displayName, l0Summary) {{
+      const pid = slugifyId(personaId);
+      if (!pid) return;
       try {{
         if (
-          personaId &&
-          l0Summary &&
           api.safeLocalStorage &&
           typeof api.safeLocalStorage.setItem === "function"
         ) {{
           await api.safeLocalStorage.setItem(
-            LAST_PERSONA_CACHE_KEY,
+            `${{PERSONA_CACHE_KEY_PREFIX}}${{pid}}`,
             JSON.stringify({{
-              persona_id: String(personaId),
-              display_name: String(displayName || personaId),
-              l0_summary: String(l0Summary).slice(0, 320),
+              persona_id: pid,
+              display_name: String(displayName || pid),
+              l0_summary: String(l0Summary || "").slice(0, 320),
             }})
           );
         }}
@@ -1519,7 +1558,7 @@ def build_loci_plugin_js(
             if (chatId) {{
               lastResolvedPersonaByChat.set(chatId, resolvedPersona);
             }}
-            await writeLastPersonaCache(
+            await writePersonaCache(
               resolvedPersona,
               ctxRes.data.display_name,
               ctxRes.data.l0_summary
@@ -1528,16 +1567,26 @@ def build_loci_plugin_js(
             if (ctxRes.status === 0) {{
               hubReachable = false;
             }}
-            diag.lastContext = `FAIL (${{ctxRes.failureCode || ctxRes.error || "HTTP " + ctxRes.status}})`;
-            // Fail-open cushion: during brief hub restart in pure_ooc/rp_guest, provide cached L0 hint if present
-            if (routing.originMode === "pure_ooc" || routing.originMode === "rp_guest") {{
-              const cached = await readLastPersonaCache();
-              if (cached) {{
-                injectedText =
-                  `[LOCI OFFLINE CACHE | persona=${{cached.persona_id}}]\\n` +
-                  `L0[${{cached.persona_id}}]: ${{cached.l0_summary}}`;
-                staticPrefixText = injectedText;
-              }}
+            const baseFail = `FAIL (${{ctxRes.failureCode || ctxRes.error || "HTTP " + ctxRes.status}})`;
+            // Fail-open cushion: strictly key cache per persona (never borrow another persona's L0)
+            // and keep a lightweight mode override inside dynamicTailText so timeouts never break OOC.
+            if (
+              routing.originMode === "pure_ooc" ||
+              routing.originMode === "rp_guest" ||
+              routing.originMode === "hybrid_ooc"
+            ) {{
+              const expectedPersona =
+                routing.personaMode === "pinned" && routing.oocCompanionId
+                  ? routing.oocCompanionId
+                  : resolvedPersona;
+              const cached = await readPersonaCache(expectedPersona);
+              const fb = buildOfflineFallback(routing.originMode, expectedPersona, cached);
+              staticPrefixText = fb.staticText;
+              dynamicTailText = fb.dynamicText;
+              injectedText = [fb.staticText, fb.dynamicText].filter(Boolean).join("\\n\\n");
+              diag.lastContext = fb.staticText || fb.dynamicText ? `${{baseFail}} · fallback` : baseFail;
+            }} else {{
+              diag.lastContext = baseFail;
             }}
           }}
         }} else {{
@@ -2276,6 +2325,7 @@ def build_loci_plugin_js(
       detectExternalCacheControl,
       computeWirePrefixSnapshot,
       compareWireSnapshots,
+      buildOfflineFallback,
       extractLastUserQuery,
       extractMoodTag,
       createLociRuntime,

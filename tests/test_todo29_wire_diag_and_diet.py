@@ -450,13 +450,119 @@ class TestTodo29PluginWireDiagnosticsNode(unittest.TestCase):
                   assert.strictEqual(d4.legacyBeforeCharDetected, true);
                   assert.ok(d4.lastCacheWarning.includes("before_char"));
 
-                  // Scenario 6: 1.5s fail-open timeout leaves original messages untouched
-                  const h6 = makeHarness({{ chatId: "chat_offline", hubOffline: true }});
+                  // Scenario 6: 1.5s fail-open timeout preserves original messages unmutated,
+                  // injects lightweight mode override even without cached L0, and NEVER borrows another persona's cache
+                  const sharedLocalStore = new Map();
+                  sharedLocalStore.set("loci_last_persona_cache_v2", JSON.stringify({{
+                    persona_id: "beta",
+                    display_name: "Beta",
+                    l0_summary: "LEGACY_GLOBAL_BETA_L0",
+                  }}));
+                  sharedLocalStore.set("loci_persona_cache_v3:beta", JSON.stringify({{
+                    persona_id: "beta",
+                    display_name: "Beta",
+                    l0_summary: "BETA_ONLY_L0",
+                  }}));
+                  const makeOfflineHarness = (oocModeIdx, chatId, storeMap) => {{
+                    const api = {{
+                      safeLocalStorage: {{
+                        getItem: async (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+                        setItem: async (k, v) => {{ storeMap.set(k, String(v)); }},
+                      }},
+                      getArgument: async (k) => {{
+                        if (k === "hub_url") return "http://127.0.0.1:8765";
+                        if (k === "hub_token") return "loci_hub_test_tok";
+                        if (k === "default_companion") return "alpha";
+                        if (k === "layout_mode") return "split";
+                        return "";
+                      }},
+                      getCurrentCharacterIndex: async () => 0,
+                      getCurrentChatIndex: async () => 0,
+                      getCharacter: async () => ({{ chaId: "card1", name: "Card" }}),
+                      getChatFromIndex: async () => ({{ id: chatId, message: [{{ role: "user", data: "hi" }}] }}),
+                      parseRisuChat: async () => `1|1|${{oocModeIdx}}|1`, // pinned alpha
+                      nativeFetch: async () => new Promise(() => {{}}),
+                    }};
+                    return mod.createLociRuntime(api, {{ timeoutMs: 80 }});
+                  }};
+
                   const offMsgs = [{{ role: "system", content: "SYS" }}, {{ role: "user", content: "MSG" }}];
                   const offSnap = JSON.parse(JSON.stringify(offMsgs));
-                  const offOut = await h6.rt.handleBeforeRequest(offMsgs, "model");
-                  assert.deepStrictEqual(offOut, offSnap);
-                  assert.deepStrictEqual(offMsgs, offSnap);
+                  const rtOffPure = makeOfflineHarness(1, "chat_off_pure", sharedLocalStore);
+                  const offPureOut = await rtOffPure.handleBeforeRequest(offMsgs, "model");
+                  assert.deepStrictEqual(offMsgs, offSnap); // original never mutated
+                  const offPureText = JSON.stringify(offPureOut);
+                  assert.ok(!offPureText.includes("BETA_ONLY_L0"), "must never leak another persona v3 cache");
+                  assert.ok(!offPureText.includes("LEGACY_GLOBAL_BETA_L0"), "must never fall back to legacy global v2 cache");
+                  assert.ok(offPureText.includes("mode=pure_ooc | companion=alpha"));
+                  assert.ok(offPureText.includes("OVERRIDE the RP card"));
+                  assert.ok(rtOffPure.getDiagnostics().lastContext.includes("fallback"));
+
+                  // Empty l0_summary write for alpha must still persist alpha identity for offline cushion
+                  const storeAlphaEmpty = new Map();
+                  const hAlphaSave = {{
+                    store: storeAlphaEmpty,
+                    offline: false,
+                  }};
+                  const apiAlphaSave = {{
+                    safeLocalStorage: {{
+                      getItem: async (k) => (hAlphaSave.store.has(k) ? hAlphaSave.store.get(k) : null),
+                      setItem: async (k, v) => {{ hAlphaSave.store.set(k, String(v)); }},
+                    }},
+                    getArgument: async (k) => {{
+                      if (k === "hub_url") return "http://127.0.0.1:8765";
+                      if (k === "hub_token") return "loci_hub_test_tok";
+                      if (k === "default_companion") return "alpha";
+                      if (k === "layout_mode") return "split";
+                      return "";
+                    }},
+                    getCurrentCharacterIndex: async () => 0,
+                    getCurrentChatIndex: async () => 0,
+                    getCharacter: async () => ({{ chaId: "card1", name: "Card" }}),
+                    getChatFromIndex: async () => ({{ id: "chat_alpha_empty_l0", message: [{{ role: "user", data: "hi" }}] }}),
+                    parseRisuChat: async () => "1|1|0|1", // pinned alpha, rp_guest
+                    nativeFetch: async (url) => {{
+                      if (hAlphaSave.offline) return new Promise(() => {{}});
+                      if (url.endsWith("/api/v1/palace/context")) {{
+                        return {{
+                          ok: true,
+                          status: 200,
+                          text: async () => JSON.stringify({{
+                            ok: true,
+                            resolved_persona: "alpha",
+                            display_name: "AlphaDisplay",
+                            l0_summary: "",
+                            static_prefix: "STATIC_ALPHA",
+                            dynamic_tail: "DYN_ALPHA",
+                            context_text: "CTX_ALPHA",
+                            static_hash: "111122223333",
+                            recall_count: 0,
+                            token_usage: {{ static_tokens: 100, dynamic_tokens: 50, cache_thresholds: {{ "1024": false }} }},
+                          }}),
+                        }};
+                      }}
+                      return {{ ok: true, status: 200, text: async () => JSON.stringify({{ ok: true }}) }};
+                    }},
+                  }};
+                  const rtAlphaSave = mod.createLociRuntime(apiAlphaSave, {{ timeoutMs: 80 }});
+                  await rtAlphaSave.handleBeforeRequest(offMsgs, "model");
+                  assert.ok(storeAlphaEmpty.has("loci_persona_cache_v3:alpha"));
+                  hAlphaSave.offline = true;
+                  const offRpOut = await rtAlphaSave.handleBeforeRequest(offMsgs, "model");
+                  const offRpText = JSON.stringify(offRpOut);
+                  assert.ok(offRpText.includes("[LOCI OFFLINE CACHE | persona=alpha]"));
+                  assert.ok(offRpText.includes("mode=rp_guest | companion=alpha"));
+                  assert.ok(offRpText.includes("AlphaDisplay"));
+                  assert.ok(!offRpText.includes("L0[alpha]:")); // empty l0_summary omitted cleanly
+
+                  // Also verify buildOfflineFallback handles hybrid_ooc with cached L0
+                  const hybFb = mod.buildOfflineFallback("hybrid_ooc", "alpha", {{
+                    persona_id: "alpha",
+                    display_name: "AlphaDisplay",
+                    l0_summary: "Alpha summary",
+                  }});
+                  assert.ok(hybFb.staticText.includes("L0[alpha]: Alpha summary"));
+                  assert.ok(hybFb.dynamicText.includes("mode=hybrid_ooc | companion=alpha"));
 
                   // Scenario 7: v2.4.0 legacy_tail keeps wireStatus unknown (zero false green)
                   const h7 = makeHarness({{ chatId: "chat_v24", layoutMode: "legacy_tail" }});
