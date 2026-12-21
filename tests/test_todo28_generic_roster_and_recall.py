@@ -351,7 +351,7 @@ class TestTodo28GenericRosterAndRecall(unittest.TestCase):
             self.assertTrue(_is_tech_query("멤버E 퍼펫 v4.7.0"))
             self.assertFalse(_is_tech_query("오늘 멤버E랑 커피 얘기 어땠어?"))
             tech_sel = _select_risuai_recall_rows(p, query="멤버E v4.7.0", persona="member_a", limit=6)
-            self.assertIn(dev_rel["id"], [r["id"] for r in tech_sel[:2]])
+            self.assertEqual(tech_sel[0]["id"], dev_rel["id"])
             self.assertGreaterEqual(
                 sum(1 for r in tech_sel if _classify_recall_bucket(r)[0] == "dev_project"),
                 2,
