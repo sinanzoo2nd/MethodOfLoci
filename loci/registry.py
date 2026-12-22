@@ -1158,6 +1158,40 @@ class PersonaStore:
 
         return self.get_persona(pid) or meta
 
+    def update_persona_council_model(
+        self,
+        persona_id: str,
+        *,
+        council_model: Optional[str] = None,
+        council_effort: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Strictly updates ONLY `council_model` and/or `council_effort` in `meta.json` atomically."""
+        if council_model is None and council_effort is None:
+            raise ValueError("At least one of council_model or council_effort is required.")
+        self.ensure_initialized()
+        pid = slugify_persona_id(persona_id)
+        if not pid:
+            raise ValueError("persona_id is required.")
+        meta_path = self.persona_dir(pid) / "meta.json"
+        if not meta_path.is_file():
+            raise KeyError(f"Persona '{pid}' not found.")
+
+        raw = json.loads(meta_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raise ValueError(f"Corrupt meta.json for persona '{pid}'.")
+
+        if council_model is not None:
+            raw["council_model"] = normalize_council_model(council_model, strict=True)
+        if council_effort is not None:
+            raw["council_effort"] = normalize_council_effort(council_effort, strict=True)
+        _atomic_write_json(meta_path, raw)
+        return {
+            "ok": True,
+            "persona_id": pid,
+            "council_model": normalize_council_model(raw.get("council_model"), strict=False),
+            "council_effort": normalize_council_effort(raw.get("council_effort"), strict=False),
+        }
+
     def delete_persona(self, persona_id: str) -> bool:
         pid = slugify_persona_id(persona_id)
         pdir = self.persona_dir(pid)

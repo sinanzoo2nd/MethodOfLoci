@@ -52,6 +52,7 @@ ALL_SCOPES: Tuple[str, ...] = (
 REMOTE_DEFAULT_SCOPES: Tuple[str, ...] = (
     SCOPE_STAGE_READ,
     SCOPE_PERSONA_SWITCH,
+    SCOPE_PERSONA_MODEL,
     SCOPE_CHAT_CREATE,
 )
 
@@ -90,12 +91,17 @@ SCOPE_ROUTE_RULES: Tuple[Tuple[str, str, str, str, str], ...] = (
     ("hub", "GET", "exact", "/api/hub/status", SCOPE_HUB_ADMIN),
     ("hub", "POST", "exact", "/api/hub/token/rotate", SCOPE_HUB_ADMIN),
     ("hub", "POST", "exact", "/api/hub/quarantine/resolve", SCOPE_HUB_ADMIN),
+    ("hub", "GET", "exact", "/api/daemon/status", SCOPE_HUB_ADMIN),
+    ("hub", "POST", "exact", "/api/daemon/shutdown", SCOPE_HUB_ADMIN),
+    ("hub", "POST", "exact", "/api/personas/council-model", SCOPE_HUB_ADMIN),
     # ── Remote listener (8766): Stage/PWA/Mobile only; hub:admin & /api/v1/* denied ──
     ("remote", "OPTIONS", "prefix", "/api/v1/", DENY_LOCAL_HUB_ONLY),
     ("remote", "GET", "prefix", "/api/v1/", DENY_LOCAL_HUB_ONLY),
     ("remote", "POST", "prefix", "/api/v1/", DENY_LOCAL_HUB_ONLY),
     ("remote", "POST", "exact", "/api/hub/token/rotate", DENY_LOCAL_HUB_ONLY),
     ("remote", "POST", "exact", "/api/hub/quarantine/resolve", DENY_LOCAL_HUB_ONLY),
+    ("remote", "GET", "exact", "/api/daemon/status", DENY_LOCAL_HUB_ONLY),
+    ("remote", "POST", "exact", "/api/daemon/shutdown", DENY_LOCAL_HUB_ONLY),
     ("remote", "GET", "exact", "/healthz", PUBLIC_ACCESS),
     ("remote", "GET", "exact", "/manifest.json", PUBLIC_ACCESS),
     ("remote", "GET", "exact", "/api/app-icon.png", PUBLIC_ACCESS),
@@ -123,6 +129,7 @@ SCOPE_ROUTE_RULES: Tuple[Tuple[str, str, str, str, str], ...] = (
     ("remote", "POST", "exact", "/api/mood", SCOPE_PERSONA_SWITCH),
     ("remote", "POST", "exact", "/api/council/prefs", SCOPE_PERSONA_SWITCH),
     ("remote", "POST", "exact", "/api/projects/alias", SCOPE_PERSONA_SWITCH),
+    ("remote", "POST", "exact", "/api/personas/council-model", SCOPE_PERSONA_MODEL),
     ("remote", "POST", "exact", "/api/conversations/create", SCOPE_CHAT_CREATE),
     # ── Sidecar listener (host AUX_PANE): full Stage + Hub routes with scoped metadata ──
     ("sidecar", "OPTIONS", "prefix", "/api/v1/", PUBLIC_ACCESS),
@@ -152,10 +159,13 @@ SCOPE_ROUTE_RULES: Tuple[Tuple[str, str, str, str, str], ...] = (
     ("sidecar", "POST", "exact", "/api/mood", SCOPE_PERSONA_SWITCH),
     ("sidecar", "POST", "exact", "/api/council/prefs", SCOPE_PERSONA_SWITCH),
     ("sidecar", "POST", "exact", "/api/projects/alias", SCOPE_PERSONA_SWITCH),
+    ("sidecar", "POST", "exact", "/api/personas/council-model", SCOPE_PERSONA_MODEL),
     ("sidecar", "POST", "exact", "/api/conversations/create", SCOPE_CHAT_CREATE),
     ("sidecar", "GET", "exact", "/api/hub/status", SCOPE_HUB_ADMIN),
     ("sidecar", "POST", "exact", "/api/hub/token/rotate", SCOPE_HUB_ADMIN),
     ("sidecar", "POST", "exact", "/api/hub/quarantine/resolve", SCOPE_HUB_ADMIN),
+    ("sidecar", "GET", "exact", "/api/daemon/status", SCOPE_HUB_ADMIN),
+    ("sidecar", "POST", "exact", "/api/daemon/shutdown", SCOPE_HUB_ADMIN),
     ("sidecar", "GET", "exact", "/api/v1/health", PUBLIC_ACCESS),
     ("sidecar", "GET", "exact", "/api/v1/personas", SCOPE_PALACE_READ),
     ("sidecar", "GET", "exact", "/api/v1/palace/quarantine", SCOPE_PALACE_READ),

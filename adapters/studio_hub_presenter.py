@@ -172,8 +172,42 @@ class StudioHubQuarantinePresenter:
         with self._lock:
             self._last_copied_token = ""
 
+    def _admin_json_request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: Optional[Dict[str, Any]] = None,
+        timeout: float = 1.2,
+    ) -> Optional[Dict[str, Any]]:
+        """Calls a loopback `hub:admin` endpoint on `loci-daemon` using `X-Loci-Admin-Token`."""
+        admin_tok = self.auth_store.get_admin_token()
+        if not admin_tok:
+            return None
+        url = f"{self.base_url}{path}"
+        hdrs = {
+            "Host": f"{self.hub_host}:{self.hub_port}",
+            "X-Loci-Admin-Token": admin_tok,
+        }
+        raw_body: Optional[bytes] = None
+        if body is not None:
+            raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(url, data=raw_body, method=method, headers=hdrs)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                data = json.loads(raw) if raw.strip() else {}
+                return data if isinstance(data, dict) else None
+        except Exception:
+            return None
+
     def load_snapshot_sync(self, *, limit: int = 50) -> Dict[str, Any]:
-        """Collects Hub status, masked/raw token, and pending OOC quarantine rows."""
+        """Collects Hub status, masked/raw token, and pending OOC quarantine rows.
+
+        Prefers `loci-daemon` loopback `hub:admin` API when reachable; falls back to
+        WAL-safe SQLite direct access when the Hub listener is offline.
+        """
         tok = self.auth_store.get_token()
         in_proc_role = ""
         if callable(self._role_provider):
@@ -184,6 +218,11 @@ class StudioHubQuarantinePresenter:
 
         probe = self._health_probe(self.base_url)
         reachable = bool(probe.get("reachable"))
+        items: List[Dict[str, Any]] = []
+        pending_count = 0
+        db_error = ""
+        source_mode = "sqlite_fallback"
+
         if reachable:
             status_code = "standby" if in_proc_role == "standby" else "active"
             status_label = (
@@ -191,20 +230,25 @@ class StudioHubQuarantinePresenter:
                 if status_code == "standby"
                 else f"ACTIVE · :{self.hub_port}"
             )
+            api_status = self._admin_json_request("GET", "/api/hub/status")
+            if api_status and api_status.get("ok"):
+                raw_items = api_status.get("quarantine_items")
+                if isinstance(raw_items, list):
+                    items = raw_items[: max(1, min(100, int(limit)))]
+                pending_count = int(api_status.get("quarantine_pending") or len(items))
+                source_mode = "hub_admin_api"
         else:
             status_code = "offline"
             status_label = f"OFFLINE · :{self.hub_port} (DB 직접 관리)"
 
-        items: List[Dict[str, Any]] = []
-        pending_count = 0
-        db_error = ""
-        try:
-            with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
-                svc = SyncLedgerService(palace)
-                items = svc.list_quarantine(status="pending", limit=max(1, min(100, int(limit))))
-                pending_count = svc.pending_quarantine_count()
-        except Exception as exc:
-            db_error = str(exc)
+        if source_mode != "hub_admin_api":
+            try:
+                with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
+                    svc = SyncLedgerService(palace)
+                    items = svc.list_quarantine(status="pending", limit=max(1, min(100, int(limit))))
+                    pending_count = svc.pending_quarantine_count()
+            except Exception as exc:
+                db_error = str(exc)
 
         return {
             "base_url": self.base_url,
@@ -214,6 +258,7 @@ class StudioHubQuarantinePresenter:
             "status_label": status_label,
             "reachable": reachable,
             "in_process_role": in_proc_role,
+            "source_mode": source_mode,
             "probe_error": str(probe.get("error") or ""),
             "token": tok,
             "token_masked": mask_hub_token(tok),
@@ -291,13 +336,24 @@ class StudioHubQuarantinePresenter:
 
         def _worker() -> None:
             try:
-                with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
-                    res = SyncLedgerService(palace).resolve_quarantine(
-                        qid,
-                        action=act,
-                        edited_text=edited_text,
-                        companion_id=companion_id,
-                    )
+                res: Optional[Dict[str, Any]] = None
+                if bool(self._health_probe(self.base_url).get("reachable")):
+                    payload_req: Dict[str, Any] = {"id": qid, "action": act}
+                    if edited_text is not None:
+                        payload_req["edited_text"] = edited_text
+                    if companion_id:
+                        payload_req["companion_id"] = companion_id
+                    api_res = self._admin_json_request("POST", "/api/hub/quarantine/resolve", body=payload_req)
+                    if api_res and api_res.get("ok"):
+                        res = api_res
+                if res is None:
+                    with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
+                        res = SyncLedgerService(palace).resolve_quarantine(
+                            qid,
+                            action=act,
+                            edited_text=edited_text,
+                            companion_id=companion_id,
+                        )
                 snap = self.load_snapshot_sync()
                 msg = (
                     f"Q#{qid} 승인 완료 (서랍 #{res.get('drawer_id')} 승격)"
@@ -354,7 +410,14 @@ class StudioHubQuarantinePresenter:
 
         def _worker() -> None:
             try:
-                new_tok = self.auth_store.rotate_token()
+                new_tok = ""
+                if bool(self._health_probe(self.base_url).get("reachable")):
+                    api_rot = self._admin_json_request("POST", "/api/hub/token/rotate", body={})
+                    if api_rot and api_rot.get("ok") and api_rot.get("token"):
+                        new_tok = str(api_rot["token"])
+                if not new_tok:
+                    rot_res = self.auth_store.rotate_token()
+                    new_tok = str(rot_res["token"] if isinstance(rot_res, dict) else rot_res)
                 snap = self.load_snapshot_sync()
                 self._emit(
                     HubPresenterEvent(

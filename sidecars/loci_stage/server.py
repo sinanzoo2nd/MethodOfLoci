@@ -673,7 +673,14 @@ class SidecarState:
         self._switch_lock = threading.Lock()
         self._remote_bound_host: str = ""
         self._remote_bound_port: int = 0
+        self._remote_role: str = "inactive"
         self._remote_last_error: str = ""
+        self._daemon_boot_token: str = ""
+        self._daemon_version: str = ""
+        self._daemon_started_at: float = 0.0
+        self._daemon_shutdown_cb: Optional[Any] = None
+        self._daemon_mode: bool = False
+        self._shutdown_event: Optional[threading.Event] = None
 
     def get_preload_js(self) -> str:
         if self._preload_cache is None:
@@ -832,6 +839,7 @@ class SidecarState:
                     "enabled": bool(rcfg.get("enabled", False)),
                     "host": str(rcfg.get("host") or "127.0.0.1"),
                     "port": int(rcfg.get("port", 8766)),
+                    "role": self._remote_role,
                     "listening_host": self._remote_bound_host,
                     "listening_port": self._remote_bound_port,
                     "error": self._remote_last_error,
@@ -1239,6 +1247,30 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                 self._send_json({"ok": True, "live": detail}, status=200)
                 return
 
+            if pathname == "/api/daemon/status":
+                auth_ok, auth_status, auth_err = self._validate_admin_gate(query, allow_remote_read=False)
+                if not auth_ok:
+                    self._send_json({"error": auth_err, "remote": is_remote}, status=auth_status)
+                    return
+                self._send_json(
+                    {
+                        "ok": True,
+                        "daemon_mode": bool(state._daemon_mode),
+                        "version": state._daemon_version,
+                        "boot_token": state._daemon_boot_token,
+                        "started_at": state._daemon_started_at,
+                        "hub_host": state._hub_bound_host or state._local_bound_host or DEFAULT_LOCAL_HUB_HOST,
+                        "hub_port": state._hub_bound_port or state._local_bound_port,
+                        "hub_role": state._hub_role,
+                        "remote_host": state._remote_bound_host,
+                        "remote_port": state._remote_bound_port,
+                        "remote_role": state._remote_role,
+                        "quarantine_pending": state.hub_router.pending_quarantine_count(),
+                    },
+                    status=200,
+                )
+                return
+
             if pathname == "/api/hub/status":
                 auth_ok, auth_status, auth_err = self._validate_admin_gate(query, allow_remote_read=True)
                 if not auth_ok:
@@ -1458,11 +1490,39 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                 )
                 return
 
-            if pathname not in ("/api/hub/token/rotate", "/api/hub/quarantine/resolve"):
+            if pathname not in ("/api/hub/token/rotate", "/api/hub/quarantine/resolve", "/api/daemon/shutdown"):
                 auth_ok, auth_status, auth_err = self._validate_post_token(query)
                 if not auth_ok:
                     self._send_json({"error": auth_err, "remote": is_remote}, status=auth_status)
                     return
+
+            if pathname == "/api/personas/council-model":
+                pid = str(body.get("persona_id") or "").strip()
+                if not pid:
+                    self._send_json({"error": "missing_persona_id"}, status=400)
+                    return
+                has_model = "council_model" in body and body.get("council_model") is not None
+                has_effort = "council_effort" in body and body.get("council_effort") is not None
+                if not has_model and not has_effort:
+                    self._send_json({"error": "council_model_or_effort_required"}, status=400)
+                    return
+                raw_model = str(body.get("council_model")) if has_model else None
+                raw_effort = str(body.get("council_effort")) if has_effort else None
+                try:
+                    with state._switch_lock:
+                        res = state.store.update_persona_council_model(
+                            pid,
+                            council_model=raw_model,
+                            council_effort=raw_effort,
+                        )
+                    self._send_json(res, status=200)
+                except KeyError as exc:
+                    self._send_json({"error": str(exc)}, status=404)
+                except ValueError as exc:
+                    self._send_json({"error": str(exc)}, status=400)
+                except Exception as exc:
+                    self._send_json({"error": str(exc)}, status=500)
+                return
 
             if pathname == "/api/switch":
                 pid = str(body.get("persona_id") or "").strip()
@@ -1565,6 +1625,19 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                     self._send_json({"error": str(exc)}, status=400)
                 except Exception as exc:
                     self._send_json({"error": str(exc)}, status=500)
+                return
+
+            if pathname == "/api/daemon/shutdown":
+                auth_ok, auth_status, auth_err = self._validate_admin_gate(query, allow_remote_read=False)
+                if not auth_ok:
+                    self._send_json({"error": auth_err}, status=auth_status)
+                    return
+                cb = state._daemon_shutdown_cb
+                if not callable(cb):
+                    self._send_json({"error": "not_managed_daemon"}, status=400)
+                    return
+                self._send_json({"ok": True, "stopping": True}, status=200)
+                cb()
                 return
 
             if pathname == "/api/hub/token/rotate":
@@ -1848,16 +1921,35 @@ class LocalHubServerManager:
 
 
 class RemoteGatewayManager:
-    """Watches `data/remote_gateway.json` and hot-starts/rebinds/stops the fixed-port remote listener."""
+    """Watches `data/remote_gateway.json` and hot-starts/rebinds/stops the fixed-port remote listener.
 
-    def __init__(self, state: SidecarState, *, poll_interval: float = 2.0) -> None:
+    Uses exclusive socket binding (`SO_EXCLUSIVEADDRUSE` on Windows) so when `loci-daemon`
+    already owns the remote port, an older Stage sidecar yields quietly into `standby`.
+    """
+
+    def __init__(
+        self,
+        state: SidecarState,
+        *,
+        poll_interval: float = 2.0,
+        bind_host_override: Optional[str] = None,
+        port_override: Optional[int] = None,
+        enabled_override: Optional[bool] = None,
+    ) -> None:
         self.state = state
-        self.poll_interval = poll_interval
+        self.poll_interval = max(0.2, float(poll_interval))
+        self.bind_host_override = str(bind_host_override).strip() if bind_host_override else None
+        self.port_override = int(port_override) if port_override is not None else None
+        self.enabled_override = enabled_override
         self._stop_evt = threading.Event()
         self._thread: Optional[threading.Thread] = None
-        self._server: Optional[LociStageHTTPServer] = None
+        self._server: Optional[ThreadingHTTPServer] = None
         self._srv_thread: Optional[threading.Thread] = None
         self._active_key: Tuple[bool, str, int] = (False, "", 0)
+
+    @property
+    def is_listening(self) -> bool:
+        return self._server is not None
 
     def _stop_listener(self) -> None:
         srv = self._server
@@ -1865,6 +1957,7 @@ class RemoteGatewayManager:
         self._active_key = (False, "", 0)
         self.state._remote_bound_host = ""
         self.state._remote_bound_port = 0
+        self.state._remote_role = "inactive"
         if srv is not None:
             try:
                 srv.shutdown()
@@ -1877,9 +1970,10 @@ class RemoteGatewayManager:
 
     def reconcile_once(self) -> None:
         cfg = self.state.remote_store.load()
-        want_enabled = bool(cfg.get("enabled", False)) and bool(cfg.get("token"))
-        want_host = str(cfg.get("host") or "127.0.0.1").strip() or "127.0.0.1"
-        want_port = int(cfg.get("port", 8766))
+        cfg_enabled = bool(cfg.get("enabled", False)) and bool(cfg.get("token"))
+        want_enabled = (bool(self.enabled_override) and bool(cfg.get("token"))) if self.enabled_override is not None else cfg_enabled
+        want_host = self.bind_host_override or str(cfg.get("host") or "127.0.0.1").strip() or "127.0.0.1"
+        want_port = self.port_override if self.port_override is not None else int(cfg.get("port", 8766))
         desired = (want_enabled, want_host if want_enabled else "", want_port if want_enabled else 0)
         if desired == self._active_key and (not want_enabled or self._server is not None):
             return
@@ -1887,6 +1981,7 @@ class RemoteGatewayManager:
         self._stop_listener()
         self.state._remote_last_error = ""
         if not want_enabled:
+            self.state._remote_role = "disabled"
             return
 
         try:
@@ -1895,17 +1990,21 @@ class RemoteGatewayManager:
                 port=want_port,
                 state=self.state,
                 gateway_mode="remote",
+                exclusive=True,
             )
         except OSError as exc:
-            self.state._remote_last_error = f"bind_{want_host}:{want_port}_failed: {exc}"
-            sys.stderr.write(f"[loci-stage] remote gateway failed to bind {want_host}:{want_port}: {exc}\n")
-            sys.stderr.flush()
+            # Another local Loci process (e.g. loci-daemon) already owns the remote port -> standby cleanly
+            self.state._remote_role = "standby"
+            self.state._remote_bound_host = want_host
+            self.state._remote_bound_port = want_port
+            self.state._remote_last_error = f"standby_{want_host}:{want_port}: {exc}"
             return
 
         self._server = srv
         bound_host = str(srv.server_address[0])
         bound_port = int(srv.server_address[1])
         self._active_key = (True, want_host, want_port)
+        self.state._remote_role = "active"
         self.state._remote_bound_host = bound_host
         self.state._remote_bound_port = bound_port
         self._srv_thread = threading.Thread(

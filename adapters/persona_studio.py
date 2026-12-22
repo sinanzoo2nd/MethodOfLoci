@@ -868,6 +868,7 @@ class PersonaStudioApp:
         launcher_path: Optional[Path | str] = None,
         start_local_hub: bool = False,
         local_hub_poll_interval: float = 4.0,
+        use_daemon: Optional[bool] = None,
         check_updates: bool = False,
         update_checker: Optional[StudioUpdateChecker] = None,
     ) -> None:
@@ -917,6 +918,15 @@ class PersonaStudioApp:
         self._local_hub_state: Optional[Any] = None
         self._local_hub_error: str = ""
         self._local_hub_poll_interval: float = max(0.2, float(local_hub_poll_interval))
+        if use_daemon is not None:
+            self._use_daemon: bool = bool(use_daemon)
+        else:
+            raw_ud = str(os.environ.get("LOCI_USE_DAEMON", "1")).strip().lower()
+            self._use_daemon = raw_ud not in ("0", "false", "no", "off")
+        self._daemon_proc: Optional[subprocess.Popen[Any]] = None
+        self._daemon_meta: Optional[Dict[str, Any]] = None
+        self._daemon_owned: bool = False
+        self._keep_daemon_on_quit: bool = False
 
         # GitHub release/tag update checker state
         self._check_updates_enabled: bool = bool(check_updates)
@@ -4573,10 +4583,138 @@ class PersonaStudioApp:
             return True
         return bool(self._tray.start())
 
+    def _spawn_or_attach_daemon(self) -> Optional[str]:
+        """Attaches to a live `loci-daemon` or launches a headless child supervisor process."""
+        import time
+        import urllib.request
+        from types import SimpleNamespace
+
+        from daemon.locking import DEFAULT_PID_FILENAME, probe_running_daemon
+        from loci.hub_auth import LocalHubConfigStore
+
+        data_dir = self.db_path.parent
+        pid_path = data_dir / DEFAULT_PID_FILENAME
+        hub_store = LocalHubConfigStore(data_dir / "local_hub.json")
+        admin_tok = hub_store.get_admin_token()
+
+        def _make_proxy(meta: Dict[str, Any], *, owned: bool) -> Any:
+            hub_host = str(meta.get("hub_host") or "127.0.0.1")
+            hub_port = int(meta.get("hub_port") or 8765)
+            hub_role = str(meta.get("hub_role") or "daemon")
+
+            class _DaemonProxy:
+                @property
+                def is_listening(self_p) -> bool:
+                    return probe_running_daemon(pid_path, admin_token=admin_tok, timeout=0.4) is not None
+
+                @property
+                def bound_port(self_p) -> int:
+                    return hub_port
+
+                def stop(self_p) -> None:
+                    url_h = f"[{hub_host}]" if ":" in hub_host else hub_host
+                    req = urllib.request.Request(
+                        f"http://{url_h}:{hub_port}/api/daemon/shutdown",
+                        data=b"{}",
+                        method="POST",
+                        headers={
+                            "Host": f"{url_h}:{hub_port}",
+                            "Content-Type": "application/json",
+                            "X-Loci-Admin-Token": admin_tok,
+                        },
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=2.0):
+                            pass
+                    except Exception:
+                        pass
+                    proc = self._daemon_proc
+                    if owned and proc is not None:
+                        try:
+                            proc.wait(timeout=3.0)
+                        except Exception:
+                            try:
+                                proc.terminate()
+                                proc.wait(timeout=2.0)
+                            except Exception:
+                                pass
+
+            self._daemon_meta = dict(meta)
+            self._daemon_owned = owned
+            self._local_hub_state = SimpleNamespace(
+                _hub_bound_host=hub_host,
+                _hub_bound_port=hub_port,
+                _hub_role=hub_role,
+                _daemon_mode=True,
+            )
+            self._local_hub_mgr = _DaemonProxy()
+            self._local_hub_error = ""
+            return hub_role
+
+        existing = probe_running_daemon(pid_path, admin_token=admin_tok, timeout=0.5)
+        if existing is not None:
+            return _make_proxy(existing, owned=False)
+
+        py_bin = sys.executable or "python"
+        if IS_WINDOWS and Path(py_bin).name.lower() == "python.exe":
+            pw = Path(py_bin).with_name("pythonw.exe")
+            if pw.is_file():
+                py_bin = str(pw)
+        cmd = [
+            py_bin,
+            "-m",
+            "daemon",
+            "--data-dir",
+            str(data_dir),
+            "--personas-dir",
+            str(self.personas_dir),
+            "--addons-dir",
+            str(self.engine.addons_dir),
+        ]
+        popen_kwargs: Dict[str, Any] = {
+            "cwd": str(ROOT_DIR),
+            "stdin": subprocess.DEVNULL,
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if IS_WINDOWS:
+            create_no_window = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            detached = getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            new_group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            popen_kwargs["creationflags"] = create_no_window | detached | new_group
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        proc = subprocess.Popen(cmd, **popen_kwargs)
+        self._daemon_proc = proc
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                break
+            live = probe_running_daemon(pid_path, admin_token=admin_tok, timeout=0.4)
+            if live is not None:
+                return _make_proxy(live, owned=True)
+            time.sleep(0.08)
+
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+        except Exception:
+            pass
+        self._daemon_proc = None
+        return None
+
     def _start_local_hub(self) -> Optional[str]:
-        """Starts the persistent exclusive 127.0.0.1:8765 Local HTTP Hub in-process (fail-safe)."""
+        """Attaches to or launches headless `loci-daemon`, falling back to in-process hub if disabled/unavailable."""
         if self._local_hub_mgr is not None:
             return getattr(self._local_hub_state, "_hub_role", None)
+        if self._use_daemon:
+            try:
+                role = self._spawn_or_attach_daemon()
+                if role:
+                    return role
+            except Exception as exc:
+                self._local_hub_error = str(exc)
         try:
             from loci.contracts import NullStageHostProvider
             from sidecars.loci_stage.server import LocalHubServerManager, SidecarState
@@ -4601,19 +4739,22 @@ class PersonaStudioApp:
             self._local_hub_error = str(exc)
             return None
 
-    def _stop_local_hub(self) -> None:
+    def _stop_local_hub(self, *, stop_daemon: bool = True) -> None:
         mgr = self._local_hub_mgr
         self._local_hub_mgr = None
-        if mgr is not None:
+        if mgr is not None and stop_daemon:
             try:
                 mgr.stop()
             except Exception:
                 pass
+        self._daemon_proc = None
+        self._daemon_meta = None
+        self._daemon_owned = False
         self._local_hub_state = None
 
     def _on_root_destroy(self, event: tk.Event) -> None:
         if event.widget is self.root:
-            self._stop_local_hub()
+            self._stop_local_hub(stop_daemon=not self._keep_daemon_on_quit)
 
     def _local_hub_tooltip_suffix(self) -> str:
         st = self._local_hub_state
@@ -4621,7 +4762,7 @@ class PersonaStudioApp:
             return ""
         role = str(getattr(st, "_hub_role", "") or "")
         port = int(getattr(st, "_hub_bound_port", 0) or 0)
-        if role in ("managed", "primary") and port > 0:
+        if role in ("managed", "primary", "daemon") and port > 0:
             return f" · Hub :{port}"
         if role == "standby" and port > 0:
             return f" · Hub :{port} 대기"
@@ -4704,12 +4845,26 @@ class PersonaStudioApp:
             )
             items.append(TrayMenuItem(separator=True))
 
-        items.append(
-            TrayMenuItem(
-                label="완전 종료",
-                callback=lambda: self._schedule_ui(self.quit_app),
+        if self._use_daemon and self._daemon_meta is not None:
+            items.append(
+                TrayMenuItem(
+                    label="트레이 종료 · 데몬 유지",
+                    callback=lambda: self._schedule_ui(lambda: self.quit_app(keep_daemon=True)),
+                )
             )
-        )
+            items.append(
+                TrayMenuItem(
+                    label="완전 종료 (트레이 + 데몬)",
+                    callback=lambda: self._schedule_ui(lambda: self.quit_app(keep_daemon=False)),
+                )
+            )
+        else:
+            items.append(
+                TrayMenuItem(
+                    label="완전 종료",
+                    callback=lambda: self._schedule_ui(self.quit_app),
+                )
+            )
         return items
 
     def _tray_quick_switch(self, persona_id: str) -> None:
@@ -5045,11 +5200,12 @@ class PersonaStudioApp:
             pass
         self._schedule_external_poll()
 
-    def quit_app(self) -> None:
-        """Fully terminates Persona Studio, removing the system tray icon cleanly."""
+    def quit_app(self, *, keep_daemon: bool = False) -> None:
+        """Fully terminates Persona Studio, optionally leaving detached `loci-daemon` alive."""
         if self._quitting:
             return
         self._quitting = True
+        self._keep_daemon_on_quit = bool(keep_daemon)
         if self._external_poll_id is not None:
             try:
                 self.root.after_cancel(self._external_poll_id)
@@ -5068,7 +5224,7 @@ class PersonaStudioApp:
             except Exception:
                 pass
             self._update_check_after_id = None
-        self._stop_local_hub()
+        self._stop_local_hub(stop_daemon=not self._keep_daemon_on_quit)
         if self.portrait_card is not None:
             try:
                 self.portrait_card.release_memory()
@@ -5757,6 +5913,12 @@ def parse_studio_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespac
         help="Disable automatic persistent 127.0.0.1:8765 Local HTTP Hub hosting.",
     )
     parser.add_argument(
+        "--no-daemon",
+        dest="no_daemon",
+        action="store_true",
+        help="Rollback flag: run legacy in-process LocalHubServerManager instead of headless loci-daemon.",
+    )
+    parser.add_argument(
         "--no-update-check",
         dest="no_update_check",
         action="store_true",
@@ -5794,6 +5956,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             enable_tray=IS_WINDOWS and not args.no_tray,
             start_in_tray=bool(args.tray),
             start_local_hub=not bool(args.no_local_hub),
+            use_daemon=False if bool(args.no_daemon) else None,
             check_updates=not bool(args.no_update_check),
         )
         root.mainloop()
