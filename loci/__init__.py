@@ -1,6 +1,6 @@
 """Method of Loci — Zero-dependency app-neutral memory palace & persona hub."""
 
-__version__ = "4.8.1"
+__version__ = "4.9.0"
 DEFAULT_GITHUB_REPO = "sinanzoo2nd/MethodOfLoci"
 
 from .addons import (
@@ -99,6 +99,7 @@ from .hub_auth import (
     PROXY_FORWARD_HEADERS,
     PUBLIC_ACCESS,
     REMOTE_DEFAULT_SCOPES,
+    SCOPE_BRIDGE_REGISTER,
     SCOPE_CHAT_CREATE,
     SCOPE_HUB_ADMIN,
     SCOPE_PALACE_READ,
@@ -159,6 +160,8 @@ from .palace import (
     DEFAULT_SOURCE_APP,
     DEFAULT_WAKEUP_MAX_CHARS,
     DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS,
+    IDEMPOTENCY_KEY_MAX_LEN,
+    IdempotencyKeyConflictError,
     MemoryPalace,
     VALID_HALLS,
 )
@@ -288,10 +291,12 @@ from .storage import (
     DEFAULT_BACKUP_DIR,
     DEFAULT_BACKUP_KEEP,
     DEFAULT_DB_PATH,
+    DEFAULT_IDEMPOTENCY_TTL_SEC,
     PalaceStorage,
     SCHEMA_VERSION,
     SchemaVersionError,
     backup_sqlite_db,
+    canonical_payload_hash,
     check_fts5_integrity,
     compute_drawers_digest,
     invalidate_schema_cache,
@@ -350,6 +355,7 @@ __all__ = [
     "DEFAULT_ADDONS_DIR",
     "DEFAULT_BACKUP_DIR",
     "DEFAULT_BACKUP_KEEP",
+    "DEFAULT_IDEMPOTENCY_TTL_SEC",
     "DEFAULT_CASUAL_EFFORT_PREF",
     "DEFAULT_CASUAL_INJECT_MEMORY",
     "DEFAULT_CASUAL_MAX_SPEAKERS_PREF",
@@ -372,6 +378,7 @@ __all__ = [
     "PROXY_FORWARD_HEADERS",
     "PUBLIC_ACCESS",
     "REMOTE_DEFAULT_SCOPES",
+    "SCOPE_BRIDGE_REGISTER",
     "SCOPE_CHAT_CREATE",
     "SCOPE_HUB_ADMIN",
     "SCOPE_PALACE_READ",
@@ -440,6 +447,7 @@ __all__ = [
     "VALID_ORIGIN_MODES",
     "apply_casual_efforts",
     "backup_sqlite_db",
+    "canonical_payload_hash",
     "build_agy_model_flags",
     "build_casual_standing_prompt",
     "build_casual_turn_prompt",
@@ -544,6 +552,8 @@ __all__ = [
     "DEFAULT_MAX_SHARED_PINNED",
     "DEFAULT_WAKEUP_MAX_CHARS",
     "DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS",
+    "IDEMPOTENCY_KEY_MAX_LEN",
+    "IdempotencyKeyConflictError",
     "DirectLLMProvider",
     "EMPTY_TEMPLATE_SKELETON",
     "ENCRYPTED_ARCHIVE_MAGIC",

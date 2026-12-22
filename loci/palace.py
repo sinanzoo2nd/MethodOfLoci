@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import difflib
+import json
 import re
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -19,8 +21,10 @@ from .search import (
 from .storage import (
     DEFAULT_BACKUP_KEEP,
     DEFAULT_DB_PATH,
+    DEFAULT_IDEMPOTENCY_TTL_SEC,
     PalaceStorage,
     backup_sqlite_db,
+    canonical_payload_hash,
     check_fts5_integrity,
     compress_text,
     decompress_text,
@@ -41,6 +45,117 @@ DEFAULT_MAX_PRIVATE_PINNED = 3
 DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS = 100
 DEFAULT_UNTAGGED_WARN_THRESHOLD = 20
 DEDUPE_MAJOR_CHANGE_RATIO_THRESHOLD = 0.55
+IDEMPOTENCY_KEY_MAX_LEN = 128
+
+
+class IdempotencyKeyConflictError(RuntimeError):
+    """Raised when an `Idempotency-Key` is replayed with a different request payload hash."""
+
+    def __init__(
+        self,
+        *,
+        scope_key: str,
+        key: str,
+        expected_hash: str,
+        actual_hash: str,
+        drawer_id: Optional[int] = None,
+    ) -> None:
+        super().__init__("idempotency_key_conflict")
+        self.scope_key = scope_key
+        self.key = key
+        self.expected_hash = expected_hash
+        self.actual_hash = actual_hash
+        self.drawer_id = drawer_id
+
+
+def _normalize_idempotency_key(raw: Optional[str]) -> str:
+    val = str(raw or "").strip()
+    if not val:
+        return ""
+    if len(val) > IDEMPOTENCY_KEY_MAX_LEN or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in val):
+        raise ValueError("invalid_idempotency_key")
+    return val
+
+
+def _iso_plus_seconds(iso_ts: str, ttl_sec: int) -> str:
+    base = datetime.fromisoformat(str(iso_ts).replace("Z", "+00:00"))
+    if base.tzinfo is None:
+        base = base.replace(tzinfo=timezone.utc)
+    exp = base + timedelta(seconds=max(1, int(ttl_sec)))
+    return exp.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _lookup_idempotency_record(
+    conn: sqlite3.Connection,
+    *,
+    scope_key: str,
+    key: str,
+    payload_hash: str,
+    now_ts: str,
+) -> Optional[Dict[str, Any]]:
+    # Prune expired replay keys opportunistically inside the same write transaction.
+    # Remember/supersede drawers themselves remain permanently stored in `drawers`.
+    conn.execute("DELETE FROM idempotency_keys WHERE expires_at <= ?", (now_ts,))
+    row = conn.execute(
+        """
+        SELECT payload_hash, drawer_id, response_json
+        FROM idempotency_keys
+        WHERE scope_key = ? AND idempotency_key = ?
+        LIMIT 1
+        """,
+        (scope_key, key),
+    ).fetchone()
+    if not row:
+        return None
+    expected_hash = str(row["payload_hash"] or "")
+    stored_drawer_id = int(row["drawer_id"]) if row["drawer_id"] is not None else None
+    if expected_hash != payload_hash:
+        raise IdempotencyKeyConflictError(
+            scope_key=scope_key,
+            key=key,
+            expected_hash=expected_hash,
+            actual_hash=payload_hash,
+            drawer_id=stored_drawer_id,
+        )
+    parsed = json.loads(str(row["response_json"] or "{}"))
+    if not isinstance(parsed, dict):
+        parsed = {}
+    parsed["idempotent_replay"] = True
+    return parsed
+
+
+def _save_idempotency_record(
+    conn: sqlite3.Connection,
+    *,
+    scope_key: str,
+    key: str,
+    payload_hash: str,
+    drawer_id: Optional[int],
+    response_payload: Dict[str, Any],
+    status_code: int = 200,
+    now_ts: str,
+    ttl_sec: int = DEFAULT_IDEMPOTENCY_TTL_SEC,
+) -> None:
+    exp_ts = _iso_plus_seconds(now_ts, ttl_sec)
+    resp_json = json.dumps(response_payload, ensure_ascii=False, separators=(",", ":"))
+    conn.execute(
+        """
+        INSERT INTO idempotency_keys(
+          scope_key, idempotency_key, payload_hash, drawer_id,
+          response_json, status_code, created_at, expires_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            scope_key,
+            key,
+            payload_hash,
+            int(drawer_id) if drawer_id is not None else None,
+            resp_json,
+            int(status_code),
+            now_ts,
+            exp_ts,
+        ),
+    )
 
 
 def _resolve_pin_limits(
@@ -193,11 +308,17 @@ class MemoryPalace:
         importance: int = 3,
         pinned: bool = False,
         dedupe: bool = True,
+        idempotency_key: Optional[str] = None,
+        idempotency_scope: str = "palace:remember",
+        idempotency_payload_hash: Optional[str] = None,
+        idempotency_ttl_sec: int = DEFAULT_IDEMPOTENCY_TTL_SEC,
     ) -> Dict[str, Any]:
         clean_title = str(title or "").strip()
         if not clean_title:
             raise ValueError("title is required")
 
+        idem_key = _normalize_idempotency_key(idempotency_key)
+        idem_scope = str(idempotency_scope or "palace:remember").strip() or "palace:remember"
         resolved_scope = self.registry.to_scope(scope if scope else persona)
         resolved_wing = str(wing or "general").strip()
         resolved_room = str(room or "notes").strip()
@@ -207,14 +328,46 @@ class MemoryPalace:
             if author and str(author).strip()
             else ("system" if resolved_scope == self.registry.shared_scope else resolved_scope[8:])
         )
+        resolved_source_app = str(source_app or DEFAULT_SOURCE_APP).strip() or DEFAULT_SOURCE_APP
         clean_body = str(body or "").strip()
         norm_tags = _normalize_tags(tags)
         imp = max(1, min(5, int(importance or 3)))
         pin = 1 if pinned else 0
+        idem_hash = (
+            str(idempotency_payload_hash).strip().lower()
+            if idempotency_payload_hash
+            else canonical_payload_hash(
+                {
+                    "scope": resolved_scope,
+                    "wing": resolved_wing,
+                    "room": resolved_room,
+                    "hall": resolved_hall,
+                    "author": resolved_author,
+                    "source_app": resolved_source_app,
+                    "title": clean_title,
+                    "body": clean_body,
+                    "tags": norm_tags,
+                    "importance": imp,
+                    "pinned": bool(pin),
+                    "dedupe": bool(dedupe),
+                }
+            )
+        )
         blob, raw_bytes = compress_text(clean_body)
         ts = now_iso()
 
         with self.storage.write_tx() as conn:
+            if idem_key:
+                cached = _lookup_idempotency_record(
+                    conn,
+                    scope_key=idem_scope,
+                    key=idem_key,
+                    payload_hash=idem_hash,
+                    now_ts=ts,
+                )
+                if cached is not None:
+                    return cached
+
             if dedupe and resolved_hall not in NON_DEDUPE_HALLS:
                 existing = conn.execute(
                     """
@@ -245,7 +398,7 @@ class MemoryPalace:
                         (
                             resolved_hall,
                             resolved_author,
-                            str(source_app or DEFAULT_SOURCE_APP).strip() or DEFAULT_SOURCE_APP,
+                            resolved_source_app,
                             blob,
                             raw_bytes,
                             norm_tags,
@@ -274,6 +427,17 @@ class MemoryPalace:
                     if warning_code:
                         res_payload["warning"] = warning_code
                         res_payload["similarity"] = similarity
+                    if idem_key:
+                        _save_idempotency_record(
+                            conn,
+                            scope_key=idem_scope,
+                            key=idem_key,
+                            payload_hash=idem_hash,
+                            drawer_id=row_id,
+                            response_payload=res_payload,
+                            now_ts=ts,
+                            ttl_sec=idempotency_ttl_sec,
+                        )
                     return res_payload
 
             cur = conn.execute(
@@ -290,7 +454,7 @@ class MemoryPalace:
                     resolved_room,
                     resolved_hall,
                     resolved_author,
-                    str(source_app or DEFAULT_SOURCE_APP).strip() or DEFAULT_SOURCE_APP,
+                    resolved_source_app,
                     clean_title,
                     blob,
                     raw_bytes,
@@ -310,7 +474,7 @@ class MemoryPalace:
                 wing=resolved_wing,
                 room=resolved_room,
             )
-            return {
+            out_payload: Dict[str, Any] = {
                 "id": new_id,
                 "action": "created",
                 "scope": resolved_scope,
@@ -318,6 +482,18 @@ class MemoryPalace:
                 "room": resolved_room,
                 "title": clean_title,
             }
+            if idem_key:
+                _save_idempotency_record(
+                    conn,
+                    scope_key=idem_scope,
+                    key=idem_key,
+                    payload_hash=idem_hash,
+                    drawer_id=new_id,
+                    response_payload=out_payload,
+                    now_ts=ts,
+                    ttl_sec=idempotency_ttl_sec,
+                )
+            return out_payload
 
     def post_lounge(
         self,
@@ -363,15 +539,50 @@ class MemoryPalace:
         source_app: Optional[str] = None,
         allow_cross_scope: bool = False,
         _before_write_hook: Optional[Callable[[], None]] = None,
+        idempotency_key: Optional[str] = None,
+        idempotency_scope: str = "palace:supersede",
+        idempotency_payload_hash: Optional[str] = None,
+        idempotency_ttl_sec: int = DEFAULT_IDEMPOTENCY_TTL_SEC,
     ) -> Dict[str, Any]:
+        idem_key = _normalize_idempotency_key(idempotency_key)
+        idem_scope = str(idempotency_scope or "palace:supersede").strip() or "palace:supersede"
         allowed = self.registry.allowed_scopes(persona, "default")
         resolved_body = str(body or "").strip()
+        idem_hash = (
+            str(idempotency_payload_hash).strip().lower()
+            if idempotency_payload_hash
+            else canonical_payload_hash(
+                {
+                    "old_id": int(old_id),
+                    "persona": persona,
+                    "title": title,
+                    "body": resolved_body,
+                    "tags": tags,
+                    "importance": importance,
+                    "pinned": pinned,
+                    "author": author,
+                    "source_app": source_app,
+                }
+            )
+        )
         blob, raw_bytes = compress_text(resolved_body)
 
         if _before_write_hook is not None:
             _before_write_hook()
 
+        ts = now_iso()
         with self.storage.write_tx() as conn:
+            if idem_key:
+                cached = _lookup_idempotency_record(
+                    conn,
+                    scope_key=idem_scope,
+                    key=idem_key,
+                    payload_hash=idem_hash,
+                    now_ts=ts,
+                )
+                if cached is not None:
+                    return cached
+
             old_row = conn.execute(
                 "SELECT * FROM drawers WHERE id = ?",
                 (int(old_id),),
@@ -390,7 +601,6 @@ class MemoryPalace:
             imp = max(1, min(5, int(importance))) if importance is not None else int(old_row["importance"])
             pin = (1 if pinned else 0) if pinned is not None else int(old_row["pinned"])
             resolved_author = author or old_row["author"]
-            ts = now_iso()
 
             cur = conn.execute(
                 """
@@ -443,7 +653,7 @@ class MemoryPalace:
                 (new_id, int(old_row["id"]), ts),
             )
 
-            return {
+            sup_payload: Dict[str, Any] = {
                 "old_id": int(old_row["id"]),
                 "new_id": new_id,
                 "scope": old_row["scope"],
@@ -451,6 +661,21 @@ class MemoryPalace:
                 "room": old_row["room"],
                 "title": resolved_title,
             }
+            if idem_key:
+                _save_idempotency_record(
+                    conn,
+                    scope_key=idem_scope,
+                    key=idem_key,
+                    payload_hash=idem_hash,
+                    drawer_id=new_id,
+                    response_payload=sup_payload,
+                    now_ts=ts,
+                    ttl_sec=idempotency_ttl_sec,
+                )
+            return sup_payload
+
+    def prune_idempotency_keys(self, *, now_ts: Optional[str] = None) -> int:
+        return self.storage.prune_expired_idempotency_keys(now_ts=now_ts)
 
     def archive(
         self,

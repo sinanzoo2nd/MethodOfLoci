@@ -29,6 +29,11 @@ from loci import (
     RemoteGatewayStore,
     __version__,
 )
+from sidecars.loci_stage.bridge import (
+    DEFAULT_LEASE_TTL_SEC,
+    HostBridgeRegistry,
+    RemoteBridgeStageHostProvider,
+)
 from sidecars.loci_stage.server import (
     LocalHubServerManager,
     RemoteGatewayManager,
@@ -166,6 +171,12 @@ class LociDaemon:
 
         self.hub_auth = LocalHubConfigStore(self.data_dir / "local_hub.json")
         self.remote_store = RemoteGatewayStore(self.data_dir / "remote_gateway.json")
+        env_lease = str(self._env.get("LOCI_BRIDGE_LEASE_TTL_SEC") or "").strip()
+        try:
+            lease_ttl = float(env_lease) if env_lease else DEFAULT_LEASE_TTL_SEC
+        except ValueError:
+            lease_ttl = DEFAULT_LEASE_TTL_SEC
+        self.bridge_registry = HostBridgeRegistry(default_lease_ttl_sec=lease_ttl)
         self.state: Optional[SidecarState] = None
         self._hub_mgr: Optional[LocalHubServerManager] = None
         self._remote_mgr: Optional[RemoteGatewayManager] = None
@@ -220,7 +231,12 @@ class LociDaemon:
             eff_host_id = self.host_id if self.host_id is not None else (
                 str(self._env.get("LOCI_STAGE_HOST") or "").strip() or "neutral"
             )
-            host_provider = NullStageHostProvider() if eff_host_id.lower() in ("neutral", "none", "standalone") else None
+            self.bridge_registry._closed = False
+            host_provider = (
+                RemoteBridgeStageHostProvider(self.bridge_registry)
+                if eff_host_id.lower() in ("neutral", "none", "standalone")
+                else None
+            )
 
             self.state = SidecarState(
                 personas_dir=self.personas_dir,
@@ -229,6 +245,7 @@ class LociDaemon:
                 host_provider=host_provider,
                 remote_store=self.remote_store,
                 hub_auth_store=self.hub_auth,
+                bridge_registry=self.bridge_registry,
                 host_id=eff_host_id if host_provider is None else None,
                 env=self._env,
             )
@@ -291,9 +308,13 @@ class LociDaemon:
         threading.Thread(target=self.stop, name="loci-daemon-shutdown", daemon=True).start()
 
     def stop(self) -> None:
-        """Deterministic shutdown: signal SSE event -> stop listeners -> WAL TRUNCATE -> release lock."""
+        """Deterministic shutdown: signal SSE/bridge -> stop listeners -> WAL TRUNCATE -> release lock."""
         with self._stop_lock:
             self.shutdown_event.set()
+            try:
+                self.bridge_registry.close()
+            except Exception:
+                pass
             if self._remote_mgr is not None:
                 try:
                     self._remote_mgr.stop()

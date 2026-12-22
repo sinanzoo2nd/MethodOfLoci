@@ -73,6 +73,7 @@ from sidecars.loci_stage.assets_resolver import (
     _safe_child_path,
     guess_mime,
 )
+from sidecars.loci_stage.bridge import HostBridgeRegistry, OutboundHostBridgeClient
 from sidecars.loci_stage.hub_router import ADGUARD_WFP_HINT, HUB_API_VERSION, HubRouter
 
 MAX_POST_BYTES = 1024 * 1024  # 1 MiB
@@ -554,6 +555,7 @@ class SidecarState:
         remote_store: Optional[RemoteGatewayStore] = None,
         hub_auth_store: Optional[LocalHubConfigStore] = None,
         hub_router: Optional[HubRouter] = None,
+        bridge_registry: Optional[HostBridgeRegistry] = None,
         host_id: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         cli_port: Optional[int] = None,
@@ -582,11 +584,13 @@ class SidecarState:
         self.council_cache = _CouncilStateCache(self.db_path.parent / "council_state.json")
         self.remote_store = remote_store or RemoteGatewayStore(self.db_path.parent / "remote_gateway.json")
         self.hub_auth = hub_auth_store or LocalHubConfigStore(self.db_path.parent / "local_hub.json")
+        self.bridge_registry: Optional[HostBridgeRegistry] = bridge_registry
         self.hub_router = hub_router or HubRouter(
             db_path=self.db_path,
             personas_dir=self.personas_dir,
             mood_store=self.moods,
             auth_store=self.hub_auth,
+            bridge_registry=self.bridge_registry,
         )
         self._local_bound_host: str = DEFAULT_LOCAL_HUB_HOST
         self._local_bound_port: int = 0
@@ -811,6 +815,15 @@ class SidecarState:
                 "host_display_name": str(getattr(self.host_provider, "host_display_name", "") or self.host_provider.host_id),
                 "host_web_url": str(getattr(self.host_provider, "host_web_url", "") or ""),
                 "host_capabilities": self.host_provider.capabilities.to_dict(),
+                "bridge": (
+                    self.bridge_registry.get_snapshot_summary()
+                    if self.bridge_registry is not None
+                    else {
+                        "connected": self.host_provider.host_id != "neutral",
+                        "host_id": self.host_provider.host_id,
+                        "epoch": 0,
+                    }
+                ),
                 "conversations_available": self.host_provider.conversations_available(),
                 "remote_allow_new_chat": bool(rcfg.get("allow_new_chat", True)),
                 "default_model": str(rcfg.get("default_model") or "pro"),
@@ -1130,7 +1143,12 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
 
             if is_hub:
                 # Default-Deny allowlist: hub listener blocks all non-hub Stage UI/API routes.
-                hub_pol = authorize_route("hub", "GET", pathname, granted_scopes=("palace:read", "palace:write", "hub:admin"))
+                hub_pol = authorize_route(
+                    "hub",
+                    "GET",
+                    pathname,
+                    granted_scopes=("palace:read", "palace:write", "bridge:register", "hub:admin"),
+                )
                 if not hub_pol["ok"]:
                     self._send_json({"ok": False, "error": hub_pol["error"]}, status=int(hub_pol["status"]))
                     return
@@ -1265,6 +1283,11 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                         "remote_host": state._remote_bound_host,
                         "remote_port": state._remote_bound_port,
                         "remote_role": state._remote_role,
+                        "bridge": (
+                            state.bridge_registry.get_status()
+                            if state.bridge_registry is not None
+                            else {"connected": False, "host_id": state.host_provider.host_id, "epoch": 0}
+                        ),
                         "quarantine_pending": state.hub_router.pending_quarantine_count(),
                     },
                     status=200,
@@ -1422,7 +1445,12 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
             query = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items() if v}
 
             if is_hub:
-                hub_pol = authorize_route("hub", "POST", pathname, granted_scopes=("palace:read", "palace:write", "hub:admin"))
+                hub_pol = authorize_route(
+                    "hub",
+                    "POST",
+                    pathname,
+                    granted_scopes=("palace:read", "palace:write", "bridge:register", "hub:admin"),
+                )
                 if not hub_pol["ok"]:
                     self._send_json({"ok": False, "error": hub_pol["error"]}, status=int(hub_pol["status"]))
                     return
@@ -2146,6 +2174,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     hub_mgr.start()
     remote_mgr = RemoteGatewayManager(state, yield_to_daemon=True)
     remote_mgr.start()
+    bridge_client: Optional[OutboundHostBridgeClient] = None
+    if state.host_provider.host_id != "neutral":
+        hcfg = state.hub_auth.load()
+        env_daemon_url = str(os.environ.get("LOCI_DAEMON_URL") or "").strip()
+        if env_daemon_url:
+            daemon_url = env_daemon_url.rstrip("/")
+        else:
+            dh = str(hcfg.get("host") or DEFAULT_LOCAL_HUB_HOST).strip() or DEFAULT_LOCAL_HUB_HOST
+            dp = int(hcfg.get("port") or DEFAULT_LOCAL_HUB_PORT)
+            dh_fmt = f"[{dh}]" if ":" in dh else dh
+            daemon_url = f"http://{dh_fmt}:{dp}"
+        env_hub_tok = str(os.environ.get("LOCI_HUB_TOKEN") or "").strip()
+        tok_getter = (lambda: env_hub_tok) if env_hub_tok else state.hub_auth.get_token
+        bridge_client = OutboundHostBridgeClient(
+            daemon_url=daemon_url,
+            hub_token_getter=tok_getter,
+            host_provider=state.host_provider,
+        )
+        bridge_client.start()
 
     def _shutdown(*_args: Any) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()
@@ -2163,6 +2210,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         server.serve_forever(poll_interval=0.25)
     finally:
+        if bridge_client is not None:
+            bridge_client.stop()
         hub_mgr.stop()
         remote_mgr.stop()
         server.server_close()

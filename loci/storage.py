@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import random
 import re
@@ -25,6 +26,7 @@ DEFAULT_BACKUP_SLEEP_SEC = 0.01
 
 SCHEMA_VERSION = "2"
 SCHEMA_VERSION_INT = int(SCHEMA_VERSION)
+DEFAULT_IDEMPOTENCY_TTL_SEC = 86400  # 24h replay cache; drawers themselves persist permanently
 DEFAULT_SQLITE_TIMEOUT_SEC = 8.0
 DEFAULT_BUSY_TIMEOUT_MS = 8000
 DEFAULT_WRITE_MAX_RETRIES = 6
@@ -41,6 +43,7 @@ _REQUIRED_CORE_TABLES = frozenset(
         "staged_turns",
         "ooc_quarantine",
         "sync_ledger",
+        "idempotency_keys",
         "drawers_fts",
     }
 )
@@ -133,6 +136,12 @@ def run_with_sqlite_retry(
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def canonical_payload_hash(payload: Any) -> str:
+    """Returns a 64-char lowercase SHA-256 hex digest of canonicalized JSON payload."""
+    canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def compress_text(text: str) -> Tuple[bytes, int]:
@@ -415,6 +424,21 @@ class PalaceStorage:
 
             CREATE INDEX IF NOT EXISTS idx_sync_ledger_chat
               ON sync_ledger(source_app, chat_id, turn_index);
+
+            CREATE TABLE IF NOT EXISTS idempotency_keys (
+              scope_key TEXT NOT NULL DEFAULT '',
+              idempotency_key TEXT NOT NULL,
+              payload_hash TEXT NOT NULL,
+              drawer_id INTEGER REFERENCES drawers(id) ON DELETE SET NULL,
+              response_json TEXT NOT NULL,
+              status_code INTEGER NOT NULL DEFAULT 200,
+              created_at TEXT NOT NULL,
+              expires_at TEXT NOT NULL,
+              PRIMARY KEY (scope_key, idempotency_key)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_idempotency_expires
+              ON idempotency_keys(expires_at);
             """
         )
 
@@ -586,6 +610,16 @@ class PalaceStorage:
 
     def delete_fts(self, row_id: int) -> None:
         self.conn.execute("DELETE FROM drawers_fts WHERE rowid = ?", (row_id,))
+
+    def prune_expired_idempotency_keys(self, *, now_ts: Optional[str] = None) -> int:
+        """Deletes expired idempotency replay records without ever touching drawer rows."""
+        cutoff = str(now_ts or now_iso())
+        with self.write_tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM idempotency_keys WHERE expires_at <= ?",
+                (cutoff,),
+            )
+            return int(cur.rowcount or 0)
 
     def stats(self) -> Dict[str, Any]:
         rows = self.conn.execute(

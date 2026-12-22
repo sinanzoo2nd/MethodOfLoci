@@ -16,14 +16,17 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from loci import (
     DEFAULT_DOS_CHAR_CEILING,
+    DEFAULT_IDEMPOTENCY_TTL_SEC,
     DEFAULT_SAFETY_MARGIN,
     DEFAULT_WAKEUP_MAX_CHARS,
+    IdempotencyKeyConflictError,
     LocalHubConfigStore,
     MemoryPalace,
     PersonaMoodStore,
     PersonaStore,
     SyncLedgerService,
     TOKEN_ESTIMATOR_VERSION,
+    canonical_payload_hash,
     estimate_tokens,
     evaluate_cache_thresholds,
     mask_hub_token,
@@ -32,6 +35,12 @@ from loci import (
     truncate_text_to_tokens,
 )
 from loci.prompt_lint import truncate_prompt_by_sections
+from sidecars.loci_stage.bridge import (
+    BridgeEpochError,
+    BridgeUnavailableError,
+    DEFAULT_POLL_WAIT_SEC,
+    HostBridgeRegistry,
+)
 
 HUB_API_VERSION = "v1"
 DEFAULT_MAX_PROMPT_TOKENS = 6000
@@ -244,7 +253,7 @@ def _build_hub_cors_headers(
             [
                 ("Access-Control-Allow-Origin", echo_origin),
                 ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
-                ("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Loci-Hub-Token"),
+                ("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Loci-Hub-Token, Idempotency-Key"),
                 ("Access-Control-Max-Age", "300"),
             ]
         )
@@ -306,11 +315,13 @@ class HubRouter:
         auth_store: LocalHubConfigStore,
         palace_factory: Optional[Callable[[], MemoryPalace]] = None,
         now_provider: Optional[Callable[[], datetime]] = None,
+        bridge_registry: Optional[HostBridgeRegistry] = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.personas_dir = Path(personas_dir)
         self.mood_store = mood_store
         self.auth_store = auth_store
+        self.bridge_registry = bridge_registry
         self._palace_factory = palace_factory or (
             lambda: MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir)
         )
@@ -830,6 +841,35 @@ class HubRouter:
     ) -> Tuple[int, Dict[str, Any], List[Tuple[str, str]]]:
         extra_headers: List[Tuple[str, str]] = _build_hub_cors_headers("")
         try:
+            if pathname == "/api/v1/bridges/status":
+                admin_check = self.auth_store.validate_admin_request(
+                    headers=headers,
+                    require_token=True,
+                )
+                if not admin_check["ok"]:
+                    return (
+                        int(admin_check["status"]),
+                        {
+                            "ok": False,
+                            "error": admin_check["error"],
+                            "diagnostics": admin_check["diagnostics"],
+                        },
+                        extra_headers,
+                    )
+                if self.bridge_registry is None:
+                    return (
+                        200,
+                        {
+                            "ok": True,
+                            "hosted": False,
+                            "connected": False,
+                            "host_id": "neutral",
+                            "epoch": 0,
+                        },
+                        extra_headers,
+                    )
+                return 200, {"ok": True, "hosted": True, **self.bridge_registry.get_status()}, extra_headers
+
             if pathname == "/api/v1/health":
                 check, extra_headers = self._validate(headers, require_token=False)
                 if not check["ok"]:
@@ -914,6 +954,21 @@ class HubRouter:
                 )
 
             return 404, {"ok": False, "error": "hub_route_not_found"}, extra_headers
+        except IdempotencyKeyConflictError as exc:
+            return (
+                409,
+                {
+                    "ok": False,
+                    "error": "idempotency_key_conflict",
+                    "idempotency_key": exc.key,
+                    "drawer_id": exc.drawer_id,
+                },
+                extra_headers,
+            )
+        except BridgeEpochError as exc:
+            return 409, {"ok": False, "error": str(exc) or "stale_epoch"}, extra_headers
+        except BridgeUnavailableError as exc:
+            return 503, {"ok": False, "error": str(exc) or "bridge_unavailable"}, extra_headers
         except ValueError as exc:
             return 400, {"ok": False, "error": str(exc)}, extra_headers
         except Exception as exc:
@@ -998,7 +1053,64 @@ class HubRouter:
                 annotated = _annotate_recall_origins(rows)
                 return 200, {"ok": True, "count": len(annotated), "results": annotated}, extra_headers
 
+            if pathname.startswith("/api/v1/bridges/"):
+                if self.bridge_registry is None:
+                    return 503, {"ok": False, "error": "bridge_not_hosted"}, extra_headers
+                if pathname == "/api/v1/bridges/register":
+                    res = self.bridge_registry.register(
+                        host_id=str(body.get("host_id") or ""),
+                        capabilities=body.get("capabilities"),
+                        bridge_id=str(body.get("bridge_id") or ""),
+                        host_display_name=str(body.get("host_display_name") or ""),
+                        host_web_url=str(body.get("host_web_url") or ""),
+                        lease_ttl_sec=body.get("lease_ttl_sec"),
+                        snapshot=body.get("snapshot") if isinstance(body.get("snapshot"), Mapping) else None,
+                    )
+                    return 200, res, extra_headers
+                if pathname == "/api/v1/bridges/heartbeat":
+                    res = self.bridge_registry.heartbeat(
+                        bridge_id=str(body.get("bridge_id") or ""),
+                        epoch=int(body.get("epoch") or 0),
+                        lease_ttl_sec=body.get("lease_ttl_sec"),
+                        snapshot=body.get("snapshot") if isinstance(body.get("snapshot"), Mapping) else None,
+                    )
+                    return 200, res, extra_headers
+                if pathname == "/api/v1/bridges/commands/poll":
+                    raw_wait = body.get("wait_sec")
+                    wait_val = float(raw_wait) if raw_wait is not None else DEFAULT_POLL_WAIT_SEC
+                    res = self.bridge_registry.poll_commands(
+                        bridge_id=str(body.get("bridge_id") or ""),
+                        epoch=int(body.get("epoch") or 0),
+                        wait_sec=wait_val,
+                        max_items=int(body.get("max_items") or 4),
+                    )
+                    return 200, res, extra_headers
+                if pathname == "/api/v1/bridges/commands/result":
+                    res = self.bridge_registry.submit_command_result(
+                        bridge_id=str(body.get("bridge_id") or ""),
+                        epoch=int(body.get("epoch") or 0),
+                        command_id=str(body.get("command_id") or ""),
+                        ok=bool(body.get("ok", False)),
+                        result=body.get("result"),
+                        error=str(body.get("error") or ""),
+                    )
+                    return 200, res, extra_headers
+                if pathname == "/api/v1/bridges/unregister":
+                    res = self.bridge_registry.unregister(
+                        bridge_id=str(body.get("bridge_id") or ""),
+                        epoch=int(body.get("epoch") or 0),
+                    )
+                    return 200, res, extra_headers
+                return 404, {"ok": False, "error": "hub_route_not_found"}, extra_headers
+
             if pathname == "/api/v1/palace/remember":
+                hdr_key = _header_get(headers, "Idempotency-Key")
+                body_key = str(body.get("idempotency_key") or "").strip() if body.get("idempotency_key") is not None else ""
+                if hdr_key and body_key and hdr_key != body_key:
+                    raise ValueError("idempotency_key_mismatch")
+                idem_key = hdr_key or body_key or None
+                hash_input = {k: v for k, v in body.items() if k != "idempotency_key"}
+                idem_hash = canonical_payload_hash(hash_input) if idem_key else None
                 with self._open_palace() as palace:
                     res = palace.remember(
                         title=str(body.get("title") or ""),
@@ -1014,12 +1126,26 @@ class HubRouter:
                         importance=int(body.get("importance") or 3),
                         pinned=bool(body.get("pinned", False)),
                         dedupe=bool(body.get("dedupe", True)),
+                        idempotency_key=idem_key,
+                        idempotency_scope="POST:/api/v1/palace/remember",
+                        idempotency_payload_hash=idem_hash,
+                        idempotency_ttl_sec=DEFAULT_IDEMPOTENCY_TTL_SEC,
                     )
-                return 200, {"ok": True, **res}, extra_headers
+                resp_hdrs = list(extra_headers)
+                if res.get("idempotent_replay"):
+                    resp_hdrs.append(("X-Idempotency-Replayed", "true"))
+                return 200, {"ok": True, **res}, resp_hdrs
 
             if pathname == "/api/v1/palace/supersede":
                 if "old_id" not in body:
                     raise ValueError("old_id is required")
+                hdr_key = _header_get(headers, "Idempotency-Key")
+                body_key = str(body.get("idempotency_key") or "").strip() if body.get("idempotency_key") is not None else ""
+                if hdr_key and body_key and hdr_key != body_key:
+                    raise ValueError("idempotency_key_mismatch")
+                idem_key = hdr_key or body_key or None
+                hash_input = {k: v for k, v in body.items() if k != "idempotency_key"}
+                idem_hash = canonical_payload_hash(hash_input) if idem_key else None
                 with self._open_palace() as palace:
                     res = palace.supersede(
                         old_id=int(body["old_id"]),
@@ -1031,8 +1157,15 @@ class HubRouter:
                         pinned=bool(body["pinned"]) if body.get("pinned") is not None else None,
                         author=str(body["author"]) if body.get("author") else None,
                         source_app=str(body.get("source_app") or "risuai"),
+                        idempotency_key=idem_key,
+                        idempotency_scope="POST:/api/v1/palace/supersede",
+                        idempotency_payload_hash=idem_hash,
+                        idempotency_ttl_sec=DEFAULT_IDEMPOTENCY_TTL_SEC,
                     )
-                return 200, {"ok": True, **res}, extra_headers
+                resp_hdrs = list(extra_headers)
+                if res.get("idempotent_replay"):
+                    resp_hdrs.append(("X-Idempotency-Replayed", "true"))
+                return 200, {"ok": True, **res}, resp_hdrs
 
             if pathname == "/api/v1/palace/turn/stage":
                 with self._open_palace() as palace:
@@ -1100,6 +1233,21 @@ class HubRouter:
                 return 200, res, extra_headers
 
             return 404, {"ok": False, "error": "hub_route_not_found"}, extra_headers
+        except IdempotencyKeyConflictError as exc:
+            return (
+                409,
+                {
+                    "ok": False,
+                    "error": "idempotency_key_conflict",
+                    "idempotency_key": exc.key,
+                    "drawer_id": exc.drawer_id,
+                },
+                extra_headers,
+            )
+        except BridgeEpochError as exc:
+            return 409, {"ok": False, "error": str(exc) or "stale_epoch"}, extra_headers
+        except BridgeUnavailableError as exc:
+            return 503, {"ok": False, "error": str(exc) or "bridge_unavailable"}, extra_headers
         except ValueError as exc:
             return 400, {"ok": False, "error": str(exc)}, extra_headers
         except PermissionError as exc:

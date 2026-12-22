@@ -40,12 +40,13 @@
 - Layer 2 기능 모듈과 adapters 및 workflows 역시 특정 외부 앱의 CLI나 RPC 프로토콜에 직접 결합하지 않고 loci/contracts.py에 정의된 Protocol 인터페이스를 통해 주입받아 동작합니다.
 - 외부 앱 전용 바이너리 탐색, 플래그 조립, 호스트 환경 변수 파싱, 전용 텔레메트리는 반드시 해당 앱의 addons 디렉터리 내부에만 위치합니다.
 - 예외적으로 기존 호환성을 유지하기 위한 레거시 재노출 심볼은 얇은 어댑터 파사드로만 남기며 핵심 로직의 소유권은 애드온에 둡니다.
-- 공식 WAL 인프로세스 예외: 개인용 addons/dune_ai 브리지는 동일 머신, 동일 사용자, 인프로세스 파이썬 환경에서 SQLite WAL 직렬화 가드를 거쳐 palace.db와 personas 디렉터리를 직접 접근하는 예외 경로로 인정합니다. 이 예외는 세 번째 외부 앱 애드온 온보딩 PR을 열기 전에 Hub 단일 관문 통합 여부를 재평가하는 일몰 조항을 따릅니다.
+- 공식 WAL 인프로세스 예외(일몰 진행 중): 개인용 addons/dune_ai 브리지의 palace.db 및 personas 디렉터리 직접 접근 예외는 마일스톤 게이트에 따라 단계적으로 종료합니다. v4.9.0에서 Idempotency-Key HTTP API를 도입하고, v4.10.0에서 직접 WAL 쓰기를 Read-Only 유예 모드로 강등(쓰기는 HTTP API 전용)하며, v5.0.0에서 직접 접근 예외를 일괄 제거합니다.
 
 ### v4.x Compatibility and v5.0.0 Sunset Policy
 
 - 비파괴 이중 지원: v4.x 기간 동안 스냅샷 키 host_slot과 antigravity_slot, 세션 저장 키 session_ids와 agy_conv_ids, 모델 캐시 마이그레이션은 신·구 양방향 호환을 유지합니다.
 - 레거시 파사드 유예: 폐지된 addons/risuai/card_exporter.py와 호환 심볼 sidecars/loci_stage/telemetry.py는 v4.x에서 DeprecationWarning 스텁으로 유지하고 파괴적 제거는 v5.0.0에서 일괄 수행합니다.
+- 데몬 전환 유예(v4.8 + 2 규칙): 레거시 8765/8766 별칭과 Studio `--no-daemon` 롤백 플래그는 v4.10.0을 마지막 유예 마이너로 유지한 뒤 v5.0.0에서 일괄 제거합니다.
 - 환경변수 충돌 우선순위: Stage 서버 설정은 명시적 CLI 인자, 호스트 런타임 주입 변수, 중립 환경변수 LOCI_STAGE 계열, 코드 기본값 순서의 B안 절충형으로 해석합니다. 호스트 주입 변수와 중립 변수가 서로 다른 값으로 동시 감지되면 호스트 세션을 일관 적용하고 토큰을 마스킹한 경고 로그를 남깁니다.
 - 기억 출처 source_app 판별 계약: Layer 1 저장소의 미지정 기본값은 unknown으로 중립화하며 기존 palace.db에 이미 기록된 과거 행은 소급 수정하지 않습니다. MCP 서버는 CLI 플래그, LOCI_SOURCE_APP 환경변수, 정규화 및 제네릭 SDK 필터를 거친 initialize clientInfo.name, unknown 순으로 세션 단위에 바인딩합니다.
 
@@ -102,7 +103,27 @@ Phase 2에서 기존 sidecars/loci_stage/server.py를 단일 로컬 HTTP Hub로 
 - POST /api/v1/palace/turn/commit: N-1 확정 턴의 멱등 저장, 수정 supersede, 격리함 라우팅 수행.
 - GET and POST /api/v1/palace/quarantine: 격리함 항목 목록 조회, 승인 승격, 폐기 처리.
 - POST /api/v1/mood: 실시간 표정과 포즈 동기화.
-- 영구 자동 호스팅: Persona Stage 사이드카와 Persona Studio 트레이 앱 양쪽이 Windows 배타 소켓 SO_EXCLUSIVEADDRUSE 기반 LocalHubServerManager로 127.0.0.1:8765를 무충돌 점유하며, 소유 프로세스 종료 시 4초 주기로 자동 인수인계.
+- 영구 자동 호스팅: v4.8.0부터 헤드리스 `loci-daemon`(`python -m daemon`)이 `palace.db` SQLite WAL과 `personas/`의 유일 쓰기 소유자이자 `127.0.0.1:8765`(로컬 관리 전용 `hub`) 및 `8766`(원격 전용 `remote`) 이중 물리 리스너의 단일 소유자입니다. Windows `msvcrt.locking`/POSIX `fcntl.flock` 배타 락과 `boot_token` 프로브로 단일 인스턴스를 보장하며, Antigravity 사이드카는 데몬 락 감지 시 포트를 양보(`standby`)합니다.
+
+### Remote Exposure Security Baseline (v4.9.0)
+
+- 직접 공용 노출 금지: `loci-daemon`과 `127.0.0.1:8765` 관리 리스너를 공용 인터넷에 직접 바인딩하거나 노출할 수 없습니다.
+- 단순 포트포워딩 미지원: 공유기 raw port forwarding 기반 외부 공개는 공식 지원 범위에서 제외합니다.
+- 표준 원격 노출 경로: Zero Trust 터널(Cloudflare Tunnel + 브라우저/PWA용 Google Access + 네이티브 앱용 Access `Service Auth` Service Token) 또는 사설망 TLS를 기준선으로 삼습니다. Service Token 등 페어링 자격 증명은 앱 바이너리에 하드코딩하지 않고 기기 보안 저장소(예: Android Keystore+Tink/DataStore)에 1회 페어링 저장합니다.
+- 이중 물리 리스너 격리: `8765` 관리 리스너는 일반 Stage 라우트를 `403 hub_route_not_allowed`로 차단하고, `hub:admin` 라우트는 루프백 `Host` 검증·모든 프록시 전달 헤더(`Forwarded`, `X-Forwarded-*`, `CF-Connecting-IP` 등) 무조건 `403 proxy_header_rejected`·별도 `admin_token`(`loci_admin_*`) 3중 잠금을 강제합니다. `8766` 원격 리스너는 `/api/v1/*`와 `hub:admin`을 마운트하지 않으며(`403 local_hub_only`), `trusted_proxies`에 명시된 피어에서만 전달 IP 헤더를 신뢰합니다.
+- 원격 1차 스코프 경계: 원격 클라이언트 기본 허용 범위는 `stage:read`, `persona:switch`, `persona:model`(`council_model`/`council_effort` 부분 갱신 전용), `chat:create`(`allow_new_chat` 교집합)로 제한하며 `palace:read`, `palace:write`, `hub:admin`, `bridge:register`는 절대 개방하지 않습니다.
+
+### Thin Host Bridge Outbound Protocol (v4.9.0)
+
+- 무상태 아웃바운드 전용: Antigravity 사이드카 등 호스트 통합은 인바운드 콜백 포트를 열지 않고 `loci-daemon` 허브 리스너(`/api/v1/bridges/*`, `bridge:register` 스코프, `remote` 리스너 차단)로만 단방향 등록(`register`)·하트비트 리스 갱신(`heartbeat`)·명령 롱폴링(`commands/poll`)·결과 회신(`commands/result`)·해제(`unregister`)를 수행합니다. 향후 원격 Linux Docker 데몬(`LOCI_DAEMON_URL`)과도 동일 프로토콜로 동작합니다.
+- `epoch` 펜싱 토큰: 재등록 시 단조 증가 `epoch`를 발급하고, 이전 `bridge_id`/`epoch`의 지연 하트비트·폴·결과 회신은 모두 `409 stale_epoch`로 폐기합니다.
+- 백오프 재연결 및 fail-closed 강등: 호스트가 데몬보다 먼저 기동되면 지터가 적용된 지수 백오프로 재연결을 시도하며, 활성 리스가 없거나 만료되면 데몬의 `RemoteBridgeStageHostProvider`는 예외 없이 `NullStageHostProvider`로 즉시 강등합니다.
+
+### Idempotency-Key HTTP Write Contract (v4.9.0)
+
+- 대상 라우트: `POST /api/v1/palace/remember` 및 `POST /api/v1/palace/supersede`는 선택적 `Idempotency-Key` 헤더(또는 본문 `idempotency_key`, 최대 128자, 헤더·본문 불일치 시 `400`)를 지원합니다.
+- 해시 및 충돌 검증: `palace.db`의 `idempotency_keys` 테이블에 `(scope_key, idempotency_key)`, 정규화 JSON 본문의 64자 소문자 hex SHA-256 `payload_hash`, 결과 `drawer_id`(`remember`의 `id` / `supersede`의 `new_id`), 캐시 응답 본문을 단일 `BEGIN IMMEDIATE` 트랜잭션 안에서 원자적으로 기록합니다. 동일 키·동일 해시 재전송은 중복 쓰기 없이 기존 응답과 `X-Idempotency-Replayed: true` 및 `idempotent_replay: true`를 반환하고, 동일 키·다른 해시는 `409 idempotency_key_conflict`를 반환합니다.
+- 보존 TTL 분리: `idempotency_keys` 재전송 캐시 TTL은 기본 24시간(`86400`초)이며 만료 항목만 자동 정리합니다. 실제 기억 서랍(`drawers`)은 영구 보존됩니다.
 
 ## PocketRisu Windows Native Integration
 
@@ -177,3 +198,11 @@ v1 첫 스키마부터 채팅 수정, 리롤, 스와이프, 복제, 분기, 그�
 - 실제 Windows 네이티브 포켓리스 환경에서 Plugin API v3 nativeFetch의 GET, POST, Origin, Host, AdGuard WFP 간섭 여부 선행 실측.
 - addons/risuai/ 구현: v2 통합 구조인 dbWrite 무의존 Plugin API v3 .js, 범용 Module .module.charx 및 .risum 번들러, 스튜디오 실시간 동적 주입 API 연동. 폐지된 card_exporter.py는 v4.x에서 DeprecationWarning 스텁으로 유지 후 v5.0.0에서 일괄 제거.
 - 4가지 설치 조합 강등 매트릭스, 3종 프리셋 골든 OpenAIChat 스냅샷, 리롤 및 OOC 토글 전환 오염 방지, 50턴 fail-open E2E 회귀 테스트와 Docker 분리 README 작성.
+
+### Phase 4: Daemon Isolation, Thin Host Bridge, and v5.0.0 Sunset
+
+- v4.7.7 (P0, 완료): Default-Deny `SCOPE_ROUTE_RULES`, `hub` 모드 Stage 라우트 403 차단, 공백 `auth_token` fail-closed, `hub:admin` 3중 잠금, `trusted_proxies` 기반 레이트 리미터 격리.
+- v4.8.0 ~ v4.8.1 (P1, 완료): 헤드리스 `loci-daemon` 단일 소유 전환, 이중 물리 리스너(`8765`/`8766`), `persona:model` 부분 갱신 API, Studio 감독자 및 이중 종료 UX, 사이드카 선기동 자동 양보 및 `boot_token` 검증 보강.
+- v4.9.0 (P2, 현재): 무상태 아웃바운드 Thin Host Bridge(`epoch` 펜싱, 백오프 재연결, 만료 시 `NullStageHostProvider` 강등), `Idempotency-Key` HTTP API(64자 SHA-256 해시, `409 Conflict`, TTL 24시간), 원격 노출 보안 기준선 및 `dune_ai` WAL 단계적 종료 명문화.
+- v4.10.0 (P3, 예정): 표준 라이브러리 SSE 이벤트 버스(`GET /api/events`, 기본 keepalive 20초, 세마포어 상한·503 폴링 강등, `Last-Event-ID`, `BroadcastChannel`), `addons/dune_ai` 직접 WAL 쓰기의 Read-Only 유예 강등, 레거시 `8765`/`8766` 별칭 최종 유예 마이너(`v4.8 + 2`).
+- v5.0.0 (P4, 예정): `addons/dune_ai` WAL 직접 접근 예외, 레거시 직접 파일 IPC, 레거시 `8765`/`8766` 별칭, `--no-daemon` 롤백 플래그 및 v4.x Deprecated 스텁(`antigravity_slot`, `agy_conv_ids`, `addons/risuai/card_exporter.py`, `sidecars/loci_stage/telemetry.py`) 일괄 제거.

@@ -18,6 +18,8 @@ data/local_hub.json
 data/risuai_exports/
 data/privacy_audit.jsonl
 data/privacy_audit.jsonl.lock
+data/loci_daemon.lock
+data/loci_daemon.pid.json
 
 # Personal persona SSOT & generated compatibility registry (keep personas.example/ tracked)
 personas/

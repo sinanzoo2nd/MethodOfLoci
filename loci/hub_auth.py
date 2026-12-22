@@ -35,6 +35,7 @@ SCOPE_PERSONA_MODEL = "persona:model"
 SCOPE_CHAT_CREATE = "chat:create"
 SCOPE_PALACE_READ = "palace:read"
 SCOPE_PALACE_WRITE = "palace:write"
+SCOPE_BRIDGE_REGISTER = "bridge:register"
 SCOPE_HUB_ADMIN = "hub:admin"
 PUBLIC_ACCESS = "public"
 DENY_LOCAL_HUB_ONLY = "deny:local_hub_only"
@@ -46,6 +47,7 @@ ALL_SCOPES: Tuple[str, ...] = (
     SCOPE_CHAT_CREATE,
     SCOPE_PALACE_READ,
     SCOPE_PALACE_WRITE,
+    SCOPE_BRIDGE_REGISTER,
     SCOPE_HUB_ADMIN,
 )
 
@@ -87,6 +89,12 @@ SCOPE_ROUTE_RULES: Tuple[Tuple[str, str, str, str, str], ...] = (
     ("hub", "POST", "exact", "/api/v1/palace/turn/commit", SCOPE_PALACE_WRITE),
     ("hub", "POST", "exact", "/api/v1/palace/turn/delete", SCOPE_PALACE_WRITE),
     ("hub", "POST", "exact", "/api/v1/mood", SCOPE_PALACE_WRITE),
+    ("hub", "POST", "exact", "/api/v1/bridges/register", SCOPE_BRIDGE_REGISTER),
+    ("hub", "POST", "exact", "/api/v1/bridges/heartbeat", SCOPE_BRIDGE_REGISTER),
+    ("hub", "POST", "exact", "/api/v1/bridges/commands/poll", SCOPE_BRIDGE_REGISTER),
+    ("hub", "POST", "exact", "/api/v1/bridges/commands/result", SCOPE_BRIDGE_REGISTER),
+    ("hub", "POST", "exact", "/api/v1/bridges/unregister", SCOPE_BRIDGE_REGISTER),
+    ("hub", "GET", "exact", "/api/v1/bridges/status", SCOPE_HUB_ADMIN),
     ("hub", "POST", "exact", "/api/v1/palace/quarantine/resolve", SCOPE_HUB_ADMIN),
     ("hub", "GET", "exact", "/api/hub/status", SCOPE_HUB_ADMIN),
     ("hub", "POST", "exact", "/api/hub/token/rotate", SCOPE_HUB_ADMIN),
@@ -178,6 +186,12 @@ SCOPE_ROUTE_RULES: Tuple[Tuple[str, str, str, str, str], ...] = (
     ("sidecar", "POST", "exact", "/api/v1/palace/turn/commit", SCOPE_PALACE_WRITE),
     ("sidecar", "POST", "exact", "/api/v1/palace/turn/delete", SCOPE_PALACE_WRITE),
     ("sidecar", "POST", "exact", "/api/v1/mood", SCOPE_PALACE_WRITE),
+    ("sidecar", "POST", "exact", "/api/v1/bridges/register", SCOPE_BRIDGE_REGISTER),
+    ("sidecar", "POST", "exact", "/api/v1/bridges/heartbeat", SCOPE_BRIDGE_REGISTER),
+    ("sidecar", "POST", "exact", "/api/v1/bridges/commands/poll", SCOPE_BRIDGE_REGISTER),
+    ("sidecar", "POST", "exact", "/api/v1/bridges/commands/result", SCOPE_BRIDGE_REGISTER),
+    ("sidecar", "POST", "exact", "/api/v1/bridges/unregister", SCOPE_BRIDGE_REGISTER),
+    ("sidecar", "GET", "exact", "/api/v1/bridges/status", SCOPE_HUB_ADMIN),
     ("sidecar", "POST", "exact", "/api/v1/palace/quarantine/resolve", SCOPE_HUB_ADMIN),
 )
 
@@ -805,6 +819,7 @@ __all__ = [
     "PROXY_FORWARD_HEADERS",
     "PUBLIC_ACCESS",
     "REMOTE_DEFAULT_SCOPES",
+    "SCOPE_BRIDGE_REGISTER",
     "SCOPE_CHAT_CREATE",
     "SCOPE_HUB_ADMIN",
     "SCOPE_PALACE_READ",
