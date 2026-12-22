@@ -206,6 +206,28 @@ body {
   background: var(--volt-danger);
 }
 
+.conn-pill {
+  padding: 2px 7px;
+  font-size: 9.5px;
+  color: var(--volt-mute);
+}
+.conn-pill[data-conn="live"] {
+  border-color: rgba(0, 217, 146, 0.45);
+  color: var(--volt-primary-soft);
+}
+.conn-pill[data-conn="sse_degraded_polling"],
+.conn-pill[data-conn="doze_resume"] {
+  border-color: rgba(240, 168, 64, 0.5);
+  color: var(--volt-warn);
+}
+.conn-pill[data-conn="bridge_disconnected"],
+.conn-pill[data-conn="token_expired"],
+.conn-pill[data-conn="scope_denied"],
+.conn-pill[data-conn="daemon_down"] {
+  border-color: var(--volt-danger-border);
+  color: var(--volt-danger);
+}
+
 .icon-btn {
   display: inline-flex;
   align-items: center;

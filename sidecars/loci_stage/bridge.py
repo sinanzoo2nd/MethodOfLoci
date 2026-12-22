@@ -137,15 +137,25 @@ class HostBridgeRegistry:
         *,
         default_lease_ttl_sec: float = DEFAULT_LEASE_TTL_SEC,
         clock: Optional[Any] = None,
+        on_change: Optional[Any] = None,
     ) -> None:
         self.default_lease_ttl_sec = _clamp_lease_ttl(default_lease_ttl_sec, DEFAULT_LEASE_TTL_SEC)
         self._clock = clock or time.monotonic
+        self._on_change = on_change
         self._cond = threading.Condition()
         self._session: Optional[_BridgeSession] = None
         self._next_epoch: int = 0
         self._queue: Deque[_PendingCommand] = deque()
         self._inflight: Dict[str, _PendingCommand] = {}
         self._closed: bool = False
+
+    def _emit_change(self, payload: Dict[str, Any]) -> None:
+        cb = self._on_change
+        if callable(cb):
+            try:
+                cb(payload)
+            except Exception:
+                pass
 
     def _now(self) -> float:
         return float(self._clock())
@@ -234,13 +244,15 @@ class HostBridgeRegistry:
             self._apply_snapshot_locked(sess, snapshot)
             self._session = sess
             self._cond.notify_all()
-            return {
+            out = {
                 "ok": True,
                 "bridge_id": eff_id,
                 "host_id": clean_host,
                 "epoch": epoch,
                 "lease_ttl_sec": eff_ttl,
             }
+        self._emit_change({"reason": "bridge_register", "connected": True, "host_id": clean_host, "epoch": epoch})
+        return out
 
     def _validate_lease_locked(self, bridge_id: str, epoch: int) -> _BridgeSession:
         sess = self._active_session_locked()
@@ -283,7 +295,8 @@ class HostBridgeRegistry:
             self._session = None
             self._fail_all_commands_locked("bridge_unregistered")
             self._cond.notify_all()
-            return {"ok": True, "removed": True}
+        self._emit_change({"reason": "bridge_unregister", "connected": False, "host_id": "neutral", "epoch": int(epoch)})
+        return {"ok": True, "removed": True}
 
     def poll_commands(
         self,
@@ -458,6 +471,7 @@ class HostBridgeRegistry:
             self._session = None
             self._fail_all_commands_locked("daemon_shutting_down")
             self._cond.notify_all()
+        self._emit_change({"reason": "bridge_closed", "connected": False, "host_id": "neutral"})
 
 
 class RemoteBridgeStageHostProvider:

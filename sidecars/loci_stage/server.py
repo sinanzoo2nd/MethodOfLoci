@@ -75,6 +75,12 @@ from sidecars.loci_stage.assets_resolver import (
 )
 from sidecars.loci_stage.bridge import HostBridgeRegistry, OutboundHostBridgeClient
 from sidecars.loci_stage.hub_router import ADGUARD_WFP_HINT, HUB_API_VERSION, HubRouter
+from sidecars.loci_stage.sse import (
+    SSEEventBus,
+    format_sse_frame,
+    parse_sse_keepalive_sec,
+    parse_sse_max_clients,
+)
 
 MAX_POST_BYTES = 1024 * 1024  # 1 MiB
 HTML_ATTR_RE = re.compile(r'\b(href|src)=(["\'])(/[^"\'\s>]*)\2')
@@ -556,6 +562,7 @@ class SidecarState:
         hub_auth_store: Optional[LocalHubConfigStore] = None,
         hub_router: Optional[HubRouter] = None,
         bridge_registry: Optional[HostBridgeRegistry] = None,
+        sse_bus: Optional[SSEEventBus] = None,
         host_id: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         cli_port: Optional[int] = None,
@@ -585,6 +592,14 @@ class SidecarState:
         self.remote_store = remote_store or RemoteGatewayStore(self.db_path.parent / "remote_gateway.json")
         self.hub_auth = hub_auth_store or LocalHubConfigStore(self.db_path.parent / "local_hub.json")
         self.bridge_registry: Optional[HostBridgeRegistry] = bridge_registry
+        self.sse_bus: SSEEventBus = sse_bus or SSEEventBus(
+            keepalive_sec=parse_sse_keepalive_sec(env_map),
+            max_clients=parse_sse_max_clients(env_map),
+        )
+        if self.bridge_registry is not None and getattr(self.bridge_registry, "_on_change", None) is None:
+            self.bridge_registry._on_change = lambda info: self.publish_snapshot_event(
+                str((info or {}).get("reason") or "bridge_change")
+            )
         self.hub_router = hub_router or HubRouter(
             db_path=self.db_path,
             personas_dir=self.personas_dir,
@@ -860,6 +875,12 @@ class SidecarState:
             },
         }
 
+    def publish_snapshot_event(self, reason: str = "update") -> str:
+        try:
+            return self.sse_bus.publish("snapshot", {"reason": str(reason or "update")})
+        except Exception:
+            return ""
+
     def switch_persona(self, persona_id: str) -> Dict[str, Any]:
         with self._switch_lock:
             res = self.engine.switch_persona(persona_id)
@@ -867,7 +888,8 @@ class SidecarState:
             res["host_slot"] = slot_st
             # Legacy alias mirrored throughout v4.x; scheduled for removal in v5.0.0
             res["antigravity_slot"] = slot_st
-            return res
+        self.publish_snapshot_event("persona_switch")
+        return res
 
     def update_council_prefs(
         self,
@@ -890,11 +912,13 @@ class SidecarState:
                 casual_max_speakers=casual_max_speakers,
                 inject_memory=inject_memory,
             )
-            return {
+            out = {
                 "ok": True,
                 "prefs": prefs,
                 "max_participants": max_participants_for_mode(prefs.get("mode")),
             }
+        self.publish_snapshot_event("council_prefs")
+        return out
 
 
 def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
@@ -1244,6 +1268,78 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                 self._serve_file(vpath, cache_control="private, max-age=3600")
                 return
 
+            if pathname == "/api/events":
+                bus = state.sse_bus
+                if not bus.acquire_slot():
+                    self._send_json(
+                        {
+                            "ok": False,
+                            "error": "sse_capacity_exceeded",
+                            "fallback": "polling",
+                            "max_clients": bus.max_clients,
+                        },
+                        status=503,
+                        extra_headers=[("Retry-After", "5")],
+                    )
+                    return
+                try:
+                    self.close_connection = True
+                    try:
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    except OSError:
+                        pass
+                    self.send_response(200)
+                    self._send_cors_headers()
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache, no-transform")
+                    self.send_header("X-Accel-Buffering", "no")
+                    self.send_header("X-Content-Type-Options", "nosniff")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+
+                    last_id = str(self.headers.get("Last-Event-ID") or query.get("lastEventId") or "").strip()
+                    mode, missed, reason = bus.replay_or_resync(last_id)
+                    cur_seq = bus.latest_seq
+                    preamble = f"retry: 3000\n: connected {bus.epoch}:{cur_seq}\n\n".encode("utf-8")
+                    self.wfile.write(preamble)
+                    self.wfile.flush()
+
+                    if mode == "resync":
+                        frame = format_sse_frame(
+                            event="resync",
+                            data={"reason": reason, "epoch": bus.epoch, "latest_seq": cur_seq},
+                            event_id=f"{bus.epoch}:{cur_seq}",
+                        )
+                        self.wfile.write(frame)
+                        self.wfile.flush()
+                    elif mode == "replay" and missed:
+                        for seq, eid, etype, payload in missed:
+                            self.wfile.write(format_sse_frame(event=etype, data=payload, event_id=eid))
+                            cur_seq = seq
+                        self.wfile.flush()
+
+                    while True:
+                        events, closing = bus.wait_for_events(
+                            cur_seq,
+                            timeout_sec=bus.keepalive_sec,
+                            shutdown_event=state._shutdown_event,
+                        )
+                        if closing:
+                            break
+                        if events:
+                            for seq, eid, etype, payload in events:
+                                self.wfile.write(format_sse_frame(event=etype, data=payload, event_id=eid))
+                                cur_seq = seq
+                            self.wfile.flush()
+                        else:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    pass
+                finally:
+                    bus.release_slot()
+                return
+
             if pathname == "/api/snapshot":
                 conv_id = str(query.get("conversationId") or query.get("conversation_id") or "").strip()
                 force_quota = str(query.get("forceQuota") or "").lower() in ("1", "true")
@@ -1288,6 +1384,7 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                             if state.bridge_registry is not None
                             else {"connected": False, "host_id": state.host_provider.host_id, "epoch": 0}
                         ),
+                        "sse": state.sse_bus.status(),
                         "quarantine_pending": state.hub_router.pending_quarantine_count(),
                     },
                     status=200,
@@ -1543,6 +1640,7 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                             council_model=raw_model,
                             council_effort=raw_effort,
                         )
+                    state.publish_snapshot_event("council_model")
                     self._send_json(res, status=200)
                 except KeyError as exc:
                     self._send_json({"error": str(exc)}, status=404)
@@ -1584,6 +1682,7 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                             ttl_seconds=body.get("ttl"),
                             source="remote" if is_remote else "stage",
                         )
+                    state.publish_snapshot_event("mood")
                     self._send_json(res, status=200)
                 except ValueError as exc:
                     self._send_json({"error": str(exc)}, status=400)
@@ -2210,6 +2309,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         server.serve_forever(poll_interval=0.25)
     finally:
+        state.sse_bus.close()
         if bridge_client is not None:
             bridge_client.stop()
         hub_mgr.stop()

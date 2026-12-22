@@ -232,6 +232,8 @@ class LociDaemon:
                 str(self._env.get("LOCI_STAGE_HOST") or "").strip() or "neutral"
             )
             self.bridge_registry._closed = False
+            if self.state is not None and hasattr(self.state, "sse_bus"):
+                self.state.sse_bus.reopen()
             host_provider = (
                 RemoteBridgeStageHostProvider(self.bridge_registry)
                 if eff_host_id.lower() in ("neutral", "none", "standalone")
@@ -311,6 +313,11 @@ class LociDaemon:
         """Deterministic shutdown: signal SSE/bridge -> stop listeners -> WAL TRUNCATE -> release lock."""
         with self._stop_lock:
             self.shutdown_event.set()
+            if self.state is not None and hasattr(self.state, "sse_bus"):
+                try:
+                    self.state.sse_bus.close()
+                except Exception:
+                    pass
             try:
                 self.bridge_registry.close()
             except Exception:

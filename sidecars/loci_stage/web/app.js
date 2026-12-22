@@ -7,7 +7,12 @@
  */
 (() => {
   const ACTIVE_POLL_MS = 1600;
+  const SSE_BACKUP_POLL_MS = 30000;
   const HIDDEN_POLL_MS = 15000;
+  const SSE_OPEN_TIMEOUT_MS = 6000;
+  const SSE_CHANNEL_NAME = "loci-stage-events";
+  const SSE_LEADER_TTL_MS = 10000;
+  const SSE_LEADER_PING_MS = 4000;
   const SPOTLIGHT_HOLD_MS = 4500;
   const CASUAL_BASE_HOLD_MS = 800;
   const CASUAL_CHAR_HOLD_MS = 60;
@@ -78,6 +83,19 @@
     renderToken: 0,
     isRemote: Boolean(window.__LOCI_REMOTE_MODE__),
     authRequired: false,
+    scopeDenied: false,
+    daemonDown: false,
+    dozeResuming: false,
+    sseStatus: "connecting", // "live" | "connecting" | "degraded"
+    sseErrorCount: 0,
+    sseSource: null,
+    sseOpenTimer: 0,
+    sseRetryTimer: 0,
+    tabId: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+    isSseLeader: false,
+    lastLeaderPingAt: 0,
+    bc: null,
+    leaderTimer: 0,
     creatingChat: false,
     projectItemsById: new Map(),
 
@@ -107,6 +125,7 @@
     hubQBadge: $("hub-q-badge"),
     btnNewChat: $("btn-new-chat"),
     btnLogout: $("btn-logout"),
+    connPill: $("conn-pill"),
     activityPill: $("activity-pill"),
     activityLabel: $("activity-label"),
     btnRefresh: $("btn-refresh"),
@@ -2095,9 +2114,206 @@
     }
   }
 
+  const CONN_STATE_META = {
+    live: { label: "LIVE", title: "실시간 SSE 연결됨" },
+    sse_degraded_polling: { label: "POLLING", title: "SSE 강등 · ETag 304 폴링 폴백 모드" },
+    bridge_disconnected: { label: "NO BRIDGE", title: "호스트 브리지 연결 끊김 (fail-closed)" },
+    token_expired: { label: "AUTH", title: "토큰 만료 · 재인증 필요" },
+    scope_denied: { label: "DENIED", title: "권한 거부 (403 scope_denied)" },
+    doze_resume: { label: "RESYNC", title: "백그라운드 복귀 동기화 중" },
+    daemon_down: { label: "OFFLINE", title: "loci-daemon 연결 끊김" },
+  };
+
+  function resolveConnectionState() {
+    if (state.authRequired) return "token_expired";
+    if (state.scopeDenied) return "scope_denied";
+    if (state.daemonDown) return "daemon_down";
+    if (state.dozeResuming) return "doze_resume";
+    const br = state.snap && state.snap.runtime && state.snap.runtime.bridge;
+    if (br && br.connected === false && state.snap.runtime && state.snap.runtime.host_id === "neutral") {
+      return "bridge_disconnected";
+    }
+    if (state.sseStatus === "live") return "live";
+    return "sse_degraded_polling";
+  }
+
+  function renderConnectionState() {
+    if (!els.connPill) return;
+    const code = resolveConnectionState();
+    const meta = CONN_STATE_META[code] || CONN_STATE_META.sse_degraded_polling;
+    els.connPill.dataset.conn = code;
+    els.connPill.textContent = meta.label;
+    els.connPill.title = meta.title;
+  }
+
+  function closeSseStream() {
+    clearTimeout(state.sseOpenTimer);
+    clearTimeout(state.sseRetryTimer);
+    if (state.sseSource) {
+      try {
+        state.sseSource.close();
+      } catch {}
+      state.sseSource = null;
+    }
+  }
+
+  function broadcastSseMsg(payload) {
+    if (!state.bc) return;
+    try {
+      state.bc.postMessage({ ...payload, sender: state.tabId, ts: Date.now() });
+    } catch {}
+  }
+
+  function degradeSseToPolling(reason) {
+    closeSseStream();
+    state.sseStatus = "degraded";
+    renderConnectionState();
+    broadcastSseMsg({ type: "sse_state", status: "degraded", reason: reason || "degraded" });
+    clearTimeout(state.pollTimer);
+    if (!state.authRequired) {
+      state.pollTimer = setTimeout(() => poll({ force: false }), document.hidden ? HIDDEN_POLL_MS : ACTIVE_POLL_MS);
+    }
+  }
+
+  function buildEventsUrl() {
+    const qs = new URLSearchParams();
+    const tok = urlParams.get("token");
+    if (tok && !state.isRemote) qs.set("token", tok);
+    const tail = qs.toString();
+    return tail ? `/api/events?${tail}` : "/api/events";
+  }
+
+  function openSseAsLeader() {
+    if (state.authRequired || document.hidden || typeof EventSource !== "function") {
+      state.sseStatus = "degraded";
+      renderConnectionState();
+      return;
+    }
+    if (!state.isSseLeader || state.sseSource) return;
+    closeSseStream();
+    state.sseStatus = "connecting";
+    let opened = false;
+    try {
+      const es = new EventSource(buildEventsUrl(), { withCredentials: true });
+      state.sseSource = es;
+      // Detect silent proxy/AdGuard WFP buffering when initial `: connected` flush never arrives
+      state.sseOpenTimer = setTimeout(() => {
+        if (!opened) {
+          degradeSseToPolling("open_timeout_buffering");
+        }
+      }, SSE_OPEN_TIMEOUT_MS);
+
+      es.onopen = () => {
+        opened = true;
+        clearTimeout(state.sseOpenTimer);
+        state.sseErrorCount = 0;
+        state.sseStatus = "live";
+        renderConnectionState();
+        broadcastSseMsg({ type: "sse_state", status: "live" });
+      };
+
+      es.addEventListener("snapshot", () => {
+        broadcastSseMsg({ type: "snapshot" });
+        if (!state.authRequired) poll({ force: false });
+      });
+
+      es.addEventListener("resync", () => {
+        state.etag = "";
+        broadcastSseMsg({ type: "resync" });
+        if (!state.authRequired) poll({ force: true });
+      });
+
+      es.onerror = () => {
+        clearTimeout(state.sseOpenTimer);
+        state.sseErrorCount += 1;
+        if (!opened || state.sseErrorCount >= 2 || es.readyState === EventSource.CLOSED) {
+          degradeSseToPolling("error_or_503");
+        }
+      };
+    } catch {
+      degradeSseToPolling("eventsource_unavailable");
+    }
+  }
+
+  function initBroadcastCoordinator() {
+    if (typeof BroadcastChannel !== "function") {
+      state.isSseLeader = true;
+      return;
+    }
+    try {
+      const bc = new BroadcastChannel(SSE_CHANNEL_NAME);
+      state.bc = bc;
+      bc.onmessage = (evt) => {
+        const msg = evt && evt.data;
+        if (!msg || msg.sender === state.tabId) return;
+        if (msg.type === "leader_ping" || msg.type === "leader_claim") {
+          state.lastLeaderPingAt = Date.now();
+          if (state.isSseLeader && String(msg.sender) < state.tabId) {
+            state.isSseLeader = false;
+            closeSseStream();
+          }
+        } else if (msg.type === "leader_resign") {
+          state.lastLeaderPingAt = 0;
+        } else if (msg.type === "sse_state") {
+          state.sseStatus = msg.status === "live" ? "live" : "degraded";
+          renderConnectionState();
+        } else if (msg.type === "snapshot") {
+          if (!state.authRequired) poll({ force: false });
+        } else if (msg.type === "resync") {
+          state.etag = "";
+          if (!state.authRequired) poll({ force: true });
+        }
+      };
+
+      const electLoop = () => {
+        if (document.hidden || state.authRequired) {
+          if (state.isSseLeader) {
+            state.isSseLeader = false;
+            closeSseStream();
+            broadcastSseMsg({ type: "leader_resign" });
+          }
+          return;
+        }
+        const now = Date.now();
+        if (state.isSseLeader) {
+          broadcastSseMsg({ type: "leader_ping" });
+          if (!state.sseSource && state.sseStatus !== "degraded") {
+            openSseAsLeader();
+          }
+        } else if (now - state.lastLeaderPingAt > SSE_LEADER_TTL_MS) {
+          state.isSseLeader = true;
+          state.lastLeaderPingAt = now;
+          broadcastSseMsg({ type: "leader_claim" });
+          if (state.sseStatus !== "degraded") {
+            openSseAsLeader();
+          }
+        }
+      };
+
+      state.leaderTimer = setInterval(electLoop, SSE_LEADER_PING_MS);
+      state.isSseLeader = true;
+      broadcastSseMsg({ type: "leader_claim" });
+      window.addEventListener("pagehide", () => {
+        if (state.isSseLeader) {
+          broadcastSseMsg({ type: "leader_resign" });
+          closeSseStream();
+        }
+        clearInterval(state.leaderTimer);
+        try {
+          bc.close();
+        } catch {}
+      });
+    } catch {
+      state.isSseLeader = true;
+    }
+  }
+
   async function poll({ force = false, forceQuota = false } = {}) {
     clearTimeout(state.pollTimer);
-    if (state.authRequired) return;
+    if (state.authRequired) {
+      renderConnectionState();
+      return;
+    }
     try {
       const cid = currentConversationId();
       const qs = new URLSearchParams();
@@ -2110,9 +2326,24 @@
 
       const res = await sidecarFetch(`/api/snapshot?${qs.toString()}`, { method: "GET", headers });
       if (res.status === 401) {
+        closeSseStream();
+        state.scopeDenied = false;
+        state.daemonDown = false;
+        state.dozeResuming = false;
         showAuthGate("");
+        renderConnectionState();
         return;
       }
+      if (res.status === 403) {
+        state.scopeDenied = true;
+        state.daemonDown = false;
+        state.dozeResuming = false;
+        renderConnectionState();
+        return;
+      }
+      state.scopeDenied = false;
+      state.daemonDown = false;
+      state.dozeResuming = false;
       if (res.status === 304) {
         // Unchanged; keep countdown fresh if quota is live
         if (state.snap && state.snap.quota && state.snap.quota.available) {
@@ -2132,11 +2363,19 @@
         renderSwitcher(data.personas, getHostSlot(data.runtime));
         await syncStageAndCouncil(data);
       }
+      renderConnectionState();
     } catch {
-      // Silent retry on next poll tick
+      state.daemonDown = true;
+      state.dozeResuming = false;
+      renderConnectionState();
     } finally {
       if (!state.authRequired) {
-        const interval = document.hidden ? HIDDEN_POLL_MS : ACTIVE_POLL_MS;
+        let interval = ACTIVE_POLL_MS;
+        if (document.hidden) {
+          interval = HIDDEN_POLL_MS;
+        } else if (state.sseStatus === "live" && !state.daemonDown) {
+          interval = SSE_BACKUP_POLL_MS;
+        }
         state.pollTimer = setTimeout(() => poll(), interval);
       }
     }
@@ -2800,7 +3039,16 @@
 
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && !state.authRequired) {
-      poll({ force: false });
+      state.dozeResuming = true;
+      state.etag = "";
+      renderConnectionState();
+      poll({ force: true });
+      if (state.isSseLeader && state.sseStatus === "degraded") {
+        state.sseErrorCount = 0;
+        openSseAsLeader();
+      }
+    } else if (document.hidden && state.sseSource) {
+      closeSseStream();
     }
   });
 
@@ -2812,5 +3060,11 @@
     });
   }
 
-  poll({ force: true, forceQuota: true });
+  initBroadcastCoordinator();
+  renderConnectionState();
+  poll({ force: true, forceQuota: true }).then(() => {
+    if (!state.authRequired && state.isSseLeader && !document.hidden) {
+      openSseAsLeader();
+    }
+  });
 })();

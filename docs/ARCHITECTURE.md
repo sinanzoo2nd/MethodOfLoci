@@ -199,10 +199,18 @@ v1 첫 스키마부터 채팅 수정, 리롤, 스와이프, 복제, 분기, 그�
 - addons/risuai/ 구현: v2 통합 구조인 dbWrite 무의존 Plugin API v3 .js, 범용 Module .module.charx 및 .risum 번들러, 스튜디오 실시간 동적 주입 API 연동. 폐지된 card_exporter.py는 v4.x에서 DeprecationWarning 스텁으로 유지 후 v5.0.0에서 일괄 제거.
 - 4가지 설치 조합 강등 매트릭스, 3종 프리셋 골든 OpenAIChat 스냅샷, 리롤 및 OOC 토글 전환 오염 방지, 50턴 fail-open E2E 회귀 테스트와 Docker 분리 README 작성.
 
+### SSE Event Bus and 6-State UX Contract (v4.10.0)
+
+- 표준 라이브러리 SSE 전용: FastAPI, WebSocket, gRPC, Redis 등 외부 의존성 없이 `ThreadingHTTPServer` 기반 `GET /api/events` 엔드포인트를 제공합니다. `hub` 관리 리스너에서는 비노출(`403 hub_route_not_allowed`)이며 `remote` 리스너에서는 `stage:read` 인증 필수입니다.
+- 응답 헤더 및 지연 최소화: `Content-Type: text/event-stream; charset=utf-8`, `Cache-Control: no-cache, no-transform`, `X-Accel-Buffering: no`, 무압축, `TCP_NODELAY`, 연결 직후 `: connected <epoch>:<seq>` 즉시 flush를 보장합니다. 기본 keepalive 간격은 `LOCI_SSE_KEEPALIVE_SEC=20`초이며 환경변수로 조정 가능합니다.
+- 포화 강등 및 결정론적 종료: `BoundedSemaphore`(`LOCI_SSE_MAX_CLIENTS`, 기본 `6`) 상한 초과 시 `503 sse_capacity_exceeded`(`fallback: polling`, `Retry-After: 5`)로 강등하며, `daemon.stop()`/`shutdown_event` 신호 시 `SSEEventBus.close()`가 열린 스트림을 즉시 해제합니다.
+- `<epoch>:<seq>` 재동기화: 링 버퍼 내 누락 이벤트는 순서대로 재전송(`replay`)하고, 데몬 재시작(`epoch` 불일치)이나 버퍼 초과 시 즉시 `event: resync`를 발행합니다.
+- 브라우저 다중 탭 공유 및 6상태 UX: `BroadcastChannel` 리더 탭 1개만 `EventSource`를 열어 HTTP/1.1 6-connection 고갈을 막고, 초기 오픈 타임아웃(AdGuard WFP 버퍼링 탐지)이나 오류 시 `ETag` 304 폴링으로 자동 강등합니다. UI는 `daemon_down`, `bridge_disconnected`, `token_expired`, `doze_resume`, `scope_denied`, `sse_degraded_polling` 6상태를 명확히 구분합니다.
+
 ### Phase 4: Daemon Isolation, Thin Host Bridge, and v5.0.0 Sunset
 
 - v4.7.7 (P0, 완료): Default-Deny `SCOPE_ROUTE_RULES`, `hub` 모드 Stage 라우트 403 차단, 공백 `auth_token` fail-closed, `hub:admin` 3중 잠금, `trusted_proxies` 기반 레이트 리미터 격리.
 - v4.8.0 ~ v4.8.1 (P1, 완료): 헤드리스 `loci-daemon` 단일 소유 전환, 이중 물리 리스너(`8765`/`8766`), `persona:model` 부분 갱신 API, Studio 감독자 및 이중 종료 UX, 사이드카 선기동 자동 양보 및 `boot_token` 검증 보강.
-- v4.9.0 (P2, 현재): 무상태 아웃바운드 Thin Host Bridge(`epoch` 펜싱, 백오프 재연결, 만료 시 `NullStageHostProvider` 강등), `Idempotency-Key` HTTP API(64자 SHA-256 해시, `409 Conflict`, TTL 24시간), 원격 노출 보안 기준선 및 `dune_ai` WAL 단계적 종료 명문화.
-- v4.10.0 (P3, 예정): 표준 라이브러리 SSE 이벤트 버스(`GET /api/events`, 기본 keepalive 20초, 세마포어 상한·503 폴링 강등, `Last-Event-ID`, `BroadcastChannel`), `addons/dune_ai` 직접 WAL 쓰기의 Read-Only 유예 강등, 레거시 `8765`/`8766` 별칭 최종 유예 마이너(`v4.8 + 2`).
+- v4.9.0 (P2, 완료): 무상태 아웃바운드 Thin Host Bridge(`epoch` 펜싱, 백오프 재연결, 만료 시 `NullStageHostProvider` 강등), `Idempotency-Key` HTTP API(64자 SHA-256 해시, `409 Conflict`, TTL 24시간), 원격 노출 보안 기준선 및 `dune_ai` WAL 단계적 종료 명문화.
+- v4.10.0 (P3, 현재): 표준 라이브러리 SSE 이벤트 버스(`GET /api/events`, 기본 keepalive 20초, 세마포어 상한·503 폴링 강등, `Last-Event-ID`, `BroadcastChannel`), UX 6상태 구분, `addons/dune_ai` 직접 WAL 쓰기의 Read-Only 유예 강등(쓰기는 `Idempotency-Key` HTTP API 전용), 레거시 `8765`/`8766` 별칭 및 `--no-daemon` 최종 유예 마이너(`v4.8 + 2`).
 - v5.0.0 (P4, 예정): `addons/dune_ai` WAL 직접 접근 예외, 레거시 직접 파일 IPC, 레거시 `8765`/`8766` 별칭, `--no-daemon` 롤백 플래그 및 v4.x Deprecated 스텁(`antigravity_slot`, `agy_conv_ids`, `addons/risuai/card_exporter.py`, `sidecars/loci_stage/telemetry.py`) 일괄 제거.
