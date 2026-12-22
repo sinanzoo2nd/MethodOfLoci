@@ -441,9 +441,8 @@ class TestV480HeadlessDaemon(unittest.TestCase):
             side_hub.stop()
             side_rem.stop()
 
-    def test_studio_rollback_flag_and_dual_quit_tray_menu(self) -> None:
-        self.assertFalse(parse_studio_args([]).no_daemon)
-        self.assertTrue(parse_studio_args(["--no-daemon"]).no_daemon)
+    def test_studio_daemon_only_and_dual_quit_tray_menu(self) -> None:
+        self.assertFalse(hasattr(parse_studio_args([]), "no_daemon"))
 
         hub_port = _free_port()
         rem_port = _free_port()
@@ -474,7 +473,6 @@ class TestV480HeadlessDaemon(unittest.TestCase):
                 tray_controller=tray,
                 launcher_path=launcher,
                 start_local_hub=True,
-                use_daemon=True,
             )
             root.update_idletasks()
             self.assertIsNotNone(app._local_hub_mgr)

@@ -6,14 +6,6 @@ from .addon import (
     RisuAiAddon,
     create_addon,
 )
-from .card_exporter import (
-    CCV3_SPEC,
-    CCV3_SPEC_VERSION,
-    LOCI_CARD_SCHEMA,
-    build_ccv3_card_json,
-    export_persona_charx,
-    read_ccv3_card_from_charx,
-)
 from .module_builder import (
     MODULE_NAME,
     MODULE_NAMESPACE,
@@ -41,12 +33,9 @@ from .plugin_builder import (
 from .version import RISUAI_BUNDLE_VERSION
 
 __all__ = [
-    "CCV3_SPEC",
-    "CCV3_SPEC_VERSION",
     "DEFAULT_FAIL_OPEN_TIMEOUT_MS",
     "DEFAULT_HUB_URL",
     "DEFAULT_RISUAI_PROMPT_ADDON",
-    "LOCI_CARD_SCHEMA",
     "MODULE_NAME",
     "MODULE_NAMESPACE",
     "MODULE_VERSION",
@@ -60,7 +49,6 @@ __all__ = [
     "TOGGLE_ENABLED",
     "TOGGLE_HIDE_TAGS",
     "TOGGLE_OOC_MODE",
-    "build_ccv3_card_json",
     "build_custom_module_toggle",
     "build_loci_module_dict",
     "build_loci_plugin_js",
@@ -70,6 +58,4 @@ __all__ = [
     "create_addon",
     "export_loci_module_charx",
     "export_loci_plugin_js",
-    "export_persona_charx",
-    "read_ccv3_card_from_charx",
 ]

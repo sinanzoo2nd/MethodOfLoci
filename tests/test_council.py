@@ -1194,7 +1194,7 @@ print(json.dumps({{"conversation_id": cid, "status": "SUCCESS", "structured_outp
 
         # Stale stored CID triggers automatic fresh-session fallback cleanly
         raw_store = json.loads(sess_store.sessions_path.read_text(encoding="utf-8"))
-        for pid_rec in raw_store["conversations"]["conv-fair-1"]["agy_conv_ids"].values():
+        for pid_rec in raw_store["conversations"]["conv-fair-1"]["session_ids"].values():
             pid_rec["conversation_id"] = "cid-stale-expired"
         sess_store.sessions_path.write_text(json.dumps(raw_store, ensure_ascii=False), encoding="utf-8")
 

@@ -993,36 +993,10 @@ class CasualSessionStore:
         return {"version": 1, "conversations": {}}
 
     @staticmethod
-    def _merge_session_id_maps(entry: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
-        """Dual-reads neutral `session_ids` and legacy `agy_conv_ids` safely.
-
-        Normal writes mirror identical records to both keys. When only one key exists,
-        that map is used. When both exist for a persona and diverge, `session_ids` wins
-        only if its `updated_at` is strictly newer; otherwise `agy_conv_ids` wins so
-        legacy tools editing `agy_conv_ids` in-place remain respected throughout v4.x.
-        """
-        new_map = entry.get("session_ids") if isinstance(entry.get("session_ids"), dict) else {}
-        old_map = entry.get("agy_conv_ids") if isinstance(entry.get("agy_conv_ids"), dict) else {}
-        merged: Dict[str, Dict[str, Any]] = {}
-        all_keys = set(old_map.keys()) | set(new_map.keys())
-        for raw_k in all_keys:
-            k = str(raw_k)
-            nv = new_map.get(raw_k)
-            ov = old_map.get(raw_k)
-            n_ok = isinstance(nv, dict)
-            o_ok = isinstance(ov, dict)
-            if n_ok and o_ok:
-                if nv == ov:
-                    merged[k] = dict(nv)
-                else:
-                    n_ts = float(nv.get("updated_at") or 0.0)
-                    o_ts = float(ov.get("updated_at") or 0.0)
-                    merged[k] = dict(nv) if n_ts > o_ts else dict(ov)
-            elif n_ok:
-                merged[k] = dict(nv)
-            elif o_ok:
-                merged[k] = dict(ov)
-        return merged
+    def _read_session_id_map(entry: Mapping[str, Any]) -> Dict[str, Dict[str, Any]]:
+        """Reads neutral `session_ids` map (legacy `agy_conv_ids` removed in v5.0.0)."""
+        raw_map = entry.get("session_ids") if isinstance(entry.get("session_ids"), dict) else {}
+        return {str(k): dict(v) for k, v in raw_map.items() if isinstance(v, dict)}
 
     def get_session(self, conv_key: str) -> Dict[str, Any]:
         key = self.normalize_conv_key(conv_key)
@@ -1034,16 +1008,14 @@ class CasualSessionStore:
                     "turn_index": 0,
                     "last_spoken_at": {},
                     "session_ids": {},
-                    "agy_conv_ids": {},
                     "recent_transcript": [],
                     "updated_at": 0.0,
                 }
-            merged_sessions = self._merge_session_id_maps(entry)
+            sessions = self._read_session_id_map(entry)
             return {
                 "turn_index": int(entry.get("turn_index") or 0),
                 "last_spoken_at": dict(entry.get("last_spoken_at") or {}),
-                "session_ids": {k: dict(v) for k, v in merged_sessions.items()},
-                "agy_conv_ids": {k: dict(v) for k, v in merged_sessions.items()},
+                "session_ids": sessions,
                 "recent_transcript": list(entry.get("recent_transcript") or []),
                 "updated_at": float(entry.get("updated_at") or 0.0),
             }
@@ -1061,7 +1033,7 @@ class CasualSessionStore:
         pid = str(participant.get("id") or "").strip()
         if not pid:
             return None
-        sess_map = sess.get("session_ids") or sess.get("agy_conv_ids") or {}
+        sess_map = sess.get("session_ids") or {}
         rec = sess_map.get(pid)
         if not isinstance(rec, dict):
             return None
@@ -1106,7 +1078,7 @@ class CasualSessionStore:
                 for k, v in (prev.get("last_spoken_at") or {}).items()
                 if str(k)
             }
-            sess_map: Dict[str, Dict[str, Any]] = self._merge_session_id_maps(prev)
+            sess_map: Dict[str, Dict[str, Any]] = self._read_session_id_map(prev)
             recent: List[Dict[str, str]] = [
                 dict(x) for x in (prev.get("recent_transcript") or []) if isinstance(x, dict)
             ]
@@ -1157,8 +1129,6 @@ class CasualSessionStore:
                 "turn_index": turn_index,
                 "last_spoken_at": last_spoken,
                 "session_ids": sess_map,
-                # Legacy alias mirrored throughout v4.x; scheduled for removal in v5.0.0
-                "agy_conv_ids": dict(sess_map),
                 "recent_transcript": recent[-6:],
                 "updated_at": cur_now,
             }

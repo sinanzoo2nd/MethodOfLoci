@@ -297,8 +297,8 @@ class TestArchitectureContracts(unittest.TestCase):
         self.tmp_dir.cleanup()
 
     def test_core_and_stage_server_have_zero_static_addon_imports(self) -> None:
-        # Ratchet allowlist: ONLY deprecated compatibility shim scheduled for v5.0.0 removal.
-        legacy_addon_import_allowlist = {"sidecars/loci_stage/telemetry.py"}
+        # v5.0.0: zero allowlisted legacy addon imports anywhere in Layer 1 or Layer 2.
+        legacy_addon_import_allowlist: set[str] = set()
 
         # 1. Every file in `loci/` MUST NOT statically import `addons` or `sidecars`
         loci_dir = ROOT_DIR / "loci"
@@ -331,37 +331,12 @@ class TestArchitectureContracts(unittest.TestCase):
                         layer2_violations.append(f"{rel} -> {mod}")
         self.assertEqual(layer2_violations, [], f"Forbidden static addon imports in Layer 2: {layer2_violations}")
 
-    def test_phase0_legacy_deprecations_and_golden_contracts(self) -> None:
-        # 1. Deprecated card_exporter functions emit DeprecationWarning (v5.0.0 sunset)
-        from addons.risuai.card_exporter import build_ccv3_card_json
+    def test_v500_legacy_deprecations_removed_and_neutral_contracts_hold(self) -> None:
+        # 1. Deprecated v4.x shim files MUST be removed in v5.0.0
+        self.assertFalse((ROOT_DIR / "addons" / "risuai" / "card_exporter.py").exists())
+        self.assertFalse((ROOT_DIR / "sidecars" / "loci_stage" / "telemetry.py").exists())
 
-        with warnings.catch_warnings(record=True) as caught_card:
-            warnings.simplefilter("always", DeprecationWarning)
-            card = build_ccv3_card_json(
-                persona_id="alpha",
-                display_name="알파",
-                prompt_text="# Alpha",
-            )
-        self.assertEqual(card["data"]["extensions"]["loci"]["companion_id"], "alpha")
-        self.assertTrue(
-            any(issubclass(w.category, DeprecationWarning) and "v5.0.0" in str(w.message) for w in caught_card),
-            "build_ccv3_card_json must emit DeprecationWarning referencing v5.0.0",
-        )
-
-        # 2. Deprecated telemetry shim emits DeprecationWarning on reload
-        with warnings.catch_warnings(record=True) as caught_tel:
-            warnings.simplefilter("always", DeprecationWarning)
-            mod_name = "sidecars.loci_stage.telemetry"
-            if mod_name in sys.modules:
-                importlib.reload(sys.modules[mod_name])
-            else:
-                importlib.import_module(mod_name)
-        self.assertTrue(
-            any(issubclass(w.category, DeprecationWarning) and "v5.0.0" in str(w.message) for w in caught_tel),
-            "sidecars.loci_stage.telemetry must emit DeprecationWarning referencing v5.0.0",
-        )
-
-        # 3. Golden baseline: Stage snapshot & switch responses retain legacy antigravity_slot shape
+        # 2. Stage snapshot & switch emit neutral `host_slot` only (`antigravity_slot` removed)
         fake_host = _FakeStageHostProvider()
         st = SidecarState(
             personas_dir=self.personas_dir,
@@ -371,31 +346,33 @@ class TestArchitectureContracts(unittest.TestCase):
             host_provider=fake_host,
         )
         snap = st.build_snapshot()
-        self.assertIn("antigravity_slot", snap["runtime"])
-        self.assertEqual(snap["runtime"]["antigravity_slot"]["slot_plugin"], "Fake-Slot")
+        self.assertIn("host_slot", snap["runtime"])
+        self.assertNotIn("antigravity_slot", snap["runtime"])
+        self.assertEqual(snap["runtime"]["host_slot"]["slot_plugin"], "Fake-Slot")
         sw = st.switch_persona("beta")
-        self.assertIn("antigravity_slot", sw)
+        self.assertIn("host_slot", sw)
+        self.assertNotIn("antigravity_slot", sw)
         self.assertEqual(sw["switched_to"], "beta")
 
-        # 4. Golden baseline: CasualSessionStore reads legacy `agy_conv_ids` cleanly
+        # 3. CasualSessionStore uses neutral `session_ids` exclusively (`agy_conv_ids` ignored/removed)
         from loci.council import _casual_persona_signature
 
         participants = resolve_council_participants(self.store, requested=["alpha", "beta"])
         alpha_p = next(p for p in participants if p["id"] == "alpha")
         sig = _casual_persona_signature(alpha_p, participants)
-        sess_path = self.root / "data" / "golden_casual_sessions.json"
+        sess_path = self.root / "data" / "v5_casual_sessions.json"
         sess_path.parent.mkdir(parents=True, exist_ok=True)
         sess_path.write_text(
             json.dumps(
                 {
                     "version": 1,
                     "conversations": {
-                        "conv-legacy": {
+                        "conv-neutral": {
                             "turn_index": 2,
                             "last_spoken_at": {"alpha": 2},
-                            "agy_conv_ids": {
+                            "session_ids": {
                                 "alpha": {
-                                    "conversation_id": "legacy-cid-123",
+                                    "conversation_id": "neutral-cid-123",
                                     "sig": sig,
                                     "turns": 1,
                                     "updated_at": 1000.0,
@@ -409,8 +386,9 @@ class TestArchitectureContracts(unittest.TestCase):
             encoding="utf-8",
         )
         cstore = CasualSessionStore(sess_path)
-        reused = cstore.resolve_resume_id("conv-legacy", alpha_p, participants, now=1010.0)
-        self.assertEqual(reused, "legacy-cid-123")
+        reused = cstore.resolve_resume_id("conv-neutral", alpha_p, participants, now=1010.0)
+        self.assertEqual(reused, "neutral-cid-123")
+        self.assertNotIn("agy_conv_ids", cstore.get_session("conv-neutral"))
 
     def test_turn_runner_protocol_contract_and_custom_injection(self) -> None:
         # Protocol runtime conformance for both concrete Antigravity runner and neutral fake runner
@@ -587,7 +565,7 @@ class TestArchitectureContracts(unittest.TestCase):
         self.assertTrue(all(custom_snap["runtime"]["host_capabilities"].values()))
         self.assertTrue(custom_snap["telemetry"]["available"])
         self.assertEqual(custom_snap["quota"]["tier"], "Fake Tier")
-        self.assertEqual(custom_snap["runtime"]["antigravity_slot"]["slot_plugin"], "Fake-Slot")
+        self.assertEqual(custom_snap["runtime"]["host_slot"]["slot_plugin"], "Fake-Slot")
 
     def test_phase1_neutral_source_app_and_mcp_session_attribution(self) -> None:
         from adapters.mcp_server import LociMCPServer, normalize_mcp_source_app
@@ -784,7 +762,7 @@ class TestArchitectureContracts(unittest.TestCase):
         self.assertEqual(c_bad["port"], 8765)
         self.assertGreaterEqual(len(c_bad["warnings"]), 2)
 
-        # 3. SidecarState dual-key host_slot == antigravity_slot, LOCI_STAGE_HOST=neutral, and /api/health
+        # 3. SidecarState emits neutral `host_slot` only, LOCI_STAGE_HOST=neutral, and /api/health
         st_neutral = SidecarState(
             personas_dir=self.personas_dir,
             db_path=self.db_path,
@@ -795,7 +773,8 @@ class TestArchitectureContracts(unittest.TestCase):
         self.assertEqual(st_neutral.resolved_port, 9222)
         self.assertEqual(st_neutral.auth_token, "tok-neu")
         snap = st_neutral.build_snapshot()
-        self.assertEqual(snap["runtime"]["host_slot"], snap["runtime"]["antigravity_slot"])
+        self.assertIn("host_slot", snap["runtime"])
+        self.assertNotIn("antigravity_slot", snap["runtime"])
         self.assertEqual(snap["runtime"]["host_display_name"], "Standalone")
         self.assertEqual(snap["runtime"]["host_web_url"], "")
         self.assertEqual(snap["runtime"]["config_sources"]["port_source"], "env:LOCI_STAGE_PORT")
@@ -860,12 +839,11 @@ class TestArchitectureContracts(unittest.TestCase):
         for call in fake_casual.calls:
             self.assertNotIn("agy CLI", call["prompt"])
 
-        # 2. CasualSessionStore dual-writes both `session_ids` and legacy `agy_conv_ids`
+        # 2. CasualSessionStore writes neutral `session_ids` only (`agy_conv_ids` removed in v5.0.0)
         raw_sess = json.loads((self.root / "data" / "casual_p2.json").read_text(encoding="utf-8"))
         conv_entry = raw_sess["conversations"]["dual-key-conv"]
         self.assertIn("session_ids", conv_entry)
-        self.assertIn("agy_conv_ids", conv_entry)
-        self.assertEqual(conv_entry["session_ids"], conv_entry["agy_conv_ids"])
+        self.assertNotIn("agy_conv_ids", conv_entry)
         self.assertIn("alpha", conv_entry["session_ids"])
 
         # 3. Per-backend model catalog cache isolation + 3-case legacy migration matrix
@@ -912,7 +890,7 @@ class TestArchitectureContracts(unittest.TestCase):
         self.assertNotIn("ANTIGRAVITY", html_src)
         self.assertIn("host_capabilities", js_src)
         self.assertIn("host_slot", js_src)
-        self.assertIn("antigravity_slot", js_src)
+        self.assertNotIn("antigravity_slot", js_src)
 
     def test_architecture_doc_exists_and_follows_clean_markdown_rules(self) -> None:
         doc_path = ROOT_DIR / "docs" / "ARCHITECTURE.md"

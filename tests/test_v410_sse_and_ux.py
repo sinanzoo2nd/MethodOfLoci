@@ -311,7 +311,7 @@ class TestV410SSEAndUX(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
 
     @unittest.skipUnless((ROOT_DIR / "addons" / "dune_ai" / "bridge.py").is_file(), "personal dune_ai addon not installed")
-    def test_dune_ai_readonly_grace_routes_writes_via_http_api(self) -> None:
+    def test_dune_ai_http_only_bridge_zero_wal_access(self) -> None:
         from addons.dune_ai.bridge import DuneMemoryBridge
 
         hub_port = _free_port()
@@ -332,28 +332,30 @@ class TestV410SSEAndUX(unittest.TestCase):
                 hub_url=f"http://127.0.0.1:{hub_port}",
                 hub_token=daemon.hub_auth.get_token(),
             )
-            self.assertTrue(bridge.readonly_wal)
+            self.assertFalse(hasattr(bridge, "readonly_wal"))
             msg = bridge.remember_tool(
                 "angela",
-                title="듄 유예 모드 쓰기 테스트",
-                body="Idempotency-Key HTTP API를 거쳐 저장됩니다.",
+                title="듄 HTTP 전용 쓰기 테스트",
+                body="Idempotency-Key HTTP API만 거쳐 저장됩니다.",
                 wing="dune",
                 room="matches",
-                idempotency_key="dune-grace-01",
+                idempotency_key="dune-http-only-01",
             )
             self.assertIn("장기 기억 저장 완료", msg)
             # Replay same key returns identical drawer id
             msg2 = bridge.remember_tool(
                 "angela",
-                title="듄 유예 모드 쓰기 테스트",
-                body="Idempotency-Key HTTP API를 거쳐 저장됩니다.",
+                title="듄 HTTP 전용 쓰기 테스트",
+                body="Idempotency-Key HTTP API만 거쳐 저장됩니다.",
                 wing="dune",
                 room="matches",
-                idempotency_key="dune-grace-01",
+                idempotency_key="dune-http-only-01",
             )
             self.assertEqual(msg, msg2)
-            recalled = bridge.recall_tool("angela", query="유예 모드", wing="dune")
-            self.assertIn("듄 유예 모드 쓰기 테스트", recalled)
+            wake_txt = bridge.build_wakeup_prompt("angela", max_chars=900)
+            self.assertTrue(bool(wake_txt))
+            recalled = bridge.recall_tool("angela", query="HTTP 전용", wing="dune")
+            self.assertIn("듄 HTTP 전용 쓰기 테스트", recalled)
         finally:
             daemon.stop()
 

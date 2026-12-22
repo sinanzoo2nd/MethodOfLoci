@@ -868,7 +868,6 @@ class PersonaStudioApp:
         launcher_path: Optional[Path | str] = None,
         start_local_hub: bool = False,
         local_hub_poll_interval: float = 4.0,
-        use_daemon: Optional[bool] = None,
         check_updates: bool = False,
         update_checker: Optional[StudioUpdateChecker] = None,
     ) -> None:
@@ -918,11 +917,6 @@ class PersonaStudioApp:
         self._local_hub_state: Optional[Any] = None
         self._local_hub_error: str = ""
         self._local_hub_poll_interval: float = max(0.2, float(local_hub_poll_interval))
-        if use_daemon is not None:
-            self._use_daemon: bool = bool(use_daemon)
-        else:
-            raw_ud = str(os.environ.get("LOCI_USE_DAEMON", "1")).strip().lower()
-            self._use_daemon = raw_ud not in ("0", "false", "no", "off")
         self._daemon_proc: Optional[subprocess.Popen[Any]] = None
         self._daemon_meta: Optional[Dict[str, Any]] = None
         self._daemon_owned: bool = False
@@ -4706,36 +4700,15 @@ class PersonaStudioApp:
         return None
 
     def _start_local_hub(self) -> Optional[str]:
-        """Attaches to or launches headless `loci-daemon`, falling back to in-process hub if disabled/unavailable."""
+        """Attaches to or launches headless `loci-daemon` (v5.0.0 single-owner runtime)."""
         if self._local_hub_mgr is not None:
             return getattr(self._local_hub_state, "_hub_role", None)
-        if self._use_daemon:
-            try:
-                role = self._spawn_or_attach_daemon()
-                if role:
-                    return role
-            except Exception as exc:
-                self._local_hub_error = str(exc)
         try:
-            from loci.contracts import NullStageHostProvider
-            from sidecars.loci_stage.server import LocalHubServerManager, SidecarState
-
-            hub_state = SidecarState(
-                personas_dir=self.personas_dir,
-                db_path=self.db_path,
-                addons_dir=self.engine.addons_dir,
-                host_provider=NullStageHostProvider(),
-            )
-            mgr = LocalHubServerManager(
-                hub_state,
-                primary_port=0,
-                poll_interval=self._local_hub_poll_interval,
-            )
-            role = mgr.start()
-            self._local_hub_state = hub_state
-            self._local_hub_mgr = mgr
-            self._local_hub_error = ""
-            return role
+            role = self._spawn_or_attach_daemon()
+            if role:
+                return role
+            self._local_hub_error = "loci_daemon_unavailable"
+            return None
         except Exception as exc:
             self._local_hub_error = str(exc)
             return None
@@ -4846,7 +4819,7 @@ class PersonaStudioApp:
             )
             items.append(TrayMenuItem(separator=True))
 
-        if self._use_daemon and self._daemon_meta is not None:
+        if self._daemon_meta is not None:
             items.append(
                 TrayMenuItem(
                     label="트레이 종료 · 데몬 유지",
@@ -5914,12 +5887,6 @@ def parse_studio_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespac
         help="Disable automatic persistent 127.0.0.1:8765 Local HTTP Hub hosting.",
     )
     parser.add_argument(
-        "--no-daemon",
-        dest="no_daemon",
-        action="store_true",
-        help="Rollback flag: run legacy in-process LocalHubServerManager instead of headless loci-daemon.",
-    )
-    parser.add_argument(
         "--no-update-check",
         dest="no_update_check",
         action="store_true",
@@ -5957,7 +5924,6 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             enable_tray=IS_WINDOWS and not args.no_tray,
             start_in_tray=bool(args.tray),
             start_local_hub=not bool(args.no_local_hub),
-            use_daemon=False if bool(args.no_daemon) else None,
             check_updates=not bool(args.no_update_check),
         )
         root.mainloop()

@@ -1574,7 +1574,7 @@
 
   function getHostSlot(sourceObj) {
     if (!sourceObj || typeof sourceObj !== "object") return null;
-    return sourceObj.host_slot || sourceObj.antigravity_slot || null;
+    return sourceObj.host_slot || null;
   }
 
   function renderSwitcher(personas, slotInfo = null) {

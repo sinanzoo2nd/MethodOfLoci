@@ -844,8 +844,6 @@ class SidecarState:
                 "default_model": str(rcfg.get("default_model") or "pro"),
                 "default_project_id": str(rcfg.get("default_project_id") or ""),
                 "host_slot": slot_status,
-                # Legacy alias mirrored throughout v4.x; scheduled for removal in v5.0.0
-                "antigravity_slot": slot_status,
                 "config_sources": {
                     "port_source": self.port_source,
                     "token_source": self.token_source,
@@ -886,8 +884,6 @@ class SidecarState:
             res = self.engine.switch_persona(persona_id)
             slot_st = self.host_provider.inspect_slot_status()
             res["host_slot"] = slot_st
-            # Legacy alias mirrored throughout v4.x; scheduled for removal in v5.0.0
-            res["antigravity_slot"] = slot_st
         self.publish_snapshot_event("persona_switch")
         return res
 

@@ -20,7 +20,7 @@ from addons.antigravity import AntigravityAddon, SIDECAR_FOLDER_NAME
 from loci import PersonaStore, PersonaSyncEngine, PersonaVisualStore
 from sidecars.loci_stage.assets_resolver import PersonaVisualResolver
 from sidecars.loci_stage.server import SidecarState, create_server, inject_sidecar_query
-from sidecars.loci_stage.telemetry import (
+from addons.antigravity.telemetry import (
     FailClosedQuotaClient,
     IncrementalTranscriptScanner,
     parse_user_status_quota,
@@ -617,7 +617,7 @@ class TestPersonaStageSidecar(unittest.TestCase):
         from adapters import cli
         from loci.remote import RemoteGatewayStore, SESSION_COOKIE_NAME
         from sidecars.loci_stage.server import RemoteGatewayManager
-        from sidecars.loci_stage.telemetry import ConversationServiceClient
+        from addons.antigravity.telemetry import ConversationServiceClient
 
         # 1. Core store + CLI `remote` lifecycle
         rstore = RemoteGatewayStore(self.db_path.parent / "remote_gateway.json")
@@ -936,17 +936,17 @@ class TestPersonaStageSidecar(unittest.TestCase):
             quota_client=FailClosedQuotaClient(ls_address="", csrf_token=""),
         )
         snap_before = state.build_snapshot()
-        slot_before = snap_before["runtime"]["antigravity_slot"]
+        slot_before = snap_before["runtime"]["host_slot"]
         self.assertTrue(slot_before["configured"])
         self.assertFalse(slot_before["synced"])
 
         sw = state.switch_persona("cattleya")
         self.assertTrue(sw["ok"])
-        self.assertTrue(sw["antigravity_slot"]["synced"])
-        self.assertEqual(sw["antigravity_slot"]["detected_persona"], "cattleya")
+        self.assertTrue(sw["host_slot"]["synced"])
+        self.assertEqual(sw["host_slot"]["detected_persona"], "cattleya")
 
         snap_after = state.build_snapshot()
-        slot_after = snap_after["runtime"]["antigravity_slot"]
+        slot_after = snap_after["runtime"]["host_slot"]
         self.assertTrue(slot_after["synced"])
         self.assertEqual(slot_after["active_persona"], "cattleya")
         self.assertEqual(slot_after["detected_persona"], "cattleya")
@@ -1246,7 +1246,7 @@ class TestPersonaStageSidecar(unittest.TestCase):
             srv.server_close()
 
     def test_agy_usage_quota_parsing_and_ls_merge(self) -> None:
-        from sidecars.loci_stage.telemetry import parse_agy_usage_output, _merge_quota_with_agy_usage
+        from addons.antigravity.telemetry import parse_agy_usage_output, _merge_quota_with_agy_usage
 
         raw_usage = (
             "Gemini Models\tWeekly Limit Remaining\t82%\t2026-12-18T13:27:58Z\n"

@@ -40,13 +40,11 @@
 - Layer 2 기능 모듈과 adapters 및 workflows 역시 특정 외부 앱의 CLI나 RPC 프로토콜에 직접 결합하지 않고 loci/contracts.py에 정의된 Protocol 인터페이스를 통해 주입받아 동작합니다.
 - 외부 앱 전용 바이너리 탐색, 플래그 조립, 호스트 환경 변수 파싱, 전용 텔레메트리는 반드시 해당 앱의 addons 디렉터리 내부에만 위치합니다.
 - 예외적으로 기존 호환성을 유지하기 위한 레거시 재노출 심볼은 얇은 어댑터 파사드로만 남기며 핵심 로직의 소유권은 애드온에 둡니다.
-- 공식 WAL 인프로세스 예외(일몰 진행 중): 개인용 addons/dune_ai 브리지의 palace.db 및 personas 디렉터리 직접 접근 예외는 마일스톤 게이트에 따라 단계적으로 종료합니다. v4.9.0에서 Idempotency-Key HTTP API를 도입하고, v4.10.0에서 직접 WAL 쓰기를 Read-Only 유예 모드로 강등(쓰기는 HTTP API 전용)하며, v5.0.0에서 직접 접근 예외를 일괄 제거합니다.
+- 공식 WAL 인프로세스 예외(v5.0.0 종료 완료): 과거 개인용 addons/dune_ai 브리지의 직접 SQLite WAL 접근 예외는 v4.9.0 Idempotency-Key HTTP API 도입과 v4.10.0 Read-Only 유예를 거쳐 v5.0.0에서 일괄 종료되었습니다. 모든 외부 앱 연동은 로컬 HTTP Hub API(`/api/v1/*`)로만 통신합니다.
 
-### v4.x Compatibility and v5.0.0 Sunset Policy
+### v5.0.0 Sunset Completion
 
-- 비파괴 이중 지원: v4.x 기간 동안 스냅샷 키 host_slot과 antigravity_slot, 세션 저장 키 session_ids와 agy_conv_ids, 모델 캐시 마이그레이션은 신·구 양방향 호환을 유지합니다.
-- 레거시 파사드 유예: 폐지된 addons/risuai/card_exporter.py와 호환 심볼 sidecars/loci_stage/telemetry.py는 v4.x에서 DeprecationWarning 스텁으로 유지하고 파괴적 제거는 v5.0.0에서 일괄 수행합니다.
-- 데몬 전환 유예(v4.8 + 2 규칙): 레거시 8765/8766 별칭과 Studio `--no-daemon` 롤백 플래그는 v4.10.0을 마지막 유예 마이너로 유지한 뒤 v5.0.0에서 일괄 제거합니다.
+- 일괄 제거 완료: `antigravity_slot` 별칭(`host_slot` 단독), `agy_conv_ids` 세션 별칭(`session_ids` 단독), `addons/risuai/card_exporter.py`, `sidecars/loci_stage/telemetry.py`, Persona Studio `--no-daemon` 및 `LOCI_USE_DAEMON` 롤백 플래그와 인프로세스 허브 폴백, `addons/dune_ai` WAL 직접 접근 예외가 모두 제거되었습니다.
 - 환경변수 충돌 우선순위: Stage 서버 설정은 명시적 CLI 인자, 호스트 런타임 주입 변수, 중립 환경변수 LOCI_STAGE 계열, 코드 기본값 순서의 B안 절충형으로 해석합니다. 호스트 주입 변수와 중립 변수가 서로 다른 값으로 동시 감지되면 호스트 세션을 일관 적용하고 토큰을 마스킹한 경고 로그를 남깁니다.
 - 기억 출처 source_app 판별 계약: Layer 1 저장소의 미지정 기본값은 unknown으로 중립화하며 기존 palace.db에 이미 기록된 과거 행은 소급 수정하지 않습니다. MCP 서버는 CLI 플래그, LOCI_SOURCE_APP 환경변수, 정규화 및 제네릭 SDK 필터를 거친 initialize clientInfo.name, unknown 순으로 세션 단위에 바인딩합니다.
 
@@ -212,5 +210,5 @@ v1 첫 스키마부터 채팅 수정, 리롤, 스와이프, 복제, 분기, 그�
 - v4.7.7 (P0, 완료): Default-Deny `SCOPE_ROUTE_RULES`, `hub` 모드 Stage 라우트 403 차단, 공백 `auth_token` fail-closed, `hub:admin` 3중 잠금, `trusted_proxies` 기반 레이트 리미터 격리.
 - v4.8.0 ~ v4.8.1 (P1, 완료): 헤드리스 `loci-daemon` 단일 소유 전환, 이중 물리 리스너(`8765`/`8766`), `persona:model` 부분 갱신 API, Studio 감독자 및 이중 종료 UX, 사이드카 선기동 자동 양보 및 `boot_token` 검증 보강.
 - v4.9.0 (P2, 완료): 무상태 아웃바운드 Thin Host Bridge(`epoch` 펜싱, 백오프 재연결, 만료 시 `NullStageHostProvider` 강등), `Idempotency-Key` HTTP API(64자 SHA-256 해시, `409 Conflict`, TTL 24시간), 원격 노출 보안 기준선 및 `dune_ai` WAL 단계적 종료 명문화.
-- v4.10.0 (P3, 현재): 표준 라이브러리 SSE 이벤트 버스(`GET /api/events`, 기본 keepalive 20초, 세마포어 상한·503 폴링 강등, `Last-Event-ID`, `BroadcastChannel`), UX 6상태 구분, `addons/dune_ai` 직접 WAL 쓰기의 Read-Only 유예 강등(쓰기는 `Idempotency-Key` HTTP API 전용), 레거시 `8765`/`8766` 별칭 및 `--no-daemon` 최종 유예 마이너(`v4.8 + 2`).
-- v5.0.0 (P4, 예정): `addons/dune_ai` WAL 직접 접근 예외, 레거시 직접 파일 IPC, 레거시 `8765`/`8766` 별칭, `--no-daemon` 롤백 플래그 및 v4.x Deprecated 스텁(`antigravity_slot`, `agy_conv_ids`, `addons/risuai/card_exporter.py`, `sidecars/loci_stage/telemetry.py`) 일괄 제거.
+- v4.10.0 (P3, 완료): 표준 라이브러리 SSE 이벤트 버스(`GET /api/events`, 기본 keepalive 20초, 세마포어 상한·503 폴링 강등, `Last-Event-ID`, `BroadcastChannel`), UX 6상태 구분, `addons/dune_ai` 직접 WAL 쓰기의 Read-Only 유예 강등(쓰기는 `Idempotency-Key` HTTP API 전용), 레거시 `8765`/`8766` 별칭 및 `--no-daemon` 최종 유예 마이너(`v4.8 + 2`).
+- v5.0.0 (P4, 현재): `addons/dune_ai` WAL 직접 접근 예외(완전 HTTP API 전환), Studio `--no-daemon`/`LOCI_USE_DAEMON` 롤백 플래그 및 인프로세스 허브 폴백, v4.x Deprecated 스텁(`antigravity_slot`, `agy_conv_ids`, `addons/risuai/card_exporter.py`, `sidecars/loci_stage/telemetry.py`) 일괄 제거 완료.
