@@ -348,7 +348,11 @@ class LociDaemon:
             while not self.shutdown_event.wait(0.25):
                 # Refresh runtime metadata when remote listener hot-binds/rebinds.
                 cur_meta = self._build_runtime_meta()
-                if cur_meta["remote_port"] != meta["remote_port"] or cur_meta["hub_port"] != meta["hub_port"]:
+                if (
+                    cur_meta["remote_port"] != meta["remote_port"]
+                    or cur_meta["hub_port"] != meta["hub_port"]
+                    or cur_meta["hub_role"] != meta["hub_role"]
+                ):
                     meta = cur_meta
                     write_daemon_meta(self.pid_path, meta)
         finally:

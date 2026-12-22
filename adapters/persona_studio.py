@@ -4687,7 +4687,8 @@ class PersonaStudioApp:
 
         proc = subprocess.Popen(cmd, **popen_kwargs)
         self._daemon_proc = proc
-        deadline = time.monotonic() + 5.0
+        # Allow up to 8s so an already-running sidecar (4s watch loop) yields 8765/8766 cleanly.
+        deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 break

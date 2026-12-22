@@ -1780,6 +1780,47 @@ def create_server(
     return srv, st
 
 
+def _is_external_daemon_lock_held(lock_path: Path) -> bool:
+    """Returns True when a separate `loci-daemon` process actively holds `loci_daemon.lock`."""
+    if not lock_path.is_file():
+        return False
+    try:
+        fp = open(lock_path, "r+b")
+    except OSError:
+        return False
+    try:
+        fp.seek(0)
+        if os.name == "nt":
+            import msvcrt
+
+            try:
+                msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return True
+            try:
+                fp.seek(0)
+                msvcrt.locking(fp.fileno(), msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            return False
+        import fcntl
+
+        try:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        try:
+            fcntl.flock(fp.fileno(), fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+    finally:
+        try:
+            fp.close()
+        except Exception:
+            pass
+
+
 class LocalHubServerManager:
     """Keeps the fixed `127.0.0.1:8765` Local HTTP Hub alive with automatic conflict-free failover.
 
@@ -1795,10 +1836,13 @@ class LocalHubServerManager:
         *,
         primary_port: int = 0,
         poll_interval: float = 4.0,
+        yield_to_daemon: bool = False,
     ) -> None:
         self.state = state
         self.primary_port = int(primary_port or 0)
         self.poll_interval = max(0.2, float(poll_interval))
+        self.yield_to_daemon = bool(yield_to_daemon)
+        self._daemon_lock_path = self.state.db_path.parent / "loci_daemon.lock"
         self._lock = threading.Lock()
         self._stop_evt = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -1849,6 +1893,15 @@ class LocalHubServerManager:
                 self.state._hub_bound_port = 0
                 self.state._hub_last_error = ""
                 return "disabled"
+
+            if self.yield_to_daemon and not getattr(self.state, "_daemon_mode", False):
+                if _is_external_daemon_lock_held(self._daemon_lock_path):
+                    self._stop_listener_unlocked()
+                    self.state._hub_bound_host = want_host
+                    self.state._hub_bound_port = want_port
+                    self.state._hub_role = "standby"
+                    self.state._hub_last_error = "yielded_to_loci_daemon"
+                    return "standby"
 
             if self.primary_port > 0 and want_port == self.primary_port:
                 self._stop_listener_unlocked()
@@ -1935,12 +1988,15 @@ class RemoteGatewayManager:
         bind_host_override: Optional[str] = None,
         port_override: Optional[int] = None,
         enabled_override: Optional[bool] = None,
+        yield_to_daemon: bool = False,
     ) -> None:
         self.state = state
         self.poll_interval = max(0.2, float(poll_interval))
         self.bind_host_override = str(bind_host_override).strip() if bind_host_override else None
         self.port_override = int(port_override) if port_override is not None else None
         self.enabled_override = enabled_override
+        self.yield_to_daemon = bool(yield_to_daemon)
+        self._daemon_lock_path = self.state.db_path.parent / "loci_daemon.lock"
         self._stop_evt = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._server: Optional[ThreadingHTTPServer] = None
@@ -1974,6 +2030,14 @@ class RemoteGatewayManager:
         want_enabled = (bool(self.enabled_override) and bool(cfg.get("token"))) if self.enabled_override is not None else cfg_enabled
         want_host = self.bind_host_override or str(cfg.get("host") or "127.0.0.1").strip() or "127.0.0.1"
         want_port = self.port_override if self.port_override is not None else int(cfg.get("port", 8766))
+        if self.yield_to_daemon and not getattr(self.state, "_daemon_mode", False):
+            if _is_external_daemon_lock_held(self._daemon_lock_path):
+                self._stop_listener()
+                self.state._remote_role = "standby"
+                self.state._remote_bound_host = want_host
+                self.state._remote_bound_port = want_port
+                self.state._remote_last_error = "yielded_to_loci_daemon"
+                return
         desired = (want_enabled, want_host if want_enabled else "", want_port if want_enabled else 0)
         if desired == self._active_key and (not want_enabled or self._server is not None):
             return
@@ -2078,9 +2142,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     listen_port = state.resolved_port
     server, _ = create_server(host=args.host, port=listen_port, state=state, gateway_mode="sidecar")
     bound_port = int(server.server_address[1])
-    hub_mgr = LocalHubServerManager(state, primary_port=bound_port)
+    hub_mgr = LocalHubServerManager(state, primary_port=bound_port, yield_to_daemon=True)
     hub_mgr.start()
-    remote_mgr = RemoteGatewayManager(state)
+    remote_mgr = RemoteGatewayManager(state, yield_to_daemon=True)
     remote_mgr.start()
 
     def _shutdown(*_args: Any) -> None:

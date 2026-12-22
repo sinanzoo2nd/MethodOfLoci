@@ -185,7 +185,7 @@ def probe_running_daemon(
         return None
     if admin_token:
         live_boot = str(data.get("boot_token") or "").strip()
-        if live_boot and live_boot != expected_boot:
+        if not live_boot or live_boot != expected_boot:
             return None
     else:
         if str(data.get("mode") or "") != "hub":

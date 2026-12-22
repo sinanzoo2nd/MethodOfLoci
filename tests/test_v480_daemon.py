@@ -38,7 +38,7 @@ from loci import (
     RemoteGatewayStore,
     SyncLedgerService,
 )
-from sidecars.loci_stage.server import RemoteGatewayManager, SidecarState
+from sidecars.loci_stage.server import LocalHubServerManager, RemoteGatewayManager, SidecarState
 
 
 def _free_port() -> int:
@@ -335,6 +335,21 @@ class TestV480HeadlessDaemon(unittest.TestCase):
             self.assertNotEqual(rot_evts[0].payload["token"], old_tok)
             presenter.close()
 
+            # Empty boot_token from a non-daemon sidecar MUST NOT pass probe_running_daemon
+            fake_meta = self.data_dir / "fake_pid.json"
+            fake_meta.write_text(
+                json.dumps(
+                    {
+                        "pid": 99999,
+                        "boot_token": "expected-boot-123",
+                        "hub_host": "127.0.0.1",
+                        "hub_port": hub_port,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertIsNone(probe_running_daemon(fake_meta, admin_token=admin_tok))
+
             # Graceful shutdown via HTTP triggers WAL truncate & PID cleanup
             st_stop, d_stop = _http_call(
                 hub_port,
@@ -353,6 +368,78 @@ class TestV480HeadlessDaemon(unittest.TestCase):
             self.assertTrue(run_wal_truncate_checkpoint(self.db_path))
         finally:
             daemon.stop()
+
+    def test_sidecar_first_startup_yields_ports_to_late_loci_daemon(self) -> None:
+        hub_port = _free_port()
+        rem_port = _free_port()
+        hstore = LocalHubConfigStore(self.data_dir / "local_hub.json")
+        hcfg = hstore.load()
+        hcfg["port"] = hub_port
+        (self.data_dir / "local_hub.json").write_text(json.dumps(hcfg, indent=2), encoding="utf-8")
+        rstore = RemoteGatewayStore(self.data_dir / "remote_gateway.json")
+        rstore.configure(enabled=True, host="127.0.0.1", port=rem_port)
+        admin_tok = hstore.get_admin_token()
+
+        # 1. Sidecar starts FIRST and grabs both hub & remote ports
+        side_state = SidecarState(
+            personas_dir=self.personas_dir,
+            db_path=self.db_path,
+            addons_dir=self.addons_dir,
+            auth_token="sidecar-first-tok",
+            host_provider=NullStageHostProvider(),
+            hub_auth_store=hstore,
+            remote_store=rstore,
+        )
+        side_hub = LocalHubServerManager(side_state, primary_port=0, poll_interval=0.2, yield_to_daemon=True)
+        side_rem = RemoteGatewayManager(side_state, poll_interval=0.2, yield_to_daemon=True)
+        self.assertEqual(side_hub.start(), "managed")
+        side_rem.start()
+        self.assertTrue(side_rem.is_listening)
+
+        # 2. Late loci-daemon starts; sidecar MUST yield both ports automatically
+        daemon = LociDaemon(
+            data_dir=self.data_dir,
+            personas_dir=self.personas_dir,
+            addons_dir=self.addons_dir,
+            hub_port=None,
+            remote_port=None,
+            hub_poll_interval=0.2,
+            remote_poll_interval=0.2,
+        )
+        daemon.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if (
+                    not side_hub.is_listening
+                    and not side_rem.is_listening
+                    and daemon.state is not None
+                    and daemon.state._hub_role == "managed"
+                    and daemon.state._remote_role == "active"
+                ):
+                    break
+                time.sleep(0.05)
+
+            self.assertFalse(side_hub.is_listening)
+            self.assertFalse(side_rem.is_listening)
+            self.assertEqual(side_state._hub_role, "standby")
+            self.assertEqual(side_state._remote_role, "standby")
+
+            st, d_stat = _http_call(
+                hub_port,
+                "GET",
+                "/api/daemon/status",
+                headers={"Host": f"127.0.0.1:{hub_port}", "X-Loci-Admin-Token": admin_tok},
+            )
+            self.assertEqual(st, 200)
+            self.assertTrue(d_stat["daemon_mode"])
+            self.assertEqual(d_stat["boot_token"], daemon.boot_token)
+            self.assertEqual(d_stat["hub_role"], "managed")
+            self.assertEqual(d_stat["remote_role"], "active")
+        finally:
+            daemon.stop()
+            side_hub.stop()
+            side_rem.stop()
 
     def test_studio_rollback_flag_and_dual_quit_tray_menu(self) -> None:
         self.assertFalse(parse_studio_args([]).no_daemon)
