@@ -927,6 +927,32 @@ class HubRouter:
     ) -> Tuple[int, Dict[str, Any], List[Tuple[str, str]]]:
         extra_headers: List[Tuple[str, str]] = _build_hub_cors_headers("")
         try:
+            # Admin mutation route enforces dedicated `admin_token` and rejects proxy headers.
+            if pathname == "/api/v1/palace/quarantine/resolve":
+                admin_check = self.auth_store.validate_admin_request(
+                    headers=headers,
+                    require_token=True,
+                )
+                if not admin_check["ok"]:
+                    return (
+                        int(admin_check["status"]),
+                        {
+                            "ok": False,
+                            "error": admin_check["error"],
+                            "diagnostics": admin_check["diagnostics"],
+                        },
+                        extra_headers,
+                    )
+                if "id" not in body:
+                    raise ValueError("id is required")
+                res = self.resolve_quarantine_internal(
+                    int(body["id"]),
+                    action=str(body.get("action") or ""),
+                    edited_text=str(body["edited_text"]) if body.get("edited_text") is not None else None,
+                    companion_id=str(body["companion_id"]) if body.get("companion_id") else None,
+                )
+                return 200, res, extra_headers
+
             check, extra_headers = self._validate(headers, require_token=True)
             if not check["ok"]:
                 return (
@@ -1054,17 +1080,6 @@ class HubRouter:
                         msg_uid=str(body.get("msg_uid") or ""),
                         turn_index=int(tidx_raw) if tidx_raw is not None else None,
                     )
-                return 200, res, extra_headers
-
-            if pathname == "/api/v1/palace/quarantine/resolve":
-                if "id" not in body:
-                    raise ValueError("id is required")
-                res = self.resolve_quarantine_internal(
-                    int(body["id"]),
-                    action=str(body.get("action") or ""),
-                    edited_text=str(body["edited_text"]) if body.get("edited_text") is not None else None,
-                    companion_id=str(body["companion_id"]) if body.get("companion_id") else None,
-                )
                 return 200, res, extra_headers
 
             if pathname == "/api/v1/mood":

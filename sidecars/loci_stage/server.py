@@ -57,7 +57,12 @@ from loci import (
     RemoteGatewayStore,
     SESSION_COOKIE_NAME,
     StageHostProvider,
+    authorize_route,
+    constant_time_token_equals,
+    derive_rate_limit_key,
     derive_session_cookie,
+    has_proxy_headers,
+    is_trusted_proxy,
     mask_hub_token,
     max_participants_for_mode,
     resolve_addon_stage_host,
@@ -259,10 +264,19 @@ def resolve_stage_runtime_config(
 
 
 class _AuthRateLimiter:
-    """In-memory sliding-window login failure limiter (defense against brute force)."""
+    """In-memory sliding-window login failure limiter with proxy Self-DoS isolation."""
 
-    def __init__(self, *, max_failures: int = 10, window_seconds: float = 60.0) -> None:
+    def __init__(
+        self,
+        *,
+        max_failures: int = 10,
+        max_peer_failures: int = 50,
+        max_global_failures: int = 100,
+        window_seconds: float = 60.0,
+    ) -> None:
         self.max_failures = max_failures
+        self.max_peer_failures = max_peer_failures
+        self.max_global_failures = max_global_failures
         self.window_seconds = window_seconds
         self._lock = threading.Lock()
         self._hits: Dict[str, Deque[float]] = {}
@@ -274,19 +288,26 @@ class _AuthRateLimiter:
             dq.popleft()
         return dq
 
-    def check_blocked(self, client_key: str) -> float:
+    def check_blocked(self, client_key: str, *, peer_key: str = "") -> float:
         now = time.monotonic()
+        checks: List[Tuple[str, int]] = [(client_key, self.max_failures)]
+        if peer_key and peer_key != client_key:
+            checks.append((peer_key, self.max_peer_failures))
+        checks.append(("__global__", self.max_global_failures))
         with self._lock:
-            for k in (client_key, "__global__"):
+            for k, cap in checks:
                 dq = self._prune(k, now)
-                if len(dq) >= self.max_failures:
+                if len(dq) >= cap:
                     return max(1.0, self.window_seconds - (now - dq[0]))
         return 0.0
 
-    def record_failure(self, client_key: str) -> None:
+    def record_failure(self, client_key: str, *, peer_key: str = "") -> None:
         now = time.monotonic()
+        keys = [client_key, "__global__"]
+        if peer_key and peer_key != client_key:
+            keys.append(peer_key)
         with self._lock:
-            for k in (client_key, "__global__"):
+            for k in keys:
                 dq = self._prune(k, now)
                 dq.append(now)
 
@@ -536,6 +557,7 @@ class SidecarState:
         host_id: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         cli_port: Optional[int] = None,
+        allow_unauth_local: Optional[bool] = None,
     ) -> None:
         self.personas_dir = Path(personas_dir)
         self.db_path = Path(db_path)
@@ -627,6 +649,11 @@ class SidecarState:
         self.port_source: str = str(resolved_cfg["port_source"])
         self.token_source: str = str(resolved_cfg["token_source"])
         self.host_session_active: bool = bool(resolved_cfg["host_session"])
+        if allow_unauth_local is not None:
+            self.allow_unauth_local: bool = bool(allow_unauth_local)
+        else:
+            raw_allow = str(env_map.get("LOCI_STAGE_ALLOW_UNAUTH") or "").strip().lower()
+            self.allow_unauth_local = raw_allow in ("1", "true", "yes", "on")
         self.config_warnings: List[str] = list(resolved_cfg["warnings"])
         for warn_msg in self.config_warnings:
             try:
@@ -798,6 +825,7 @@ class SidecarState:
                     "role": self._hub_role,
                     "token_configured": bool(self.hub_auth.get_token()),
                     "token_masked": mask_hub_token(self.hub_auth.get_token()),
+                    "admin_token_configured": bool(self.hub_auth.get_admin_token()),
                     "quarantine_pending": self.hub_router.pending_quarantine_count(),
                 },
                 "remote_gateway": {
@@ -850,6 +878,7 @@ class SidecarState:
 
 def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
     is_remote = gateway_mode == "remote"
+    is_hub = gateway_mode == "hub"
     static_files: Dict[str, Tuple[str, str]] = {
         "/styles.css": ("styles.css", "text/css; charset=utf-8"),
         "/app.js": ("app.js", "application/javascript; charset=utf-8"),
@@ -865,37 +894,44 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
             if os.environ.get("LOCI_SIDECAR_DEBUG") == "1":
                 super().log_message(format, *args)
 
-        def _is_loopback_peer(self) -> bool:
-            peer = str((self.client_address or ("", 0))[0]).strip()
-            return peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+        def _peer_ip(self) -> str:
+            return str((self.client_address or ("127.0.0.1", 0))[0]).strip() or "127.0.0.1"
 
-        def _client_key(self) -> str:
-            peer = str((self.client_address or ("127.0.0.1", 0))[0])
-            if self._is_loopback_peer():
-                cf_ip = str(self.headers.get("CF-Connecting-IP") or "").strip()
-                if cf_ip:
-                    return cf_ip[:64]
-                xff = str(self.headers.get("X-Forwarded-For") or "").split(",", 1)[0].strip()
-                if xff:
-                    return xff[:64]
-            return peer[:64]
+        def _trusted_proxies(self) -> List[str]:
+            return list(state.remote_store.load().get("trusted_proxies") or [])
+
+        def _client_key(self, token_hint: str = "") -> Tuple[str, str]:
+            peer = self._peer_ip()
+            proxies = self._trusted_proxies()
+            if is_trusted_proxy(peer, proxies):
+                # Behind an explicitly trusted proxy, bucket by the real client IP.
+                key = derive_rate_limit_key(peer, self.headers, trusted_proxies=proxies)
+                return key, key
+            # Without trusted_proxies, ignore forwarding headers and isolate per token digest.
+            tok_key = derive_rate_limit_key(
+                peer,
+                {},
+                trusted_proxies=(),
+                token_hint=token_hint,
+            )
+            return tok_key, peer[:64]
 
         def _is_https_proxied(self) -> bool:
-            if not self._is_loopback_peer():
+            if not is_trusted_proxy(self._peer_ip(), self._trusted_proxies()):
                 return False
             proto = str(self.headers.get("X-Forwarded-Proto") or "").strip().lower()
             cf_visitor = str(self.headers.get("CF-Visitor") or "").lower()
             return proto == "https" or '"scheme":"https"' in cf_visitor
 
         def _send_cors_headers(self) -> None:
-            if is_remote:
-                # Strict same-origin on remote gateway (no wildcard CORS)
+            if is_remote or is_hub:
+                # Strict same-origin on remote and hub listeners (no wildcard CORS)
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("X-Frame-Options", "DENY")
                 return
             self.send_header("Access-Control-Allow-Origin", "*")
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Sidecar-Token, X-Sidecar-Background-Poll, X-Requested-With")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Sidecar-Token, X-Loci-Admin-Token, X-Sidecar-Background-Poll, X-Requested-With")
 
         def _send_bytes(
             self,
@@ -987,13 +1023,44 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                     if xr != "loci-stage":
                         return False, 403, "csrf_header_required"
                 return True, 200, ""
+            if is_hub:
+                admin_chk = state.hub_auth.validate_admin_request(
+                    headers=self.headers,
+                    require_token=True,
+                )
+                return bool(admin_chk["ok"]), int(admin_chk["status"]), str(admin_chk["error"])
             if not state.auth_token:
-                return True, 200, ""
+                if state.allow_unauth_local:
+                    return True, 200, ""
+                return False, 401, "auth_token_not_configured"
             hdr = str(self.headers.get("X-Sidecar-Token") or "").strip()
             qtok = str(query.get("token") or "").strip()
-            if hmac.compare_digest(hdr, state.auth_token) or hmac.compare_digest(qtok, state.auth_token):
+            if constant_time_token_equals(hdr, state.auth_token) or constant_time_token_equals(qtok, state.auth_token):
                 return True, 200, ""
             return False, 401, "unauthorized"
+
+        def _validate_admin_gate(self, query: Dict[str, str], *, allow_remote_read: bool = False) -> Tuple[bool, int, str]:
+            if is_remote:
+                if not allow_remote_read:
+                    return False, 403, "local_hub_only"
+                return self._validate_post_token(query)
+            if is_hub:
+                admin_chk = state.hub_auth.validate_admin_request(
+                    headers=self.headers,
+                    require_token=True,
+                )
+                return bool(admin_chk["ok"]), int(admin_chk["status"]), str(admin_chk["error"])
+            # Sidecar mode: still unconditionally reject proxied requests on hub:admin routes
+            if has_proxy_headers(self.headers):
+                return False, 403, "proxy_header_rejected"
+            admin_hdr = str(self.headers.get("X-Loci-Admin-Token") or "").strip()
+            if admin_hdr:
+                admin_chk = state.hub_auth.validate_admin_request(
+                    headers=self.headers,
+                    require_token=True,
+                )
+                return bool(admin_chk["ok"]), int(admin_chk["status"]), str(admin_chk["error"])
+            return self._validate_post_token(query)
 
         def _read_json_body(self) -> Dict[str, Any]:
             raw_len = self.headers.get("Content-Length")
@@ -1040,6 +1107,9 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                 status, data, hdrs = state.hub_router.handle_options(pathname, self.headers)
                 self._send_hub_response(status, data, hdrs)
                 return
+            if is_hub:
+                self._send_json({"ok": False, "error": "hub_route_not_allowed"}, status=403)
+                return
             if is_remote:
                 self._send_bytes(b"", content_type="text/plain; charset=utf-8", status=HTTPStatus.METHOD_NOT_ALLOWED)
                 return
@@ -1049,6 +1119,13 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
             parsed = urllib.parse.urlsplit(self.path)
             pathname = parsed.path or "/"
             query = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items() if v}
+
+            if is_hub:
+                # Default-Deny allowlist: hub listener blocks all non-hub Stage UI/API routes.
+                hub_pol = authorize_route("hub", "GET", pathname, granted_scopes=("palace:read", "palace:write", "hub:admin"))
+                if not hub_pol["ok"]:
+                    self._send_json({"ok": False, "error": hub_pol["error"]}, status=int(hub_pol["status"]))
+                    return
 
             if pathname.startswith("/api/v1/"):
                 if is_remote:
@@ -1163,19 +1240,10 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                 return
 
             if pathname == "/api/hub/status":
-                auth_ok, auth_status, auth_err = self._validate_post_token(query)
+                auth_ok, auth_status, auth_err = self._validate_admin_gate(query, allow_remote_read=True)
                 if not auth_ok:
                     self._send_json({"error": auth_err, "remote": is_remote}, status=auth_status)
                     return
-                if gateway_mode == "hub":
-                    hc = state.hub_auth.validate_request(
-                        host_header=str(self.headers.get("Host") or ""),
-                        origin_header=str(self.headers.get("Origin") or ""),
-                        require_token=False,
-                    )
-                    if not hc["ok"]:
-                        self._send_json({"error": hc["error"]}, status=int(hc["status"]))
-                        return
                 tok = state.hub_auth.get_token()
                 host_str = state._hub_bound_host or state._local_bound_host or DEFAULT_LOCAL_HUB_HOST
                 port_num = state._hub_bound_port or state._local_bound_port or int(self.server.server_address[1])
@@ -1191,6 +1259,7 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                     "health_url": f"{base_url}/api/v1/health",
                     "hub_role": state._hub_role,
                     "token_masked": mask_hub_token(tok),
+                    "admin_token_configured": bool(state.hub_auth.get_admin_token()),
                     "remote": is_remote,
                     "adguard_hint": ADGUARD_WFP_HINT,
                     "quarantine_pending": len(q_items),
@@ -1320,6 +1389,12 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
             pathname = parsed.path or "/"
             query = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query, keep_blank_values=True).items() if v}
 
+            if is_hub:
+                hub_pol = authorize_route("hub", "POST", pathname, granted_scopes=("palace:read", "palace:write", "hub:admin"))
+                if not hub_pol["ok"]:
+                    self._send_json({"ok": False, "error": hub_pol["error"]}, status=int(hub_pol["status"]))
+                    return
+
             try:
                 body = self._read_json_body()
             except OverflowError:
@@ -1348,8 +1423,9 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                 if not is_remote:
                     self._send_json({"ok": True, "remote": False})
                     return
-                ckey = self._client_key()
-                retry_after = state.rate_limiter.check_blocked(ckey)
+                cand = str(body.get("token") or "").strip()
+                ckey, pkey = self._client_key(token_hint=cand)
+                retry_after = state.rate_limiter.check_blocked(ckey, peer_key=pkey)
                 if retry_after > 0:
                     self._send_json(
                         {"error": "rate_limited", "retry_after": int(round(retry_after))},
@@ -1357,9 +1433,8 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                         extra_headers=[("Retry-After", str(int(round(retry_after))))],
                     )
                     return
-                cand = str(body.get("token") or "").strip()
                 if not state.remote_store.verify_token(cand):
-                    state.rate_limiter.record_failure(ckey)
+                    state.rate_limiter.record_failure(ckey, peer_key=pkey)
                     self._send_json({"error": "invalid_token"}, status=401)
                     return
                 state.rate_limiter.clear_client(ckey)
@@ -1383,10 +1458,11 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                 )
                 return
 
-            auth_ok, auth_status, auth_err = self._validate_post_token(query)
-            if not auth_ok:
-                self._send_json({"error": auth_err, "remote": is_remote}, status=auth_status)
-                return
+            if pathname not in ("/api/hub/token/rotate", "/api/hub/quarantine/resolve"):
+                auth_ok, auth_status, auth_err = self._validate_post_token(query)
+                if not auth_ok:
+                    self._send_json({"error": auth_err, "remote": is_remote}, status=auth_status)
+                    return
 
             if pathname == "/api/switch":
                 pid = str(body.get("persona_id") or "").strip()
@@ -1492,18 +1568,10 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                 return
 
             if pathname == "/api/hub/token/rotate":
-                if is_remote:
-                    self._send_json({"error": "local_hub_only"}, status=403)
+                auth_ok, auth_status, auth_err = self._validate_admin_gate(query, allow_remote_read=False)
+                if not auth_ok:
+                    self._send_json({"error": auth_err}, status=auth_status)
                     return
-                if gateway_mode == "hub":
-                    hc = state.hub_auth.validate_request(
-                        host_header=str(self.headers.get("Host") or ""),
-                        origin_header=str(self.headers.get("Origin") or ""),
-                        require_token=False,
-                    )
-                    if not hc["ok"]:
-                        self._send_json({"error": hc["error"]}, status=int(hc["status"]))
-                        return
                 try:
                     res = state.hub_auth.rotate_token()
                     self._send_json(res, status=200)
@@ -1512,6 +1580,10 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                 return
 
             if pathname == "/api/hub/quarantine/resolve":
+                auth_ok, auth_status, auth_err = self._validate_admin_gate(query, allow_remote_read=False)
+                if not auth_ok:
+                    self._send_json({"error": auth_err}, status=auth_status)
+                    return
                 try:
                     if "id" not in body:
                         raise ValueError("id is required")
@@ -1887,6 +1959,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--personas-dir", default=str(DEFAULT_PERSONAS_DIR))
     parser.add_argument("--db", default=str(DEFAULT_DB_PATH))
     parser.add_argument("--addons-dir", default=str(DEFAULT_ADDONS_DIR))
+    parser.add_argument(
+        "--allow-unauth-local",
+        action="store_true",
+        default=False,
+        help="Explicit opt-in to allow mutating sidecar POSTs without auth_token (dev only; fail-closed by default).",
+    )
     args = parser.parse_args(list(argv) if argv is not None else sys.argv[1:])
 
     state = SidecarState(
@@ -1896,6 +1974,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         auth_token=args.ui_token,
         host_id=args.host_provider,
         cli_port=args.port,
+        allow_unauth_local=True if args.allow_unauth_local else None,
     )
     listen_port = state.resolved_port
     server, _ = create_server(host=args.host, port=listen_port, state=state, gateway_mode="sidecar")

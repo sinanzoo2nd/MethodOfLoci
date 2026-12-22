@@ -22,8 +22,9 @@ import ipaddress
 import json
 import secrets
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from .hub_auth import constant_time_token_equals
 from .registry import _atomic_write_json
 from .storage import DEFAULT_DB_PATH
 
@@ -87,6 +88,99 @@ def _normalize_host(
     return str(ip)
 
 
+def normalize_trusted_proxies(raw: Any, *, strict: bool = False) -> List[str]:
+    """Validates and normalizes IP/CIDR entries permitted to supply forwarding headers."""
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        items = [x.strip() for x in raw.split(",") if x.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        items = [str(x or "").strip() for x in raw if str(x or "").strip()]
+    else:
+        if strict:
+            raise ValueError("trusted_proxies must be a list of IP addresses or CIDR ranges.")
+        return []
+    out: List[str] = []
+    seen = set()
+    for item in items:
+        try:
+            net = ipaddress.ip_network(item, strict=False)
+        except ValueError as exc:
+            if strict:
+                raise ValueError(f"Invalid trusted_proxies entry '{item}'. Use an IP or CIDR range.") from exc
+            continue
+        canon = str(net)
+        if canon not in seen:
+            seen.add(canon)
+            out.append(canon)
+    return out
+
+
+def is_trusted_proxy(peer_ip: str, trusted_proxies: Sequence[str]) -> bool:
+    """Returns True only when `peer_ip` matches an explicitly configured trusted proxy CIDR."""
+    raw_peer = str(peer_ip or "").strip()
+    if not raw_peer or not trusted_proxies:
+        return False
+    try:
+        ip = ipaddress.ip_address(raw_peer)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+    except ValueError:
+        return False
+    for entry in trusted_proxies:
+        try:
+            net = ipaddress.ip_network(str(entry).strip(), strict=False)
+        except ValueError:
+            continue
+        if ip in net:
+            return True
+    return False
+
+
+def resolve_client_ip(
+    peer_ip: str,
+    headers: Mapping[str, str],
+    trusted_proxies: Sequence[str],
+) -> str:
+    """Extracts client IP from forwarding headers ONLY when `peer_ip` is in `trusted_proxies`."""
+    raw_peer = str(peer_ip or "127.0.0.1").strip() or "127.0.0.1"
+    if not is_trusted_proxy(raw_peer, trusted_proxies):
+        return raw_peer[:64]
+
+    def _hget(name: str) -> str:
+        low = name.lower()
+        for k, v in headers.items():
+            if str(k).lower() == low:
+                return str(v or "").strip()
+        return ""
+
+    cf_ip = _hget("CF-Connecting-IP")
+    if cf_ip:
+        return cf_ip[:64]
+    xff = _hget("X-Forwarded-For")
+    if xff:
+        first = xff.split(",", 1)[0].strip()
+        if first:
+            return first[:64]
+    return raw_peer[:64]
+
+
+def derive_rate_limit_key(
+    peer_ip: str,
+    headers: Mapping[str, str],
+    *,
+    trusted_proxies: Sequence[str],
+    token_hint: str = "",
+) -> str:
+    """Builds a rate-limit bucket key scoped by resolved client IP and optional token digest."""
+    client_ip = resolve_client_ip(peer_ip, headers, trusted_proxies)
+    hint = str(token_hint or "").strip()
+    if hint:
+        tok_id = hashlib.sha256(hint.encode("utf-8")).hexdigest()[:12]
+        return f"{client_ip}|tok:{tok_id}"
+    return client_ip
+
+
 def _normalize_port(raw: Any, fallback: int = DEFAULT_REMOTE_PORT) -> int:
     try:
         port = int(raw)
@@ -137,6 +231,7 @@ class RemoteGatewayStore:
             "default_model": model,
             "default_project_id": str(raw.get("default_project_id") or "").strip(),
             "project_aliases": aliases,
+            "trusted_proxies": normalize_trusted_proxies(raw.get("trusted_proxies"), strict=False),
         }
 
     def set_project_alias(self, project_id: str, alias: str) -> Dict[str, Any]:
@@ -165,6 +260,7 @@ class RemoteGatewayStore:
         default_project_id: Optional[str] = None,
         rotate_token: bool = False,
         token: Optional[str] = None,
+        trusted_proxies: Optional[Sequence[str]] = None,
     ) -> Dict[str, Any]:
         cfg = self.load()
         if enabled is not None:
@@ -183,6 +279,8 @@ class RemoteGatewayStore:
             cfg["default_model"] = cleaned_model or "pro"
         if default_project_id is not None:
             cfg["default_project_id"] = str(default_project_id).strip()
+        if trusted_proxies is not None:
+            cfg["trusted_proxies"] = normalize_trusted_proxies(trusted_proxies, strict=True)
         if token is not None:
             cleaned_tok = str(token).strip()
             if len(cleaned_tok) < 16:
@@ -197,18 +295,14 @@ class RemoteGatewayStore:
 
     def verify_token(self, candidate: str) -> bool:
         expected = self.load().get("token") or ""
-        cand = str(candidate or "").strip()
-        if not expected or not cand:
-            return False
-        return hmac.compare_digest(expected, cand)
+        return constant_time_token_equals(candidate, expected)
 
     def verify_session_cookie(self, cookie_value: str) -> bool:
         expected_tok = self.load().get("token") or ""
-        cand = str(cookie_value or "").strip()
-        if not expected_tok or not cand:
+        if not expected_tok:
             return False
         expected_cookie = derive_session_cookie(expected_tok)
-        return hmac.compare_digest(expected_cookie, cand)
+        return constant_time_token_equals(cookie_value, expected_cookie)
 
     def public_summary(self, *, include_token: bool = False) -> Dict[str, Any]:
         cfg = self.load()
@@ -230,6 +324,7 @@ class RemoteGatewayStore:
             "default_model": cfg["default_model"],
             "default_project_id": cfg["default_project_id"],
             "project_aliases": dict(cfg.get("project_aliases") or {}),
+            "trusted_proxies": list(cfg.get("trusted_proxies") or []),
             "config_path": str(self.config_path),
         }
         if include_token:
