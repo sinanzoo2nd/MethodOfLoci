@@ -272,6 +272,17 @@ class TestV410SSEAndUX(unittest.TestCase):
         try:
             sock, init = _open_raw_sse(rem_port, headers={"Authorization": f"Bearer {rem_tok}"})
             self.assertIn(b"200 OK", init)
+            # Client disconnect MUST release semaphore slot promptly even with 20s keepalive
+            sock.close()
+            sock = None
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and daemon.state is not None and daemon.state.sse_bus.status()["active_clients"] > 0:
+                time.sleep(0.05)
+            assert daemon.state is not None
+            self.assertEqual(daemon.state.sse_bus.status()["active_clients"], 0)
+
+            sock, init2 = _open_raw_sse(rem_port, headers={"Authorization": f"Bearer {rem_tok}"})
+            self.assertIn(b"200 OK", init2)
             t0 = time.monotonic()
             daemon.stop()
             self.assertLess(time.monotonic() - t0, 4.0)

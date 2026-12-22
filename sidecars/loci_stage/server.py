@@ -18,6 +18,7 @@ import hmac
 import json
 import os
 import re
+import select
 import signal
 import socket
 import sys
@@ -148,6 +149,22 @@ PWA_MANIFEST_JSON: Dict[str, Any] = {
         }
     ],
 }
+
+
+def _is_socket_disconnected(sock: Any) -> bool:
+    """Non-blocking check detecting client FIN/RST half-close on idle SSE sockets."""
+    try:
+        readable, _, errored = select.select([sock], [], [sock], 0.0)
+        if errored:
+            return True
+        if not readable:
+            return False
+        data = sock.recv(1, socket.MSG_PEEK)
+        return data == b""
+    except (BlockingIOError, InterruptedError):
+        return False
+    except OSError:
+        return True
 
 
 def _parse_valid_port(raw: Any) -> Optional[int]:
@@ -1314,10 +1331,20 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                             cur_seq = seq
                         self.wfile.flush()
 
+                    next_keepalive = time.monotonic() + bus.keepalive_sec
                     while True:
+                        if _is_socket_disconnected(self.connection):
+                            break
+                        now_m = time.monotonic()
+                        rem_ka = next_keepalive - now_m
+                        if rem_ka <= 0:
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                            next_keepalive = time.monotonic() + bus.keepalive_sec
+                            continue
                         events, closing = bus.wait_for_events(
                             cur_seq,
-                            timeout_sec=bus.keepalive_sec,
+                            timeout_sec=min(0.5, rem_ka),
                             shutdown_event=state._shutdown_event,
                         )
                         if closing:
@@ -1327,9 +1354,7 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                                 self.wfile.write(format_sse_frame(event=etype, data=payload, event_id=eid))
                                 cur_seq = seq
                             self.wfile.flush()
-                        else:
-                            self.wfile.write(b": keepalive\n\n")
-                            self.wfile.flush()
+                            next_keepalive = time.monotonic() + bus.keepalive_sec
                 except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                     pass
                 finally:

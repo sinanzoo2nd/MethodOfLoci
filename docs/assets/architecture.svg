@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 620" width="1200" height="620" role="img" aria-label="Method of Loci v5.0 Architecture">
+  <defs>
+    <pattern id="dotgrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#242424"/>
+    </pattern>
+    <marker id="arrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#00d992"/>
+    </marker>
+    <marker id="arrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <style>
+      .eyebrow { font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 13px; font-weight: 600; letter-spacing: 0.12em; fill: #8b949e; }
+      .sec { font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 11px; font-weight: 700; letter-spacing: 0.10em; fill: #8b949e; }
+      .hero-label { font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 12px; font-weight: 700; letter-spacing: 0.08em; fill: #00d992; }
+      .card-title { font-family: 'Inter', 'Segoe UI', system-ui, sans-serif; font-size: 17px; font-weight: 650; fill: #f2f2f2; }
+      .card-sub { font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 11.5px; fill: #8b949e; }
+      .pill { font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 10.5px; font-weight: 600; fill: #d0d7de; }
+      .pill-green { font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 10.5px; font-weight: 600; fill: #2fd6a1; }
+      .pill-cyan { font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 10.5px; font-weight: 600; fill: #7dd3fc; }
+      .edge { font-family: 'Cascadia Mono', 'JetBrains Mono', Consolas, monospace; font-size: 10.5px; fill: #8b949e; }
+    </style>
+  </defs>
+
+  <!-- Canvas background -->
+  <rect width="1200" height="620" rx="14" fill="#101010"/>
+  <rect width="1200" height="620" rx="14" fill="url(#dotgrid)"/>
+  <rect x="0.5" y="0.5" width="1199" height="619" rx="14" fill="none" stroke="#2c2a29" stroke-width="1"/>
+
+  <!-- Header -->
+  <circle cx="50" cy="48" r="5" fill="#00d992"/>
+  <text x="66" y="53" class="eyebrow">METHOD OF LOCI v5.0.1  //  ARCHITECTURE</text>
+  <rect x="932" y="34" width="228" height="28" rx="14" fill="#171717" stroke="#302e2d"/>
+  <text x="1046" y="52" text-anchor="middle" class="pill-green">ZERO-DEP STDLIB · SINGLE OWNER</text>
+
+  <!-- Column headers -->
+  <text x="40" y="118" class="sec">CLIENTS &amp; INTERFACES</text>
+  <text x="910" y="118" class="sec">LAYER 3 ADDONS</text>
+
+  <!-- LEFT COLUMN CARDS -->
+  <!-- Studio -->
+  <rect x="40" y="140" width="250" height="114" rx="10" fill="#171717" stroke="#302e2d" stroke-width="1.2"/>
+  <circle cx="62" cy="176" r="4.5" fill="#00d992"/>
+  <text x="76" y="182" class="card-title">Persona Studio</text>
+  <text x="62" y="210" class="card-sub">Tray Supervisor · GUI</text>
+  <text x="62" y="232" class="card-sub">hub:admin · Dual Quit UX</text>
+
+  <!-- CLI & MCP -->
+  <rect x="40" y="280" width="250" height="114" rx="10" fill="#171717" stroke="#302e2d" stroke-width="1.2"/>
+  <circle cx="62" cy="316" r="4.5" fill="#00d992"/>
+  <text x="76" y="322" class="card-title">CLI &amp; stdio MCP</text>
+  <text x="62" y="350" class="card-sub">8 Lazy Tools · L0-L3</text>
+  <text x="62" y="372" class="card-sub">Dynamic source_app Binding</text>
+
+  <!-- Mobile PWA / Android -->
+  <rect x="40" y="420" width="250" height="114" rx="10" fill="#171717" stroke="#302e2d" stroke-width="1.2"/>
+  <circle cx="62" cy="456" r="4.5" fill="#38bdf8"/>
+  <text x="76" y="462" class="card-title">Mobile PWA / Android</text>
+  <text x="62" y="490" class="card-sub">Cloudflare Zero Trust</text>
+  <text x="62" y="512" class="card-sub">Access + Service Token</text>
+
+  <!-- CENTER HERO: HEADLESS LOCI-DAEMON -->
+  <rect x="350" y="114" width="500" height="446" rx="14" fill="#141715" stroke="#00d992" stroke-width="1.8"/>
+  <text x="378" y="148" class="hero-label">HEADLESS LOCI-DAEMON  (python -m daemon)</text>
+
+  <!-- Sub-card A: Dual Listeners -->
+  <rect x="378" y="168" width="444" height="108" rx="10" fill="#171717" stroke="#302e2d" stroke-width="1.2"/>
+  <text x="400" y="198" class="card-title">Dual Physical Listeners</text>
+  <rect x="400" y="214" width="194" height="44" rx="7" fill="#101010" stroke="#00d992" stroke-opacity="0.5"/>
+  <text x="497" y="233" text-anchor="middle" class="pill-green">127.0.0.1:8765</text>
+  <text x="497" y="249" text-anchor="middle" class="card-sub">hub:admin · /api/v1/*</text>
+  <rect x="606" y="214" width="194" height="44" rx="7" fill="#101010" stroke="#38bdf8" stroke-opacity="0.55"/>
+  <text x="703" y="233" text-anchor="middle" class="pill-cyan">8766 (remote)</text>
+  <text x="703" y="249" text-anchor="middle" class="card-sub">Stage · SSE · ETag 304</text>
+
+  <!-- Sub-card B: SQLite WAL -->
+  <rect x="378" y="294" width="444" height="132" rx="10" fill="#171717" stroke="#302e2d" stroke-width="1.2"/>
+  <text x="400" y="325" class="card-title">palace.db (SQLite WAL)</text>
+  <text x="400" y="350" class="card-sub">zlib · FTS5 trigram · Idempotency-Key (24h TTL)</text>
+  <text x="400" y="370" class="card-sub">sync_ledger · ooc_quarantine · WAL TRUNCATE</text>
+  <rect x="400" y="384" width="196" height="28" rx="14" fill="#101010" stroke="#302e2d"/>
+  <text x="498" y="402" text-anchor="middle" class="pill">shared (Profile &amp; Lounge)</text>
+  <rect x="606" y="384" width="194" height="28" rx="14" fill="#101010" stroke="#302e2d"/>
+  <text x="703" y="402" text-anchor="middle" class="pill">persona:&lt;id&gt; (Isolated)</text>
+
+  <!-- Sub-card C: personas/ SSOT -->
+  <rect x="378" y="444" width="444" height="90" rx="10" fill="#171717" stroke="#302e2d" stroke-width="1.2"/>
+  <text x="400" y="476" class="card-title">personas/ SSOT</text>
+  <text x="400" y="502" class="card-sub">prompt.md · meta.json · addons/*.md · versions/</text>
+  <text x="400" y="520" class="card-sub">Lock: msvcrt.locking / fcntl.flock + boot_token</text>
+
+  <!-- RIGHT COLUMN DASHED CONTAINER -->
+  <rect x="896" y="130" width="278" height="422" rx="12" fill="none" stroke="#353c4a" stroke-width="1.2" stroke-dasharray="5 5"/>
+
+  <!-- Antigravity Addon -->
+  <rect x="910" y="144" width="250" height="114" rx="10" fill="#171717" stroke="#302e2d" stroke-width="1.2"/>
+  <circle cx="932" cy="180" r="4.5" fill="#00d992"/>
+  <text x="946" y="186" class="card-title">Antigravity Addon</text>
+  <text x="932" y="214" class="card-sub">Thin Host Bridge · Outbound</text>
+  <text x="932" y="236" class="card-sub">epoch Fencing · Long-Poll</text>
+
+  <!-- PocketRisu / RisuAI -->
+  <rect x="910" y="282" width="250" height="114" rx="10" fill="#171717" stroke="#302e2d" stroke-width="1.2"/>
+  <circle cx="932" cy="318" r="4.5" fill="#38bdf8"/>
+  <text x="946" y="324" class="card-title">PocketRisu / RisuAI</text>
+  <text x="932" y="352" class="card-sub">HTTP /api/v1/* · v2.6.1</text>
+  <text x="932" y="374" class="card-sub">2-Split Cache · Wire Diag</text>
+
+  <!-- Custom App Addons -->
+  <rect x="910" y="420" width="250" height="114" rx="10" fill="#171717" stroke="#302e2d" stroke-width="1.2"/>
+  <circle cx="932" cy="456" r="4.5" fill="#8b949e"/>
+  <text x="946" y="462" class="card-title">Custom App Addons</text>
+  <text x="932" y="490" class="card-sub">Drop-in Plugin Protocol</text>
+  <text x="932" y="512" class="card-sub">.gitignore Safe · HTTP Only</text>
+
+  <!-- ARROWS -->
+  <!-- Left -> Center -->
+  <line x1="294" y1="197" x2="345" y2="197" stroke="#00d992" stroke-width="1.6" marker-start="url(#arrowGreen)" marker-end="url(#arrowGreen)"/>
+  <line x1="294" y1="337" x2="345" y2="337" stroke="#00d992" stroke-width="1.6" marker-start="url(#arrowGreen)" marker-end="url(#arrowGreen)"/>
+  <line x1="294" y1="477" x2="345" y2="477" stroke="#38bdf8" stroke-width="1.6" marker-start="url(#arrowCyan)" marker-end="url(#arrowCyan)"/>
+
+  <!-- Center <-> Right -->
+  <line x1="905" y1="201" x2="854" y2="201" stroke="#00d992" stroke-width="1.6" marker-end="url(#arrowGreen)"/>
+  <text x="879" y="191" text-anchor="middle" class="edge">push</text>
+  <line x1="854" y1="339" x2="905" y2="339" stroke="#38bdf8" stroke-width="1.6" marker-start="url(#arrowCyan)" marker-end="url(#arrowCyan)"/>
+  <line x1="854" y1="477" x2="905" y2="477" stroke="#00d992" stroke-width="1.4" stroke-dasharray="4 3" marker-end="url(#arrowGreen)"/>
+
+  <!-- Footer -->
+  <text x="40" y="592" class="card-sub">Layer 1/2 static addons import: 0  ·  No raw port forwarding  ·  PolyForm Noncommercial 1.0.0</text>
+  <text x="1160" y="592" text-anchor="end" class="card-sub">docs/ARCHITECTURE.md</text>
+</svg>

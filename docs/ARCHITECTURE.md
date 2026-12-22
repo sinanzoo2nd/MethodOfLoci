@@ -1,4 +1,4 @@
-# Method of Loci v4 Architecture Constitution
+# Method of Loci v5 Architecture Constitution
 
 이 문서는 Method of Loci의 보편적 멀티 앱 확장 아키텍처와 포켓리스 연동 규격을 정의하는 공식 헌법입니다.
 
@@ -15,15 +15,16 @@
 ```text
 +----------------------------------------------------------------------+
 | Layer 3: App Addons (addons/*)                                       |
-|   addons/antigravity/  addons/dune_ai/  addons/risuai/ (Phase 3)     |
+|   addons/antigravity/  addons/risuai/  (personal addons ignored)     |
 |   - 앱 전용 동기화, 훅, 실행기 구현, 호스트 텔레메트리 구현          |
 +----------------------------------+-----------------------------------+
                                    | implements Protocols
                                    v
 +----------------------------------------------------------------------+
 | Layer 2: Feature Modules & Interfaces                                |
-|   loci/council.py  sidecars/loci_stage/  adapters/*  workflows/*     |
-|   - 원탁 및 티타임 오케스트레이션, Stage/Hub HTTP, MCP, CLI, Studio  |
+|   daemon/  loci/council.py  sidecars/loci_stage/  adapters/*         |
+|   workflows/*                                                        |
+|   - 헤드리스 단일 소유 데몬, Thin Host Bridge, SSE, 원탁, Stage/Hub  |
 +----------------------------------+-----------------------------------+
                                    | depends on
                                    v
@@ -80,7 +81,7 @@ loci/contracts.py는 모든 기능 모듈과 앱 애드온 사이의 공식 계�
 
 ## Local HTTP Hub Specification
 
-Phase 2에서 기존 sidecars/loci_stage/server.py를 단일 로컬 HTTP Hub로 승격해 모든 외부 앱 애드온이 하나의 프로세스와 포트를 공유하게 합니다.
+v5.0.0 기준 헤드리스 `loci-daemon`(`python -m daemon`)이 단일 프로세스로 `127.0.0.1:8765` 로컬 관리 허브와 `8766` 원격 리스너를 소유하며 모든 외부 앱 애드온이 `/api/v1/*` HTTP API를 통해 통신합니다.
 
 ### Binding and Security Model
 
@@ -194,7 +195,7 @@ v1 첫 스키마부터 채팅 수정, 리롤, 스와이프, 복제, 분기, 그�
 ### Phase 3: PocketRisu Addon and Verification Matrix
 
 - 실제 Windows 네이티브 포켓리스 환경에서 Plugin API v3 nativeFetch의 GET, POST, Origin, Host, AdGuard WFP 간섭 여부 선행 실측.
-- addons/risuai/ 구현: v2 통합 구조인 dbWrite 무의존 Plugin API v3 .js, 범용 Module .module.charx 및 .risum 번들러, 스튜디오 실시간 동적 주입 API 연동. 폐지된 card_exporter.py는 v4.x에서 DeprecationWarning 스텁으로 유지 후 v5.0.0에서 일괄 제거.
+- addons/risuai/ 구현: v2 통합 구조인 dbWrite 무의존 Plugin API v3 .js, 범용 Module .module.charx 및 .risum 번들러, 스튜디오 실시간 동적 주입 API 연동. 폐지된 card_exporter.py는 v5.0.0에서 제거 완료되었습니다.
 - 4가지 설치 조합 강등 매트릭스, 3종 프리셋 골든 OpenAIChat 스냅샷, 리롤 및 OOC 토글 전환 오염 방지, 50턴 fail-open E2E 회귀 테스트와 Docker 분리 README 작성.
 
 ### SSE Event Bus and 6-State UX Contract (v4.10.0)

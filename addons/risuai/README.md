@@ -30,7 +30,7 @@ Persona Studio 또는 CLI에서 `risuai` 애드온 동기화를 실행하면 페
 
 ## Windows Native Node Portable Setup
 
-- Persona Studio 트레이 또는 Antigravity Persona Stage 중 하나만 실행되어 있어도 `http://127.0.0.1:8765` 로컬 허브가 배타 소켓과 자동 인수인계로 상시 대기합니다.
+- 헤드리스 `loci-daemon`(`python -m daemon`, Persona Studio 실행 시 자동 기동·트레이 종료 후에도 유지 옵션 지원)이 `http://127.0.0.1:8765` 로컬 허브와 `8766` 원격 리스너를 단일 소유합니다. Antigravity 사이드카는 데몬 락을 감지하면 포트를 양보하고 아웃바운드 브리지로 연결됩니다.
 - `v4.6.0` 이상 허브로 Persona Studio 또는 Persona Stage를 재기동해야 `static_prefix`, `dynamic_tail`, `static_hash`, `token_usage` 2분할 캐시 경로가 활성화됩니다. 구버전 허브에서는 자동으로 `context_text` 기반 레거시 폴백으로 동작합니다.
 - Persona Studio 하단 `Hub · 격리함` 버튼 또는 트레이 메뉴의 `Local Hub · 격리함 관리`, 혹은 Persona Stage 상단 `Hub` 버튼에서 로컬 허브 주소와 영구 Bearer 토큰을 복사하고 `allowed_origins` 및 OOC 격리함을 관리할 수 있습니다.
 - 포켓리스 설정의 플러그인 메뉴에서 `method_of_loci_hub.js`를 가져와 활성화하고 `replacer` 권한 요청 팝업을 허용합니다.
