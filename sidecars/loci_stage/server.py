@@ -857,7 +857,7 @@ class SidecarState:
                     }
                 ),
                 "conversations_available": self.host_provider.conversations_available(),
-                "remote_allow_new_chat": bool(rcfg.get("allow_new_chat", True)),
+                "remote_allow_new_chat": bool(rcfg.get("allow_new_chat", False)),
                 "default_model": str(rcfg.get("default_model") or "pro"),
                 "default_project_id": str(rcfg.get("default_project_id") or ""),
                 "host_slot": slot_status,
@@ -1497,7 +1497,7 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                 data["project_items"] = list(proj_items_by_id.values())
                 data["project_aliases"] = aliases
                 data["models"] = models
-                data["allow_new_chat"] = True if not is_remote else bool(rcfg.get("allow_new_chat", True))
+                data["allow_new_chat"] = bool(rcfg.get("allow_new_chat", False))
                 data["default_model"] = str(rcfg.get("default_model") or "pro")
                 data["default_project_id"] = default_proj
                 self._send_json(data, status=200)
@@ -1844,7 +1844,7 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
 
             if pathname == "/api/conversations/create":
                 rcfg = state.remote_store.load()
-                if is_remote and not bool(rcfg.get("allow_new_chat", True)):
+                if is_remote and not bool(rcfg.get("allow_new_chat", False)):
                     self._send_json({"error": "new_chat_disabled"}, status=403)
                     return
                 if not state.host_provider.conversations_available():

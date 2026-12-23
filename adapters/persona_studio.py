@@ -68,6 +68,7 @@ from loci import (
     DEFAULT_ADDONS_DIR,
     DEFAULT_COUNCIL_EFFORT,
     DEFAULT_COUNCIL_MODEL,
+    DEFAULT_COUNCIL_PROFILE,
     DEFAULT_DB_PATH,
     DEFAULT_PERSONAS_DIR,
     FieldSpec,
@@ -79,12 +80,14 @@ from loci import (
     RemoteGatewayStore,
     VALID_COUNCIL_EFFORTS,
     VALID_COUNCIL_MODELS,
+    VALID_COUNCIL_PROFILES,
     VALID_COUNCIL_TIERS,
     discover_available_models,
     is_council_tier,
     load_cached_model_catalog,
     normalize_council_effort,
     normalize_council_model,
+    normalize_council_profile,
     slugify_persona_id,
     split_model_effort_suffix,
 )
@@ -1782,6 +1785,142 @@ class PersonaStudioApp:
         self.var_council_effort.trace_add("write", lambda *_: self._on_council_effort_changed())
         self._refresh_council_route_hint()
 
+        # Card 1.5: Shared Council / Tea-Time Remote Preset Mirror (SSOT: personas/config.json -> council)
+        card_preset = tk.Frame(
+            page,
+            bg=VoltTheme.CANVAS,
+            highlightbackground=VoltTheme.HAIRLINE,
+            highlightthickness=1,
+            padx=20,
+            pady=14,
+        )
+        card_preset.pack(fill=tk.X, pady=(0, 14))
+
+        preset_head = tk.Frame(card_preset, bg=VoltTheme.CANVAS)
+        preset_head.pack(fill=tk.X, pady=(0, 10))
+        tk.Label(
+            preset_head,
+            text="C O U N C I L   P R E S E T   ( S T A G E   S Y N C )",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.MUTE,
+            font=self.f_eyebrow,
+        ).pack(side=tk.LEFT)
+        self.lbl_council_preset_status = tk.Label(
+            preset_head,
+            text="",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.PRIMARY_SOFT,
+            font=self.f_mono_sm,
+        )
+        self.lbl_council_preset_status.pack(side=tk.RIGHT)
+
+        self.var_cp_enabled = tk.BooleanVar(value=False)
+        self.var_cp_mode = tk.StringVar(value="council")
+        self.var_cp_profile = tk.StringVar(value=DEFAULT_COUNCIL_PROFILE)
+        self.var_cp_rounds = tk.StringVar(value="3")
+        self.var_cp_casual_effort = tk.StringVar(value="auto")
+        self.var_cp_max_speakers = tk.StringVar(value="3")
+
+        cp_row1 = tk.Frame(card_preset, bg=VoltTheme.CANVAS)
+        cp_row1.pack(fill=tk.X, pady=(0, 8))
+        VoltToggle(
+            cp_row1,
+            label="원탁 활성",
+            variable=self.var_cp_enabled,
+            font=self.f_sm,
+            bg=VoltTheme.CANVAS,
+        ).pack(side=tk.LEFT, padx=(0, 16))
+        tk.Label(cp_row1, text="모드", bg=VoltTheme.CANVAS, fg=VoltTheme.BODY, font=self.f_sm).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        VoltSegmentedControl(
+            cp_row1,
+            options=[("council", "원탁"), ("casual", "티타임")],
+            variable=self.var_cp_mode,
+            font=self.f_sm_bold,
+            bg=VoltTheme.CANVAS,
+            padx=10,
+            pady=4,
+            gap=4,
+        ).pack(side=tk.LEFT, padx=(0, 16))
+        tk.Label(cp_row1, text="프로필", bg=VoltTheme.CANVAS, fg=VoltTheme.BODY, font=self.f_sm).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        VoltSegmentedControl(
+            cp_row1,
+            options=[(p, "알파" if p == "alpha" else "베타") for p in VALID_COUNCIL_PROFILES],
+            variable=self.var_cp_profile,
+            font=self.f_sm_bold,
+            bg=VoltTheme.CANVAS,
+            padx=10,
+            pady=4,
+            gap=4,
+        ).pack(side=tk.LEFT)
+
+        cp_row2 = tk.Frame(card_preset, bg=VoltTheme.CANVAS)
+        cp_row2.pack(fill=tk.X, pady=(0, 8))
+        tk.Label(cp_row2, text="라운드", bg=VoltTheme.CANVAS, fg=VoltTheme.BODY, font=self.f_sm, width=8, anchor="w").pack(
+            side=tk.LEFT, padx=(0, 8)
+        )
+        VoltSegmentedControl(
+            cp_row2,
+            options=[("1", "1R"), ("2", "2R"), ("3", "3R")],
+            variable=self.var_cp_rounds,
+            font=self.f_mono_sm,
+            bg=VoltTheme.CANVAS,
+            padx=8,
+            pady=4,
+            gap=4,
+        ).pack(side=tk.LEFT, padx=(0, 16))
+        tk.Label(cp_row2, text="티타임 사고", bg=VoltTheme.CANVAS, fg=VoltTheme.BODY, font=self.f_sm).pack(
+            side=tk.LEFT, padx=(0, 6)
+        )
+        VoltSegmentedControl(
+            cp_row2,
+            options=[("auto", "자동"), ("low", "낮음"), ("medium", "보통"), ("high", "높음")],
+            variable=self.var_cp_casual_effort,
+            font=self.f_sm_bold,
+            bg=VoltTheme.CANVAS,
+            padx=8,
+            pady=4,
+            gap=4,
+        ).pack(side=tk.LEFT)
+
+        cp_row3 = tk.Frame(card_preset, bg=VoltTheme.CANVAS)
+        cp_row3.pack(fill=tk.X)
+        tk.Label(cp_row3, text="최대 발화", bg=VoltTheme.CANVAS, fg=VoltTheme.BODY, font=self.f_sm, width=8, anchor="w").pack(
+            side=tk.LEFT, padx=(0, 8)
+        )
+        VoltSegmentedControl(
+            cp_row3,
+            options=[("1", "1명"), ("2", "2명"), ("3", "3명"), ("4", "4명")],
+            variable=self.var_cp_max_speakers,
+            font=self.f_sm_bold,
+            bg=VoltTheme.CANVAS,
+            padx=8,
+            pady=4,
+            gap=4,
+        ).pack(side=tk.LEFT)
+        VoltButton(
+            cp_row3,
+            text="프리셋 저장",
+            command=self._save_council_preset,
+            variant="primary",
+            font=self.f_sm_bold,
+            padx=12,
+            pady=5,
+        ).pack(side=tk.RIGHT, padx=(6, 0))
+        VoltButton(
+            cp_row3,
+            text="새로고침",
+            command=self._refresh_council_preset_card,
+            variant="outline",
+            font=self.f_sm_bold,
+            padx=10,
+            pady=5,
+        ).pack(side=tk.RIGHT)
+        self._refresh_council_preset_card()
+
         # Card 2: Dynamic Sync Addons
         card_sync = tk.Frame(
             page,
@@ -1890,6 +2029,41 @@ class PersonaStudioApp:
                 pass
 
         threading.Thread(target=_bg, daemon=True).start()
+
+    def _refresh_council_preset_card(self) -> None:
+        if not hasattr(self, "var_cp_enabled"):
+            return
+        prefs = self.store.get_council_prefs()
+        self.var_cp_enabled.set(bool(prefs.get("enabled", False)))
+        self.var_cp_mode.set(str(prefs.get("mode") or "council"))
+        self.var_cp_profile.set(normalize_council_profile(prefs.get("profile"), strict=False))
+        self.var_cp_rounds.set(str(int(prefs.get("rounds") or 3)))
+        self.var_cp_casual_effort.set(str(prefs.get("casual_effort") or "auto"))
+        self.var_cp_max_speakers.set(str(int(prefs.get("casual_max_speakers") or 3)))
+        if hasattr(self, "lbl_council_preset_status"):
+            prof_lbl = "베타" if self.var_cp_profile.get() == "beta" else "알파"
+            mode_lbl = "티타임" if self.var_cp_mode.get() == "casual" else "원탁"
+            on_lbl = "ON" if self.var_cp_enabled.get() else "OFF"
+            self.lbl_council_preset_status.configure(text=f"{on_lbl} · {mode_lbl} · {self.var_cp_rounds.get()}R · {prof_lbl}")
+
+    def _save_council_preset(self) -> None:
+        try:
+            saved = self.store.set_council_prefs(
+                enabled=bool(self.var_cp_enabled.get()),
+                mode=self.var_cp_mode.get(),
+                rounds=int(self.var_cp_rounds.get()),
+                casual_effort=self.var_cp_casual_effort.get(),
+                casual_max_speakers=int(self.var_cp_max_speakers.get()),
+                profile=self.var_cp_profile.get(),
+            )
+        except Exception as exc:
+            self._volt_alert("원탁 프리셋 저장 오류", str(exc), eyebrow="E R R O R", tone="danger")
+            return
+        self._refresh_council_preset_card()
+        prof_lbl = "베타" if saved.get("profile") == "beta" else "알파"
+        self._set_status(
+            f"COUNCIL — 프리셋 저장 완료 (mode={saved.get('mode')}, {saved.get('rounds')}R, profile={prof_lbl}, Stage 자동 동기화)"
+        )
 
     def _on_council_model_changed(self) -> None:
         if self._syncing_council_fields:
@@ -3217,6 +3391,7 @@ class PersonaStudioApp:
         finally:
             self._syncing_council_fields = False
         self._refresh_council_route_hint()
+        self._refresh_council_preset_card()
 
         addon_meta = record.get("addon_meta") or {}
         for addon, spec in self.addon_field_specs:

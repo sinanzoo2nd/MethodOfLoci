@@ -1,6 +1,6 @@
 """Method of Loci — Zero-dependency app-neutral memory palace & persona hub."""
 
-__version__ = "5.1.0"
+__version__ = "5.2.0"
 DEFAULT_GITHUB_REPO = "sinanzoo2nd/MethodOfLoci"
 
 from .addons import (
@@ -255,6 +255,7 @@ from .registry import (
     DEFAULT_COUNCIL_EFFORT,
     DEFAULT_COUNCIL_MODE,
     DEFAULT_COUNCIL_MODEL,
+    DEFAULT_COUNCIL_PROFILE,
     DEFAULT_COUNCIL_ROUNDS,
     DEFAULT_PERSONAS_DIR,
     DEFAULT_PERSONAS_PATH,
@@ -270,6 +271,7 @@ from .registry import (
     VALID_COUNCIL_EFFORTS,
     VALID_COUNCIL_MODES,
     VALID_COUNCIL_MODELS,
+    VALID_COUNCIL_PROFILES,
     VALID_COUNCIL_TIERS,
     is_council_tier,
     max_participants_for_mode,
@@ -277,6 +279,7 @@ from .registry import (
     normalize_council_effort,
     normalize_council_mode,
     normalize_council_model,
+    normalize_council_profile,
     normalize_council_prefs,
     normalize_wakeup_exclude,
     slugify_persona_id,
@@ -365,6 +368,7 @@ __all__ = [
     "DEFAULT_COUNCIL_EFFORT",
     "DEFAULT_COUNCIL_MODE",
     "DEFAULT_COUNCIL_MODEL",
+    "DEFAULT_COUNCIL_PROFILE",
     "DEFAULT_COUNCIL_REPLAYS_DIR",
     "DEFAULT_COUNCIL_ROUNDS",
     "DEFAULT_COUNCIL_STATE_PATH",
@@ -441,6 +445,7 @@ __all__ = [
     "VALID_COUNCIL_EFFORTS",
     "VALID_COUNCIL_MODES",
     "VALID_COUNCIL_MODELS",
+    "VALID_COUNCIL_PROFILES",
     "VALID_COUNCIL_TIERS",
     "VALID_FX",
     "VALID_HALLS",
@@ -500,6 +505,7 @@ __all__ = [
     "normalize_council_effort",
     "normalize_council_mode",
     "normalize_council_model",
+    "normalize_council_profile",
     "normalize_council_prefs",
     "normalize_fx",
     "normalize_mood",

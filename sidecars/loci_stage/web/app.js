@@ -1905,7 +1905,7 @@
 
     const canNewChat =
       Boolean(caps.conversations && rt.conversations_available) &&
-      (!remoteMode || rt.remote_allow_new_chat !== false);
+      rt.remote_allow_new_chat === true;
     if (els.btnNewChat) {
       els.btnNewChat.classList.toggle("hidden", !canNewChat);
       els.btnNewChat.title = `${hostName} 새 채팅 생성`;

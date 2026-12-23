@@ -292,7 +292,7 @@ class TestV490BridgeAndIdempotency(unittest.TestCase):
         hub_port = _free_port()
         rem_port = _free_port()
         rstore = RemoteGatewayStore(self.data_dir / "remote_gateway.json")
-        rem_tok = rstore.configure(enabled=True, host="127.0.0.1", port=rem_port)["token"]
+        rem_tok = rstore.configure(enabled=True, host="127.0.0.1", port=rem_port, allow_new_chat=True)["token"]
 
         # 1. Bridge-first: outbound bridge starts BEFORE loci-daemon exists
         fake_host = _FakeBridgeHost()

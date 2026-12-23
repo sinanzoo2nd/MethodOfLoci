@@ -644,8 +644,11 @@ class TestPersonaStageSidecar(unittest.TestCase):
         self.assertTrue(cfg["enabled"])
         self.assertEqual(cfg["host"], "127.0.0.1")
         self.assertEqual(cfg["port"], 18766)
+        self.assertFalse(cfg["allow_new_chat"])
         self.assertGreaterEqual(len(cfg["token"]), 32)
         tok = cfg["token"]
+        # Explicitly opt in to allow_new_chat for legacy CreateConversation contract checks below
+        rstore.configure(allow_new_chat=True)
 
         # 2. Mock local Antigravity ConversationService RPC server
         rpc_calls = []

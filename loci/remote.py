@@ -227,7 +227,7 @@ class RemoteGatewayStore:
             "host": _normalize_host(raw.get("host"), DEFAULT_REMOTE_HOST, strict=False),
             "port": _normalize_port(raw.get("port"), DEFAULT_REMOTE_PORT),
             "token": str(raw.get("token") or "").strip(),
-            "allow_new_chat": bool(raw.get("allow_new_chat", True)),
+            "allow_new_chat": bool(raw.get("allow_new_chat", False)),
             "default_model": model,
             "default_project_id": str(raw.get("default_project_id") or "").strip(),
             "project_aliases": aliases,
