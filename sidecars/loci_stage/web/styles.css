@@ -1415,7 +1415,8 @@ input[type="checkbox"][switch].council-switch.is-switch-fallback:checked::before
 }
 
 .effort-btn,
-.speaker-btn {
+.speaker-btn,
+.profile-btn {
   min-block-size: 26px;
   min-inline-size: 32px;
   padding: 2px 7px;
@@ -1431,31 +1432,36 @@ input[type="checkbox"][switch].council-switch.is-switch-fallback:checked::before
 }
 
 .effort-btn:last-child,
-.speaker-btn:last-child {
+.speaker-btn:last-child,
+.profile-btn:last-child {
   border-inline-end: 0;
 }
 
 .effort-btn[aria-pressed="true"],
-.speaker-btn[aria-pressed="true"] {
+.speaker-btn[aria-pressed="true"],
+.profile-btn[aria-pressed="true"] {
   background: var(--volt-tea);
   color: var(--volt-on-tea);
 }
 
 .effort-btn[aria-disabled="true"],
-.speaker-btn[aria-disabled="true"] {
+.speaker-btn[aria-disabled="true"],
+.profile-btn[aria-disabled="true"] {
   opacity: 0.55;
   cursor: not-allowed;
 }
 
 .effort-btn:focus-visible,
-.speaker-btn:focus-visible {
+.speaker-btn:focus-visible,
+.profile-btn:focus-visible {
   outline: 2px solid var(--volt-ink-strong);
   outline-offset: -2px;
 }
 
 @media (hover: hover) {
   .effort-btn[aria-pressed="false"]:not([aria-disabled="true"]):hover,
-  .speaker-btn[aria-pressed="false"]:not([aria-disabled="true"]):hover {
+  .speaker-btn[aria-pressed="false"]:not([aria-disabled="true"]):hover,
+  .profile-btn[aria-pressed="false"]:not([aria-disabled="true"]):hover {
     color: var(--volt-ink);
     background: var(--volt-surface-2);
   }
@@ -1465,7 +1471,8 @@ input[type="checkbox"][switch].council-switch.is-switch-fallback:checked::before
   .mode-btn,
   .round-btn,
   .effort-btn,
-  .speaker-btn {
+  .speaker-btn,
+  .profile-btn {
     min-block-size: 38px;
   }
 }
@@ -1474,7 +1481,8 @@ input[type="checkbox"][switch].council-switch.is-switch-fallback:checked::before
   .mode-btn[aria-pressed="true"],
   .round-btn[aria-pressed="true"],
   .effort-btn[aria-pressed="true"],
-  .speaker-btn[aria-pressed="true"] {
+  .speaker-btn[aria-pressed="true"],
+  .profile-btn[aria-pressed="true"] {
     background: Highlight;
     color: HighlightText;
     outline: 2px solid ButtonText;

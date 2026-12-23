@@ -1158,6 +1158,7 @@ class TestPersonaStageSidecar(unittest.TestCase):
                         "rounds": 1,
                         "casual_effort": "medium",
                         "casual_max_speakers": 2,
+                        "profile": "beta",
                     }
                 ).encode("utf-8"),
                 headers={"Content-Type": "application/json", "X-Sidecar-Token": "council-tok-123"},
@@ -1170,6 +1171,7 @@ class TestPersonaStageSidecar(unittest.TestCase):
                 self.assertEqual(cas_body["prefs"]["rounds"], 1)
                 self.assertEqual(cas_body["prefs"]["casual_effort"], "medium")
                 self.assertEqual(cas_body["prefs"]["casual_max_speakers"], 2)
+                self.assertEqual(cas_body["prefs"]["profile"], "beta")
 
             for bad_payload in (
                 {"mode": "invalid_tea"},
@@ -1177,6 +1179,9 @@ class TestPersonaStageSidecar(unittest.TestCase):
                 {"casual_max_speakers": 0},
                 {"casual_max_speakers": 5},
                 {"casual_max_speakers": True},
+                {"profile": "gamma"},
+                {"profile": ""},
+                {"profile": 123},
             ):
                 req_bad = urllib.request.Request(
                     f"{base}/api/council/prefs",

@@ -41,6 +41,8 @@ VALID_COUNCIL_EFFORTS: Tuple[str, ...] = ("auto", "none", "low", "medium", "high
 DEFAULT_COUNCIL_EFFORT = "auto"
 VALID_COUNCIL_MODES: Tuple[str, ...] = ("council", "casual")
 DEFAULT_COUNCIL_MODE = "council"
+VALID_COUNCIL_PROFILES: Tuple[str, ...] = ("alpha", "beta")
+DEFAULT_COUNCIL_PROFILE = "alpha"
 DEFAULT_COUNCIL_ROUNDS = 3
 MIN_COUNCIL_ROUNDS = 1
 MAX_COUNCIL_ROUNDS = 3
@@ -219,6 +221,20 @@ def normalize_casual_effort_pref(raw: Optional[str], *, strict: bool = False) ->
     return DEFAULT_CASUAL_EFFORT_PREF
 
 
+def normalize_council_profile(raw: Optional[str], *, strict: bool = False) -> str:
+    """Normalizes experimental council profile (`alpha` baseline | `beta` P0 pilot)."""
+    val = str(raw or "").strip().lower()
+    if not val:
+        return DEFAULT_COUNCIL_PROFILE
+    if val in VALID_COUNCIL_PROFILES:
+        return val
+    if strict:
+        raise ValueError(
+            f"Unsupported council profile '{raw}'. Valid profiles: {', '.join(VALID_COUNCIL_PROFILES)}"
+        )
+    return DEFAULT_COUNCIL_PROFILE
+
+
 def normalize_council_prefs(
     raw: Any,
     *,
@@ -247,6 +263,7 @@ def normalize_council_prefs(
 
     mode_cap = max_participants_for_mode(mode)
     inject_memory = bool(src.get("inject_memory", DEFAULT_CASUAL_INJECT_MEMORY))
+    profile = normalize_council_profile(src.get("profile"), strict=False)
     raw_personas = src.get("personas")
     cleaned: List[str] = []
     if isinstance(raw_personas, (list, tuple)):
@@ -271,6 +288,7 @@ def normalize_council_prefs(
         "casual_effort": casual_effort,
         "casual_max_speakers": casual_max_speakers,
         "inject_memory": inject_memory,
+        "profile": profile,
     }
     if isinstance(src.get("updated_at"), (int, float)) and float(src["updated_at"]) > 0:
         out["updated_at"] = round(float(src["updated_at"]), 3)
@@ -763,6 +781,7 @@ class PersonaStore:
         casual_effort: Optional[str] = None,
         casual_max_speakers: Optional[int] = None,
         inject_memory: Optional[bool] = None,
+        profile: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Updates and persists Stage council remote preferences in `personas/config.json`."""
         self.ensure_initialized()
@@ -812,6 +831,8 @@ class PersonaStore:
             next_raw["casual_max_speakers"] = sp_val
         if inject_memory is not None:
             next_raw["inject_memory"] = bool(inject_memory)
+        if profile is not None:
+            next_raw["profile"] = normalize_council_profile(profile, strict=True)
         next_raw["updated_at"] = round(time.time(), 3)
         normalized = normalize_council_prefs(next_raw, valid_ids=valid_ids)
         cfg["council"] = normalized

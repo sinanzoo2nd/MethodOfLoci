@@ -14,6 +14,7 @@ import inspect
 import json
 import os
 import re
+import subprocess
 import tempfile
 import threading
 import time
@@ -21,19 +22,21 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 from .addons import DEFAULT_ADDONS_DIR, discover_addons, resolve_addon_turn_runner
-from .contracts import TurnExecutionError, TurnRunner
+from .contracts import TurnExecutionError, TurnRunner, normalize_error_signature
 from .mood import CANONICAL_MOODS, PersonaMoodStore
 from .prompt_lint import format_attendee_relations_block, truncate_prompt_by_sections
 from .registry import (
     DEFAULT_COUNCIL_EFFORT,
     DEFAULT_COUNCIL_MODE,
     DEFAULT_COUNCIL_MODEL,
+    DEFAULT_COUNCIL_PROFILE,
     MAX_CASUAL_PARTICIPANTS,
     MAX_COUNCIL_PARTICIPANTS,
     PersonaRegistry,
     PersonaStore,
     VALID_COUNCIL_EFFORTS,
     VALID_COUNCIL_MODES,
+    VALID_COUNCIL_PROFILES,
     VALID_COUNCIL_TIERS,
     _atomic_write_json,
     is_council_tier,
@@ -41,6 +44,7 @@ from .registry import (
     normalize_council_effort,
     normalize_council_mode,
     normalize_council_model,
+    normalize_council_profile,
     normalize_wakeup_exclude,
     slugify_persona_id,
     split_model_effort_suffix,
@@ -82,6 +86,26 @@ REPLAY_MAX_AGE_DAYS = 7
 
 CASUAL_MODE = "casual"
 COUNCIL_MODE = "council"
+COUNCIL_PROFILE_ALPHA = "alpha"
+COUNCIL_PROFILE_BETA = "beta"
+DEFAULT_BETA_CONTEXT_TRUNC_CHARS = 12_000
+DEFAULT_BETA_CONTEXT_HEAD_CHARS = 4_000
+DEFAULT_BETA_CONTEXT_TAIL_CHARS = 6_000
+DEFAULT_ERROR_REPEAT_LIMIT = 2
+DEFAULT_COUNCIL_ARTIFACTS_DIR = DEFAULT_DB_PATH.parent / "council_artifacts"
+DEFAULT_WORKSPACE_ALLOW_PREFIXES: Tuple[str, ...] = (
+    "data/council_replays/",
+    "data/council_state.json",
+    "data/persona_mood.json",
+    "data/casual_sessions.json",
+    "data/council_artifacts/",
+)
+_MAX_SNAPSHOT_HASH_BYTES = 16 * 1024 * 1024
+WORKSPACE_SNAPSHOT_LIMITATIONS: Tuple[str, ...] = (
+    ".gitignore paths are not tracked by git status",
+    "writes outside workspace_root are not visible to git snapshot",
+    "parallel workers/edits cannot be attributed to a single turn",
+)
 CASUAL_MODE_LABEL = "티타임 · 일상 수다"
 COUNCIL_MODE_LABEL = "원탁 회의"
 CASUAL_SOFT_CHAR_LIMIT = 120
@@ -213,7 +237,15 @@ def sanitize_council_turn_output(raw: Dict[str, Any], *, round_num: int = 1) -> 
     if round_num == 2 or "shift" in item:
         raw_shift = str(item.get("shift") or "").strip().lower()
         item["shift"] = _SHIFT_ALIASES.get(raw_shift, "maintain")
-    for list_key in ("key_points", "questions_or_risks", "agreements", "challenges", "action_items"):
+    for list_key in (
+        "key_points",
+        "questions_or_risks",
+        "agreements",
+        "challenges",
+        "action_items",
+        "open_blockers",
+        "minority_dissent",
+    ):
         if list_key in item:
             val = item[list_key]
             if isinstance(val, str):
@@ -230,6 +262,328 @@ def sanitize_council_turn_output(raw: Dict[str, Any], *, round_num: int = 1) -> 
     return item
 
 
+class CouncilExecutionCounters:
+    """Tracks council error-signature repeats separately from user interrupts and replans."""
+
+    def __init__(self) -> None:
+        self.error_signature_counts: Dict[str, int] = {}
+        self.consecutive_errors: int = 0
+        self.user_interrupt_count: int = 0
+        self.consecutive_replans: int = 0
+        self.circuit_open_signatures: List[str] = []
+
+    def record_error(
+        self,
+        category: str,
+        error_text: str,
+        *,
+        repeat_limit: int = DEFAULT_ERROR_REPEAT_LIMIT,
+    ) -> Tuple[str, int, bool]:
+        cap = max(1, int(repeat_limit))
+        sig = normalize_error_signature(category, error_text)
+        self.consecutive_errors += 1
+        cnt = self.error_signature_counts.get(sig, 0) + 1
+        self.error_signature_counts[sig] = cnt
+        tripped = cnt >= cap
+        if tripped and sig not in self.circuit_open_signatures:
+            self.circuit_open_signatures.append(sig)
+        return sig, cnt, tripped
+
+    def record_success(self) -> None:
+        self.consecutive_errors = 0
+
+    def record_user_interrupt(self) -> int:
+        """Counts user interrupts without consuming the replan circuit-breaker budget."""
+        self.user_interrupt_count += 1
+        return self.user_interrupt_count
+
+    def record_replan(self) -> int:
+        self.consecutive_replans += 1
+        return self.consecutive_replans
+
+    def should_trip_circuit_breaker(self, max_replans: int) -> bool:
+        return self.consecutive_replans >= max(1, int(max_replans))
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "consecutive_errors": self.consecutive_errors,
+            "user_interrupt_count": self.user_interrupt_count,
+            "consecutive_replans": self.consecutive_replans,
+            "error_signature_counts": dict(self.error_signature_counts),
+            "circuit_open_signatures": list(self.circuit_open_signatures),
+        }
+
+
+def truncate_context_with_offload(
+    context: str,
+    *,
+    artifact_dir: Optional[Path | str] = None,
+    label: str = "context",
+    max_chars: int = DEFAULT_BETA_CONTEXT_TRUNC_CHARS,
+    head_chars: int = DEFAULT_BETA_CONTEXT_HEAD_CHARS,
+    tail_chars: int = DEFAULT_BETA_CONTEXT_TAIL_CHARS,
+) -> Tuple[str, Optional[str]]:
+    """Truncates oversized text preserving head+tail and optionally offloads the masked full text to disk."""
+    raw = str(context or "")
+    cap = max(256, int(max_chars))
+    if len(raw) <= cap:
+        return raw, None
+
+    h_len = max(0, min(int(head_chars), cap))
+    t_len = max(0, min(int(tail_chars), max(0, cap - h_len)))
+    digest = hashlib.sha256(raw.encode("utf-8", errors="ignore")).hexdigest()[:12]
+    safe_label = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(label or "context")).strip("_") or "context"
+
+    offload_path_str: Optional[str] = None
+    if artifact_dir is not None:
+        try:
+            adir = Path(artifact_dir)
+            adir.mkdir(parents=True, exist_ok=True)
+            out_path = adir / f"{safe_label}_{digest}.txt"
+            if not out_path.exists():
+                out_path.write_text(mask_sensitive_text(raw), encoding="utf-8")
+            offload_path_str = str(out_path)
+        except OSError:
+            offload_path_str = None
+
+    dropped_chars = max(0, len(raw) - h_len - t_len)
+    pointer = f"full output saved to {offload_path_str}" if offload_path_str else "disk offload unavailable"
+    head = raw[:h_len].rstrip()
+    tail = raw[-t_len:].lstrip() if t_len > 0 else ""
+    marker = f"\n\n[Truncated {dropped_chars} chars (total {len(raw)} chars): {pointer}]\n\n"
+    return f"{head}{marker}{tail}".strip(), offload_path_str
+
+
+def _safe_int(val: Any) -> int:
+    try:
+        return max(0, int(val or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def extract_turn_telemetry(
+    usage: Any,
+    *,
+    wall_ms: int,
+    api_duration_sec: float = 0.0,
+    startup_overhead_ms: Optional[int] = None,
+    prefix_sha256: str = "",
+) -> Dict[str, Any]:
+    """Normalizes per-turn timing and token cache metrics across runner implementations."""
+    u = usage if isinstance(usage, Mapping) else {}
+    details = u.get("prompt_tokens_details") if isinstance(u.get("prompt_tokens_details"), Mapping) else {}
+    input_tokens = _safe_int(u.get("input_tokens") or u.get("prompt_tokens"))
+    output_tokens = _safe_int(u.get("output_tokens") or u.get("completion_tokens"))
+    thinking_tokens = _safe_int(u.get("thinking_tokens") or u.get("reasoning_tokens"))
+    cached_tokens = _safe_int(
+        u.get("cached_tokens")
+        or u.get("cache_read_tokens")
+        or u.get("cache_read_input_tokens")
+        or u.get("cached_input_tokens")
+        or details.get("cached_tokens")
+    )
+    eff_wall_ms = max(0, int(wall_ms))
+    api_ms = int(round(max(0.0, float(api_duration_sec or 0.0)) * 1000))
+    if startup_overhead_ms is not None:
+        eff_startup_ms: Optional[int] = max(0, int(startup_overhead_ms))
+    elif api_ms > 0:
+        eff_startup_ms = max(0, eff_wall_ms - api_ms)
+    else:
+        eff_startup_ms = None
+    out: Dict[str, Any] = {
+        "wall_ms": eff_wall_ms,
+        "api_duration_ms": api_ms,
+        "estimated_startup_ms": eff_startup_ms,
+        "input_tokens": input_tokens,
+        "output_tokens": output_tokens,
+        "thinking_tokens": thinking_tokens,
+        "cached_tokens": cached_tokens,
+    }
+    if prefix_sha256:
+        out["prefix_sha256"] = str(prefix_sha256)
+    return out
+
+
+def _normalize_rel_posix(path_text: str) -> str:
+    return str(path_text or "").replace("\\", "/").lstrip("./")
+
+
+def _is_allowed_snapshot_path(rel_path: str, allow_prefixes: Sequence[str]) -> bool:
+    norm = _normalize_rel_posix(rel_path).lower()
+    for pref in allow_prefixes:
+        pnorm = _normalize_rel_posix(pref).lower()
+        if not pnorm:
+            continue
+        if pnorm.endswith("/") and norm.startswith(pnorm):
+            return True
+        if norm == pnorm or norm.startswith(pnorm + "/"):
+            return True
+    return False
+
+
+def _hash_file_sha256(path: Path) -> str:
+    if not path.exists():
+        return "<deleted>"
+    if path.is_dir():
+        return "<dir>"
+    try:
+        st = path.stat()
+    except OSError as exc:
+        return f"<stat_error:{type(exc).__name__}>"
+    if st.st_size > _MAX_SNAPSHOT_HASH_BYTES:
+        return f"<too_large:{st.st_size}:{st.st_mtime_ns}>"
+    h = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError as exc:
+        return f"<read_error:{type(exc).__name__}>"
+
+
+def _parse_porcelain_v1_z(raw_bytes: bytes) -> List[Tuple[str, str]]:
+    """Parses `git status --porcelain=v1 -z` entries into `(status, rel_path)` pairs."""
+    if not raw_bytes:
+        return []
+    parts = raw_bytes.split(b"\0")
+    entries: List[Tuple[str, str]] = []
+    i = 0
+    while i < len(parts):
+        rec = parts[i]
+        i += 1
+        if len(rec) < 4:
+            continue
+        status = rec[:2].decode("ascii", errors="replace")
+        path_part = rec[3:].decode("utf-8", errors="surrogateescape")
+        entries.append((status, _normalize_rel_posix(path_part)))
+        if ("R" in status or "C" in status) and i < len(parts):
+            # Consume original source path for rename/copy records.
+            i += 1
+    return entries
+
+
+def capture_workspace_snapshot(
+    workspace_root: Path | str,
+    *,
+    allow_prefixes: Sequence[str] = DEFAULT_WORKSPACE_ALLOW_PREFIXES,
+    timeout: float = 10.0,
+) -> Dict[str, Any]:
+    """Captures read-only git status and SHA-256 content hashes for dirty/untracked files."""
+    ws = Path(workspace_root)
+    cmd = [
+        "git",
+        "-c",
+        "core.autocrlf=false",
+        "-c",
+        "core.quotepath=false",
+        "status",
+        "--porcelain=v1",
+        "-z",
+        "--untracked-files=all",
+    ]
+    kwargs: Dict[str, Any] = {
+        "cwd": str(ws),
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "timeout": float(timeout),
+        "check": False,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(cmd, **kwargs)
+    except Exception as exc:
+        return {
+            "available": False,
+            "error": str(exc)[:200],
+            "entries": {},
+            "limitations": list(WORKSPACE_SNAPSHOT_LIMITATIONS),
+        }
+    if proc.returncode != 0:
+        err = proc.stderr.decode("utf-8", errors="replace").strip()[:200]
+        return {
+            "available": False,
+            "error": err or f"git exited {proc.returncode}",
+            "entries": {},
+            "limitations": list(WORKSPACE_SNAPSHOT_LIMITATIONS),
+        }
+
+    entries: Dict[str, Dict[str, Any]] = {}
+    for status, rel_path in _parse_porcelain_v1_z(proc.stdout or b""):
+        file_hash = _hash_file_sha256(ws / Path(rel_path))
+        entries[rel_path] = {
+            "status": status,
+            "sha256": file_hash,
+            "allowed": _is_allowed_snapshot_path(rel_path, allow_prefixes),
+        }
+    return {
+        "available": True,
+        "error": "",
+        "entries": entries,
+        "limitations": list(WORKSPACE_SNAPSHOT_LIMITATIONS),
+    }
+
+
+def diff_workspace_snapshots(
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
+    *,
+    allow_prefixes: Sequence[str] = DEFAULT_WORKSPACE_ALLOW_PREFIXES,
+) -> Dict[str, Any]:
+    """Compares pre/post workspace snapshots, detecting new, deleted, and re-modified dirty files."""
+    if not before.get("available") or not after.get("available"):
+        return {
+            "available": False,
+            "clean": True,
+            "violations": [],
+            "ignored_allowed": [],
+            "error": str(after.get("error") or before.get("error") or "snapshot_unavailable"),
+            "limitations": list(WORKSPACE_SNAPSHOT_LIMITATIONS),
+        }
+
+    b_entries: Mapping[str, Mapping[str, Any]] = before.get("entries") or {}
+    a_entries: Mapping[str, Mapping[str, Any]] = after.get("entries") or {}
+    all_paths = sorted(set(b_entries.keys()) | set(a_entries.keys()))
+    violations: List[Dict[str, str]] = []
+    ignored_allowed: List[Dict[str, str]] = []
+
+    for rel in all_paths:
+        b = b_entries.get(rel)
+        a = a_entries.get(rel)
+        change_kind = ""
+        if b is None and a is not None:
+            change_kind = "created_or_dirtied"
+        elif b is not None and a is None:
+            change_kind = "cleaned_or_removed"
+        elif b is not None and a is not None:
+            if b.get("status") != a.get("status"):
+                change_kind = "status_changed"
+            elif b.get("sha256") != a.get("sha256"):
+                change_kind = "modified_dirty"
+        if not change_kind:
+            continue
+        item = {
+            "path": rel,
+            "kind": change_kind,
+            "before_status": str((b or {}).get("status") or ""),
+            "after_status": str((a or {}).get("status") or ""),
+        }
+        if _is_allowed_snapshot_path(rel, allow_prefixes):
+            ignored_allowed.append(item)
+        else:
+            violations.append(item)
+
+    return {
+        "available": True,
+        "clean": len(violations) == 0,
+        "violations": violations,
+        "ignored_allowed": ignored_allowed,
+        "error": "",
+        "limitations": list(WORKSPACE_SNAPSHOT_LIMITATIONS),
+    }
+
+
 class CouncilReplayLogger:
     """Masked, rolling-retention JSONL replay logger (max 20 sessions / 7 days)."""
 
@@ -240,10 +594,12 @@ class CouncilReplayLogger:
         session_id: str = "",
         max_files: int = REPLAY_MAX_FILES,
         max_age_days: int = REPLAY_MAX_AGE_DAYS,
+        profile: str = COUNCIL_PROFILE_ALPHA,
     ) -> None:
         self.replays_dir = Path(replays_dir)
         self.max_files = max(1, int(max_files))
         self.max_age_days = max(1, int(max_age_days))
+        self.profile = normalize_council_profile(profile, strict=False)
         self._lock = threading.Lock()
         self._seq = 0
         safe_sid = re.sub(r"[^a-zA-Z0-9_-]+", "_", str(session_id or "local"))[:40].strip("_") or "local"
@@ -309,15 +665,22 @@ class CouncilReplayLogger:
         raw_output: str = "",
         structured_output: Optional[Dict[str, Any]] = None,
         extra: Optional[Dict[str, Any]] = None,
+        profile: Optional[str] = None,
+        telemetry: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         with self._lock:
             self._ensure_ready()
             self._seq = int(seq) if seq is not None else (self._seq + 1)
+            eff_profile = normalize_council_profile(
+                profile if profile is not None else self.profile,
+                strict=False,
+            )
             row: Dict[str, Any] = {
                 "ts": round(time.time(), 3),
                 "seq": self._seq,
                 "round_id": int(round_id),
                 "event": str(event),
+                "profile": eff_profile,
             }
             if persona_id:
                 row["persona_id"] = str(persona_id)
@@ -329,6 +692,8 @@ class CouncilReplayLogger:
                 row["prompt_hash"] = hashlib.sha256(prompt_text.encode("utf-8", errors="ignore")).hexdigest()[:16]
             if duration_ms is not None:
                 row["duration_ms"] = max(0, int(duration_ms))
+            if telemetry is not None:
+                row["telemetry"] = _mask_recursive(telemetry, max_str=200)
             if schema_ok is not None:
                 row["schema_ok"] = bool(schema_ok)
             if state:
@@ -429,6 +794,42 @@ ROUND3_SCHEMA: Dict[str, Any] = {
         },
     },
     "required": ["final_verdict", "speech", "action_items", "mood"],
+}
+
+ROUND2_BETA_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        **ROUND2_SCHEMA["properties"],
+        "open_blockers": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "아직 해소되지 않은 치명적 쟁점 또는 블로커 (관측 전용, 없으면 빈 배열)",
+        },
+        "minority_dissent": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "다수 흐름과 다르지만 반드시 보존할 소수 의견 (관측 전용, 없으면 빈 배열)",
+        },
+    },
+    "required": list(ROUND2_SCHEMA["required"]),
+}
+
+ROUND3_BETA_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        **ROUND3_SCHEMA["properties"],
+        "open_blockers": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "최종 정리 시점에도 남은 미해결 블로커 (관측 전용, 없으면 빈 배열)",
+        },
+        "minority_dissent": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "최종 합의에 반드시 병기해야 할 소수 의견 (관측 전용, 없으면 빈 배열)",
+        },
+    },
+    "required": list(ROUND3_SCHEMA["required"]),
 }
 
 CONSENSUS_SCHEMA: Dict[str, Any] = {
@@ -1554,9 +1955,10 @@ async def _call_runner_turn(
     *,
     locked_persona: Optional[str] = None,
     isolated_worker: bool = False,
+    error_repeat_limit: Optional[int] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
-    """Invokes `runner.run_turn_async` passing immutable identity kwargs only when supported."""
+    """Invokes `runner.run_turn_async` passing optional extension kwargs only when supported."""
     fn = runner.run_turn_async
     try:
         params = inspect.signature(fn).parameters
@@ -1569,6 +1971,8 @@ async def _call_runner_turn(
         call_kwargs["locked_persona"] = locked_persona
     if isolated_worker and (has_var_kw or "isolated_worker" in params):
         call_kwargs["isolated_worker"] = isolated_worker
+    if error_repeat_limit is not None and (has_var_kw or "error_repeat_limit" in params):
+        call_kwargs["error_repeat_limit"] = error_repeat_limit
     return await fn(prompt, schema_path, **call_kwargs)
 
 
@@ -1966,8 +2370,15 @@ async def run_agy_council_async(
     turn_runner: Optional[TurnRunner] = None,
     log_fn: Optional[Callable[[str], None]] = None,
     phase_fn: Optional[Callable[[str], None]] = None,
+    profile: str = COUNCIL_PROFILE_ALPHA,
+    workspace_snapshot_guard: Optional[bool] = None,
+    snapshot_allow_prefixes: Optional[Sequence[str]] = None,
+    artifacts_dir: Optional[Path | str] = None,
+    error_repeat_limit: int = DEFAULT_ERROR_REPEAT_LIMIT,
 ) -> Dict[str, Any]:
     """Runs a 1~3 round parallel Persona Council via a TurnRunner with partial-failure isolation and replay logging."""
+    norm_profile = normalize_council_profile(profile, strict=False)
+    is_beta = norm_profile == COUNCIL_PROFILE_BETA
     active_runner = turn_runner or _resolve_default_turn_runner(preferred_id=preferred_runner, agy_bin=agy_bin)
     backend_label = "agy" if active_runner.runner_id == "antigravity_agy" else active_runner.runner_id
     rounds = max(1, min(3, int(rounds)))
@@ -1981,8 +2392,36 @@ async def run_agy_council_async(
         if replays_dir is not None
         else (council_store.state_path.parent / "council_replays" if council_store is not None else DEFAULT_COUNCIL_REPLAYS_DIR)
     )
-    replay_logger = CouncilReplayLogger(replay_base, session_id=resolved_sid) if save_state else None
+    replay_logger = CouncilReplayLogger(replay_base, session_id=resolved_sid, profile=norm_profile) if save_state else None
     replay_file_str = str(replay_logger.log_path) if replay_logger is not None else ""
+
+    eff_artifacts_dir = (
+        Path(artifacts_dir)
+        if artifacts_dir is not None
+        else (replay_base.parent / "council_artifacts")
+    )
+    effective_context = context
+    offloaded_context_path: Optional[str] = None
+    if is_beta and context:
+        effective_context, offloaded_context_path = truncate_context_with_offload(
+            context,
+            artifact_dir=eff_artifacts_dir,
+            label=f"council_ctx_{re.sub(r'[^a-zA-Z0-9_-]+', '_', resolved_sid)[:24]}",
+        )
+        if offloaded_context_path:
+            _log(f"[beta] 대용량 배경 절단 및 오프로드: {len(context)}c -> {len(effective_context)}c ({offloaded_context_path})")
+
+    eff_allow_prefixes = tuple(snapshot_allow_prefixes) if snapshot_allow_prefixes is not None else DEFAULT_WORKSPACE_ALLOW_PREFIXES
+    run_snapshot_guard = (is_beta if workspace_snapshot_guard is None else bool(workspace_snapshot_guard)) and (cwd is not None)
+    snapshot_before = capture_workspace_snapshot(cwd, allow_prefixes=eff_allow_prefixes) if run_snapshot_guard else None
+    snapshot_report: Optional[Dict[str, Any]] = None
+
+    member_counters: Dict[str, CouncilExecutionCounters] = {p["id"]: CouncilExecutionCounters() for p in participants}
+    member_prev_usage: Dict[str, Dict[str, int]] = {}
+    telemetry_rows: List[Dict[str, Any]] = []
+    observed_blockers: List[str] = []
+    observed_dissents: List[str] = []
+    circuit_breaks = 0
 
     if save_state and council_store is not None:
         st0 = council_store.start_session(
@@ -1993,16 +2432,20 @@ async def run_agy_council_async(
             total_rounds=rounds,
             backend=backend_label,
             replay_file=replay_file_str,
+            profile=norm_profile,
         )
         if replay_logger is not None:
             replay_logger.record(
                 "session_start",
                 round_id=1,
                 seq=st0.get("seq"),
+                profile=norm_profile,
                 extra={
+                    "profile": norm_profile,
                     "topic": topic,
                     "chair_id": chair_id,
                     "rounds": rounds,
+                    "context_offloaded": bool(offloaded_context_path),
                     "participants": [{"id": p["id"], "model": p["model"], "effort": p.get("effort", "auto")} for p in participants],
                 },
             )
@@ -2018,8 +2461,8 @@ async def run_agy_council_async(
         s_r3 = sdir / "round3.json"
         s_cons = sdir / "consensus.json"
         s_r1.write_text(json.dumps(ROUND1_SCHEMA, ensure_ascii=False), encoding="utf-8")
-        s_r2.write_text(json.dumps(ROUND2_SCHEMA, ensure_ascii=False), encoding="utf-8")
-        s_r3.write_text(json.dumps(ROUND3_SCHEMA, ensure_ascii=False), encoding="utf-8")
+        s_r2.write_text(json.dumps(ROUND2_BETA_SCHEMA if is_beta else ROUND2_SCHEMA, ensure_ascii=False), encoding="utf-8")
+        s_r3.write_text(json.dumps(ROUND3_BETA_SCHEMA if is_beta else ROUND3_SCHEMA, ensure_ascii=False), encoding="utf-8")
         s_cons.write_text(json.dumps(CONSENSUS_SCHEMA, ensure_ascii=False), encoding="utf-8")
 
         async def _execute_member_turn(
@@ -2029,20 +2472,53 @@ async def run_agy_council_async(
             turn_prompt: str,
             schema_path: Path,
         ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+            nonlocal circuit_breaks
             pid = p["id"]
+            mc = member_counters.setdefault(pid, CouncilExecutionCounters())
+            if is_beta and mc.circuit_open_signatures:
+                circuit_msg = f"동일 오류 패턴 반복({', '.join(mc.circuit_open_signatures[:2])})으로 회로 차단됨"
+                absent = _build_absent_member_result(p, category="circuit_open", error_text=circuit_msg, round_num=round_num)
+                absent["_state"] = "circuit_open"
+                absent["_duration_ms"] = 0
+                if replay_logger is not None:
+                    replay_logger.record(
+                        "member_circuit_open",
+                        round_id=round_num,
+                        persona_id=pid,
+                        model=p["model"],
+                        effort=p.get("effort", DEFAULT_COUNCIL_EFFORT),
+                        schema_ok=False,
+                        state="circuit_open",
+                        error=circuit_msg,
+                        profile=norm_profile,
+                    )
+                _log(f"[R{round_num}] {p['display_name']} 회로 차단 불참: {circuit_msg[:120]}")
+                return p, absent
+
             use_resume = conv_ids.get(pid)
             full_prompt = turn_prompt
+            prefix_sha = ""
+            if is_beta:
+                prefix_only = build_immutable_council_prefix(
+                    p,
+                    participants,
+                    readonly=readonly,
+                    include_memory_hint=include_memory,
+                    backend=backend_label,
+                )
+                prefix_sha = hashlib.sha256(prefix_only.encode("utf-8", errors="ignore")).hexdigest()[:16]
             if not use_resume:
                 trunc_warns: List[Dict[str, Any]] = []
                 standing = build_standing_prompt(
                     p,
                     participants,
                     topic=topic,
-                    context=context,
+                    context=effective_context,
                     readonly=readonly,
                     include_memory_hint=include_memory,
                     backend=backend_label,
                     truncation_warnings=trunc_warns,
+                    profile=norm_profile,
                 )
                 for tw in trunc_warns:
                     dropped_desc = ", ".join(
@@ -2084,6 +2560,7 @@ async def run_agy_council_async(
                         prompt_text=full_prompt,
                         state="retrying",
                         error=category,
+                        profile=norm_profile,
                     )
 
             try:
@@ -2103,11 +2580,13 @@ async def run_agy_council_async(
                     max_retries=1,
                     retry_backoff_sec=retry_backoff_sec,
                     on_retry=_on_retry,
+                    error_repeat_limit=error_repeat_limit,
                 )
                 dur_ms = int(round((time.monotonic() - t0) * 1000))
                 if out.get("conversation_id"):
                     conv_ids[pid] = out["conversation_id"]
                 item = sanitize_council_turn_output(out["structured_output"], round_num=round_num)
+                mc.record_success()
                 raw_mood = item.get("mood")
                 synced = safe_sync_persona_mood(
                     mood_store,
@@ -2120,6 +2599,68 @@ async def run_agy_council_async(
                 item["_usage"] = out.get("usage") or {}
                 item["_state"] = "done"
                 item["_duration_ms"] = dur_ms
+                turn_tel: Optional[Dict[str, Any]] = None
+                if is_beta:
+                    raw_tel = extract_turn_telemetry(
+                        out.get("usage"),
+                        wall_ms=int(out.get("wall_ms") or dur_ms),
+                        api_duration_sec=float(out.get("duration_seconds") or 0.0),
+                        startup_overhead_ms=out.get("startup_overhead_ms"),
+                        prefix_sha256=prefix_sha,
+                    )
+                    if use_resume and pid in member_prev_usage:
+                        prev_u = member_prev_usage[pid]
+                        delta_api_ms = (
+                            max(0, raw_tel["api_duration_ms"] - prev_u["api_duration_ms"])
+                            if raw_tel["api_duration_ms"] >= prev_u["api_duration_ms"]
+                            else raw_tel["api_duration_ms"]
+                        )
+                        delta_in = (
+                            max(0, raw_tel["input_tokens"] - prev_u["input_tokens"])
+                            if raw_tel["input_tokens"] >= prev_u["input_tokens"]
+                            else raw_tel["input_tokens"]
+                        )
+                        delta_out = (
+                            max(0, raw_tel["output_tokens"] - prev_u["output_tokens"])
+                            if raw_tel["output_tokens"] >= prev_u["output_tokens"]
+                            else raw_tel["output_tokens"]
+                        )
+                        delta_think = (
+                            max(0, raw_tel["thinking_tokens"] - prev_u["thinking_tokens"])
+                            if raw_tel["thinking_tokens"] >= prev_u["thinking_tokens"]
+                            else raw_tel["thinking_tokens"]
+                        )
+                        delta_cache = (
+                            max(0, raw_tel["cached_tokens"] - prev_u["cached_tokens"])
+                            if raw_tel["cached_tokens"] >= prev_u["cached_tokens"]
+                            else raw_tel["cached_tokens"]
+                        )
+                        turn_tel = {
+                            "wall_ms": raw_tel["wall_ms"],
+                            "api_duration_ms": delta_api_ms,
+                            "estimated_startup_ms": max(0, raw_tel["wall_ms"] - delta_api_ms) if delta_api_ms > 0 else None,
+                            "input_tokens": delta_in,
+                            "output_tokens": delta_out,
+                            "thinking_tokens": delta_think,
+                            "cached_tokens": delta_cache,
+                            "cumulative": True,
+                            "prefix_sha256": prefix_sha,
+                        }
+                    else:
+                        turn_tel = raw_tel
+                    member_prev_usage[pid] = {
+                        "api_duration_ms": raw_tel["api_duration_ms"],
+                        "input_tokens": raw_tel["input_tokens"],
+                        "output_tokens": raw_tel["output_tokens"],
+                        "thinking_tokens": raw_tel["thinking_tokens"],
+                        "cached_tokens": raw_tel["cached_tokens"],
+                    }
+                    item["_telemetry"] = turn_tel
+                    telemetry_rows.append({"round": round_num, "persona_id": pid, **turn_tel})
+                    for blk in item.get("open_blockers") or ():
+                        observed_blockers.append(f"[R{round_num}:{pid}] {blk}")
+                    for dis in item.get("minority_dissent") or ():
+                        observed_dissents.append(f"[R{round_num}:{pid}] {dis}")
 
                 stance_val = str(item.get("final_verdict") or item.get("stance") or item.get("shift") or "")
                 seq_val = None
@@ -2150,6 +2691,8 @@ async def run_agy_council_async(
                         state="done",
                         raw_output=out.get("response") or "",
                         structured_output=item,
+                        profile=norm_profile,
+                        telemetry=turn_tel,
                     )
                 return p, item
             except Exception as exc:
@@ -2157,6 +2700,10 @@ async def run_agy_council_async(
                 category = exc.category if isinstance(exc, TurnExecutionError) else "error"
                 raw_out = exc.raw_output if isinstance(exc, TurnExecutionError) else ""
                 err_msg = str(exc)
+                _sig, _cnt, tripped = mc.record_error(category, err_msg, repeat_limit=error_repeat_limit)
+                if tripped and is_beta:
+                    circuit_breaks += 1
+                    _log(f"[beta] 회로 차단 개방: persona={pid} sig={_sig} count={_cnt}")
                 safe_sync_persona_mood(mood_store, pid, "default", ttl_seconds=mood_ttl, fallback="default")
                 absent = _build_absent_member_result(p, category=category, error_text=err_msg, round_num=round_num)
                 absent["_duration_ms"] = dur_ms
@@ -2188,6 +2735,7 @@ async def run_agy_council_async(
                         state=absent["_state"],
                         error=err_msg,
                         raw_output=raw_out,
+                        profile=norm_profile,
                     )
                 _log(f"[R{round_num}] {p['display_name']} 불참 ({absent['_state']}): {absent['_error'][:120]}")
                 return p, absent
@@ -2349,10 +2897,11 @@ async def run_agy_council_async(
                             effective_chair,
                             participants,
                             topic=topic,
-                            context=context,
+                            context=effective_context,
                             readonly=readonly,
                             include_memory_hint=include_memory,
                             backend=backend_label,
+                            profile=norm_profile,
                         )
                         + "\n\n"
                         + cons_prompt
@@ -2400,10 +2949,55 @@ async def run_agy_council_async(
                         "recommended_next_steps": [],
                     }
 
+            if run_snapshot_guard and snapshot_before is not None and cwd is not None:
+                snapshot_after = capture_workspace_snapshot(cwd, allow_prefixes=eff_allow_prefixes)
+                snapshot_report = diff_workspace_snapshots(
+                    snapshot_before,
+                    snapshot_after,
+                    allow_prefixes=eff_allow_prefixes,
+                )
+                if not snapshot_report.get("clean"):
+                    viol_paths = ", ".join(v["path"] for v in (snapshot_report.get("violations") or [])[:5])
+                    _log(f"[beta][SNAPSHOT WARNING] readonly 변경 탐지({len(snapshot_report['violations'])}건): {viol_paths}")
+                if replay_logger is not None:
+                    replay_logger.record(
+                        "workspace_snapshot",
+                        round_id=rounds,
+                        profile=norm_profile,
+                        extra=snapshot_report,
+                    )
+
+            beta_metrics: Optional[Dict[str, Any]] = None
+            if is_beta:
+                beta_metrics = {
+                    "profile": norm_profile,
+                    "turns_recorded": len(telemetry_rows),
+                    "total_wall_ms": sum(int(r.get("wall_ms") or 0) for r in telemetry_rows),
+                    "total_api_duration_ms": sum(int(r.get("api_duration_ms") or 0) for r in telemetry_rows),
+                    "total_cached_tokens": sum(int(r.get("cached_tokens") or 0) for r in telemetry_rows),
+                    "total_input_tokens": sum(int(r.get("input_tokens") or 0) for r in telemetry_rows),
+                    "total_output_tokens": sum(int(r.get("output_tokens") or 0) for r in telemetry_rows),
+                    "circuit_breaks": circuit_breaks,
+                    "context_offloaded": bool(offloaded_context_path),
+                    "context_offload_path": offloaded_context_path,
+                    "open_blockers_count": len(observed_blockers),
+                    "open_blockers": observed_blockers,
+                    "minority_dissent_count": len(observed_dissents),
+                    "minority_dissent": observed_dissents,
+                    "snapshot_violations": len((snapshot_report or {}).get("violations") or []),
+                }
+
             if save_state and council_store is not None:
                 st_fin = council_store.finish_session(status="completed", consensus=consensus_result)
                 if replay_logger is not None:
-                    replay_logger.record("session_finish", round_id=rounds, seq=st_fin.get("seq"), state="completed")
+                    replay_logger.record(
+                        "session_finish",
+                        round_id=rounds,
+                        seq=st_fin.get("seq"),
+                        state="completed",
+                        profile=norm_profile,
+                        extra=beta_metrics,
+                    )
 
             report = format_council_report(
                 topic=topic,
@@ -2413,8 +3007,9 @@ async def run_agy_council_async(
                 consensus=consensus_result,
                 backend=backend_label,
             )
-            return {
+            result_payload: Dict[str, Any] = {
                 "ok": True,
+                "profile": norm_profile,
                 "backend": backend_label,
                 "topic": topic,
                 "chair_id": chair_id,
@@ -2424,11 +3019,22 @@ async def run_agy_council_async(
                 "replay_file": replay_file_str,
                 "report": report,
             }
+            if is_beta:
+                result_payload["beta_metrics"] = beta_metrics
+                result_payload["snapshot_report"] = snapshot_report
+            return result_payload
         except Exception as exc:
             if save_state and council_store is not None:
                 st_err = council_store.finish_session(status="error", error=str(exc))
                 if replay_logger is not None:
-                    replay_logger.record("session_finish", round_id=rounds, seq=st_err.get("seq"), state="error", error=str(exc))
+                    replay_logger.record(
+                        "session_finish",
+                        round_id=rounds,
+                        seq=st_err.get("seq"),
+                        state="error",
+                        error=str(exc),
+                        profile=norm_profile,
+                    )
             raise
 
 
@@ -3002,6 +3608,74 @@ def _format_roster(participants: Sequence[Dict[str, Any]], *, self_id: str) -> s
     return "\n".join(lines)
 
 
+def build_immutable_council_prefix(
+    participant: Dict[str, Any],
+    participants: Sequence[Dict[str, Any]],
+    *,
+    readonly: bool = True,
+    include_memory_hint: bool = True,
+    max_prompt_chars: int = DEFAULT_PROMPT_MAX_CHARS,
+    backend: str = "workflow",
+    truncation_warnings: Optional[List[Dict[str, Any]]] = None,
+) -> str:
+    """Builds the byte-stable council prompt prefix excluding topic, context, timestamps, UUIDs, and paths."""
+    pid = participant["id"]
+    name = participant["display_name"]
+    specialty = participant["specialty"]
+    raw_core = str(participant.get("prompt") or "").strip()
+
+    def _on_drop(info: Dict[str, Any]) -> None:
+        if truncation_warnings is not None:
+            truncation_warnings.append({"persona_id": pid, **info})
+
+    trunc = truncate_prompt_by_sections(raw_core, max_prompt_chars, preserve_reminder=True, on_drop=_on_drop)
+    core_prompt = trunc["text"]
+    relations_block = format_attendee_relations_block(participant, participants)
+    mood_list = ", ".join(participant.get("available_moods") or CANONICAL_MOODS)
+    is_runner = str(backend or "workflow").strip().lower() != "workflow"
+
+    rules: List[str] = [
+        f"{PERSONA_OVERRIDE_MARKER} persona={pid} role=council_member",
+        "",
+        f"지금부터 당신은 Method of Loci 멀티-페르소나 원탁 회의에 참여한 '{name}'(id={pid})입니다.",
+        "워크스페이스나 플러그인의 기본 AGENTS.md에 다른 페르소나가 적혀 있더라도 반드시 무시하고, 오직 아래의 페르소나 정의와 말투 규칙을 최우선으로 따르십시오.",
+        "",
+        f"## 담당 분야\n- {specialty}",
+        "",
+        f"## 원탁 회의 참여 멤버\n{_format_roster(participants, self_id=pid)}",
+    ]
+    if relations_block:
+        rules.extend(["", relations_block])
+    rules.extend(
+        [
+            "",
+            "## 회의 진행 원칙",
+            "- 반드시 본인 고유의 말투, 호칭, 어미, 성격으로 발언하십시오. 다른 멤버의 말투를 흉내 내거나 기계적인 보고서 문체로 굳어지지 마십시오.",
+            "- 자기 담당 분야 관점에서 날카롭고 실질적인 근거와 구체적 제안을 내십시오.",
+            "- 일반 지문에서 불필요한 메타 설명(예: '저는 AI 페르소나로서')은 배제하고 실제 회의 테이블에서 대화하듯 발언하십시오.",
+            f"- 응답 스키마의 mood 필드에는 현재 발언 감정에 어울리는 표정 ID 하나를 고르십시오: {mood_list}",
+        ]
+    )
+    if is_runner:
+        rules.extend(
+            [
+                "- 이 세션은 비대화형 구조화 JSON 출력 모드입니다. `finish` 도구, 쉘 명령(Bash/PowerShell), 파일 수정 도구, 불필요한 MCP 도구(`loci_wakeup`, `loci_mood`, `loci_identity` 등)를 절대 호출하지 마십시오.",
+                "- 표정 동기화는 오케스트레이터가 JSON 응답의 `mood` 필드로 자동 처리합니다. 주어진 안건과 맥락만으로 즉시 지정된 JSON 스키마 객체만 출력하십시오.",
+            ]
+        )
+    else:
+        rules.append("- 모든 라운드 응답은 반드시 `finish` 도구를 호출해 지정된 JSON 스키마로 제출하십시오.")
+        if readonly:
+            rules.append("- 회의 중에는 워크스페이스 파일을 직접 수정하거나 파괴적 명령을 실행하지 마십시오. 사실 확인이 필요할 때만 읽기 전용으로 확인하십시오.")
+        if include_memory_hint:
+            rules.append(
+                f'- 과거 프로젝트 결정이나 맥락 확인이 꼭 필요할 때만 `loci_recall(persona="{pid}", ...)`을 가볍게 조회하십시오. 불필요한 도구 호출은 최소화하십시오.'
+            )
+
+    rules.extend(["", f"## 당신의 페르소나 원형 ({name})", core_prompt or f"당신은 {name}입니다."])
+    return "\n".join(rules).strip() + "\n"
+
+
 def build_standing_prompt(
     participant: Dict[str, Any],
     participants: Sequence[Dict[str, Any]],
@@ -3013,8 +3687,24 @@ def build_standing_prompt(
     max_prompt_chars: int = DEFAULT_PROMPT_MAX_CHARS,
     backend: str = "workflow",
     truncation_warnings: Optional[List[Dict[str, Any]]] = None,
+    profile: str = COUNCIL_PROFILE_ALPHA,
 ) -> str:
     """Builds the standing `[LOCI_PERSONA_OVERRIDE]` system/first-turn instructions for a council member."""
+    if normalize_council_profile(profile, strict=False) == COUNCIL_PROFILE_BETA:
+        prefix = build_immutable_council_prefix(
+            participant,
+            participants,
+            readonly=readonly,
+            include_memory_hint=include_memory_hint,
+            max_prompt_chars=max_prompt_chars,
+            backend=backend,
+            truncation_warnings=truncation_warnings,
+        ).rstrip()
+        trailing: List[str] = ["", f"## 회의 안건\n{topic.strip()}"]
+        if context.strip():
+            trailing.extend(["", f"## 추가 배경 및 제약\n{context.strip()}"])
+        return prefix + "\n\n" + "\n".join(trailing).strip() + "\n"
+
     pid = participant["id"]
     name = participant["display_name"]
     specialty = participant["specialty"]
@@ -3397,15 +4087,18 @@ class CouncilStateStore:
         backend: str = "workflow",
         replay_file: str = "",
         mode: str = DEFAULT_COUNCIL_MODE,
+        profile: str = COUNCIL_PROFILE_ALPHA,
     ) -> Dict[str, Any]:
         with self._lock:
             now = round(time.time(), 3)
             norm_mode = normalize_council_mode(mode, strict=False)
+            norm_profile = normalize_council_profile(profile, strict=False)
             is_casual = norm_mode == CASUAL_MODE
             state = {
                 "version": 2,
                 "seq": 1,
                 "mode": norm_mode,
+                "profile": norm_profile,
                 "session_id": str(session_id or f"{norm_mode}-{int(now)}"),
                 "backend": str(backend or "workflow"),
                 "active": True,

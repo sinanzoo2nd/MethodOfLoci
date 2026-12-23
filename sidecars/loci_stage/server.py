@@ -914,6 +914,7 @@ class SidecarState:
         casual_effort: Optional[str] = None,
         casual_max_speakers: Optional[int] = None,
         inject_memory: Optional[bool] = None,
+        profile: Optional[str] = None,
     ) -> Dict[str, Any]:
         with self._switch_lock:
             prefs = self.store.set_council_prefs(
@@ -924,6 +925,7 @@ class SidecarState:
                 casual_effort=casual_effort,
                 casual_max_speakers=casual_max_speakers,
                 inject_memory=inject_memory,
+                profile=profile,
             )
             out = {
                 "ok": True,
@@ -1759,6 +1761,12 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                         if not isinstance(raw_inject_mem, bool):
                             raise ValueError("inject_memory must be a boolean")
                         parsed_inject_mem = raw_inject_mem
+                    raw_profile = body.get("profile") if "profile" in body else None
+                    parsed_profile: Optional[str] = None
+                    if raw_profile is not None:
+                        if not isinstance(raw_profile, str) or not raw_profile.strip():
+                            raise ValueError("profile must be 'alpha' or 'beta'")
+                        parsed_profile = raw_profile.strip()
                     res = state.update_council_prefs(
                         enabled=raw_enabled,
                         mode=parsed_mode,
@@ -1767,6 +1775,7 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                         casual_effort=parsed_casual_effort,
                         casual_max_speakers=parsed_max_sp,
                         inject_memory=parsed_inject_mem,
+                        profile=parsed_profile,
                     )
                     self._send_json(res, status=200)
                 except ValueError as exc:

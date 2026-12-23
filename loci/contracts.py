@@ -7,11 +7,43 @@ integrations under `addons/<id>/` implement them.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, Optional, Protocol, runtime_checkable
 
 from .registry import DEFAULT_COUNCIL_EFFORT, DEFAULT_COUNCIL_MODEL
+
+_ERR_WIN_PATH_RE = re.compile(r"[a-zA-Z]:[\\/][^\s'\"`,;)]+")
+_ERR_POSIX_PATH_RE = re.compile(r"(?<!:)/(?:[A-Za-z0-9._-]+/)+[A-Za-z0-9._-]+")
+_ERR_HEX_RE = re.compile(r"\b0x[0-9a-fA-F]+\b")
+_ERR_UUID_RE = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+_ERR_ISO_TS_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
+)
+_ERR_NUM_RE = re.compile(r"\b\d+\b")
+
+
+def normalize_error_signature(category: str, error_text: str, *, max_len: int = 180) -> str:
+    """Produces a deterministic cross-platform error signature for repeat-failure detection."""
+    cat = str(category or "error").strip().lower() or "error"
+    txt = str(error_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not txt:
+        return f"{cat}:<empty>"
+    cleaned = _ERR_ISO_TS_RE.sub("<TS>", txt)
+    cleaned = _ERR_UUID_RE.sub("<UUID>", cleaned)
+    cleaned = _ERR_WIN_PATH_RE.sub("<PATH>", cleaned)
+    cleaned = _ERR_POSIX_PATH_RE.sub("<PATH>", cleaned)
+    cleaned = _ERR_HEX_RE.sub("<HEX>", cleaned)
+    cleaned = _ERR_NUM_RE.sub("<N>", cleaned)
+    cleaned = re.sub(r"<PATH>(?::<N>)+", "<PATH>", cleaned)
+    first_lines = " ".join(line.strip() for line in cleaned.splitlines()[:3] if line.strip())
+    first_lines = re.sub(r"\s+", " ", first_lines).strip()
+    if not first_lines:
+        return f"{cat}:<empty>"
+    return f"{cat}:{first_lines[:max(20, int(max_len))]}"
 
 
 class TurnExecutionError(RuntimeError):
@@ -238,4 +270,5 @@ __all__ = [
     "StageHostProvider",
     "TurnExecutionError",
     "TurnRunner",
+    "normalize_error_signature",
 ]

@@ -59,12 +59,15 @@ from loci.council import (  # noqa: E402
     CASUAL_MODE_LABEL,
     CASUAL_TURN_SCHEMA,
     CONSENSUS_SCHEMA,
+    COUNCIL_PROFILE_BETA,
     CasualSessionStore,
     CouncilReplayLogger,
     DEFAULT_AGY_TURN_TIMEOUT_SEC,
     DEFAULT_CASUAL_TIMEOUT_SEC,
     ROUND1_SCHEMA,
+    ROUND2_BETA_SCHEMA,
     ROUND2_SCHEMA,
+    ROUND3_BETA_SCHEMA,
     ROUND3_SCHEMA,
     CouncilStateStore,
     _build_absent_member_result,
@@ -76,6 +79,8 @@ from loci.council import (  # noqa: E402
     build_round2_turn_prompt,
     build_round3_turn_prompt,
     build_standing_prompt,
+    capture_workspace_snapshot,
+    diff_workspace_snapshots,
     format_casual_transcript,
     format_council_report,
     format_model_spec_label,
@@ -91,6 +96,7 @@ from loci.council import (  # noqa: E402
     sanitize_casual_turn_output,
     sanitize_council_turn_output,
     summarize_casual_metrics,
+    truncate_context_with_offload,
 )
 from loci.mood import PersonaMoodStore  # noqa: E402
 from loci.registry import (  # noqa: E402
@@ -99,6 +105,7 @@ from loci.registry import (  # noqa: E402
     max_participants_for_mode,
     normalize_casual_effort_pref,
     normalize_council_mode,
+    normalize_council_profile,
 )
 
 personas_dir = Path(str(raw_args.get("personas_dir") or (loci_root / "personas")))
@@ -147,6 +154,15 @@ mode = normalize_council_mode(
     strict=False,
 )
 is_casual = mode == CASUAL_MODE
+
+raw_profile = raw_args.get("profile")
+council_profile = normalize_council_profile(
+    raw_profile if (raw_profile is not None and str(raw_profile).strip()) else stage_council_prefs.get("profile"),
+    strict=False,
+)
+is_beta = council_profile == COUNCIL_PROFILE_BETA
+raw_snap_guard = raw_args.get("workspace_snapshot_guard")
+snapshot_guard_opt = None if raw_snap_guard is None else bool(raw_snap_guard)
 
 raw_rounds = raw_args.get("rounds")
 if raw_rounds is None or str(raw_rounds).strip() == "":
@@ -216,7 +232,8 @@ if is_casual:
     log(f"[{CASUAL_MODE_LABEL} | {active_backend}] 대화: {topic}")
     log(f"[{CASUAL_MODE_LABEL}] 참여({len(participants)}명 · {rounds}R · 사고={casual_effort_pref} · 최대발화={min(len(participants), max_speakers)}명): {roster_line}")
 else:
-    log(f"[Persona Council | {active_backend}] 안건: {topic}")
+    prof_tag = f" · profile={council_profile}" if is_beta else ""
+    log(f"[Persona Council | {active_backend}{prof_tag}] 안건: {topic}")
     log(f"[Persona Council] 참여({len(participants)}명 · {rounds}R · 의장={chair_member['display_name']}): {roster_line}")
 
 session_id = f"{globals().get('CONVERSATION_ID', 'local')}:{globals().get('STEP_INDEX', 0)}"
@@ -503,10 +520,24 @@ elif use_runner:
         preferred_runner=preferred_runner,
         log_fn=log,
         phase_fn=phase,
+        profile=council_profile,
+        workspace_snapshot_guard=snapshot_guard_opt,
+        artifacts_dir=data_dir / "council_artifacts",
     )
     print(runner_res["report"])
 else:
-    replay_logger = CouncilReplayLogger(data_dir / "council_replays", session_id=session_id) if save_state else None
+    eff_context_wf = context_text
+    if is_beta and context_text:
+        eff_context_wf, wf_offload = truncate_context_with_offload(
+            context_text,
+            artifact_dir=data_dir / "council_artifacts",
+            label=f"wf_ctx_{session_id.replace(':', '_')[:24]}",
+        )
+        if wf_offload:
+            log(f"[beta] 대용량 배경 절단 및 오프로드: {len(context_text)}c -> {len(eff_context_wf)}c ({wf_offload})")
+    wf_run_snap = (is_beta if snapshot_guard_opt is None else snapshot_guard_opt)
+    wf_snap_before = capture_workspace_snapshot(Path.cwd()) if wf_run_snap else None
+    replay_logger = CouncilReplayLogger(data_dir / "council_replays", session_id=session_id, profile=council_profile) if save_state else None
     if save_state:
         st0 = council_store.start_session(
             session_id=session_id,
@@ -516,9 +547,10 @@ else:
             total_rounds=rounds,
             backend="workflow",
             replay_file=str(replay_logger.log_path) if replay_logger else "",
+            profile=council_profile,
         )
         if replay_logger is not None:
-            replay_logger.record("session_start", round_id=1, seq=st0.get("seq"), extra={"topic": topic, "rounds": rounds})
+            replay_logger.record("session_start", round_id=1, seq=st0.get("seq"), profile=council_profile, extra={"profile": council_profile, "topic": topic, "rounds": rounds})
 
     # Persistent multi-turn native workflow agents keep prompt & codebase context warm across rounds
     member_agents = {}
@@ -530,9 +562,10 @@ else:
                 p,
                 participants,
                 topic=topic,
-                context=context_text,
+                context=eff_context_wf,
                 readonly=readonly,
                 include_memory_hint=include_memory,
+                profile=council_profile,
             ),
             role=f"{p['display_name']} · {short_spec}",
             type_name="self",
@@ -663,7 +696,7 @@ else:
                         p,
                         2,
                         build_round2_turn_prompt(p, r1_pairs, total_rounds=rounds),
-                        ROUND2_SCHEMA,
+                        ROUND2_BETA_SCHEMA if is_beta else ROUND2_SCHEMA,
                     ),
                 )
             )
@@ -699,7 +732,7 @@ else:
                         p,
                         3,
                         build_round3_turn_prompt(p, final_pairs, total_rounds=rounds),
-                        ROUND3_SCHEMA,
+                        ROUND3_BETA_SCHEMA if is_beta else ROUND3_SCHEMA,
                     ),
                 )
             )
@@ -748,10 +781,19 @@ else:
                     "recommended_next_steps": [],
                 }
 
+        if wf_run_snap and wf_snap_before is not None:
+            wf_snap_after = capture_workspace_snapshot(Path.cwd())
+            wf_snap_report = diff_workspace_snapshots(wf_snap_before, wf_snap_after)
+            if not wf_snap_report.get("clean"):
+                viol_paths = ", ".join(v["path"] for v in (wf_snap_report.get("violations") or [])[:5])
+                log(f"[beta][SNAPSHOT WARNING] readonly 변경 탐지({len(wf_snap_report['violations'])}건): {viol_paths}")
+            if replay_logger is not None:
+                replay_logger.record("workspace_snapshot", round_id=rounds, profile=council_profile, extra=wf_snap_report)
+
         if save_state:
             st_fin = council_store.finish_session(status="completed", consensus=consensus_result)
             if replay_logger is not None:
-                replay_logger.record("session_finish", round_id=rounds, seq=st_fin.get("seq"), state="completed")
+                replay_logger.record("session_finish", round_id=rounds, seq=st_fin.get("seq"), state="completed", profile=council_profile)
 
         report = format_council_report(
             topic=topic,

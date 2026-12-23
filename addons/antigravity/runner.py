@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from loci.contracts import TurnExecutionError
+from loci.contracts import TurnExecutionError, normalize_error_signature
 from loci.prompt_privacy import build_locked_persona_env
 from loci.registry import (
     DEFAULT_COUNCIL_EFFORT,
@@ -427,7 +427,97 @@ def _is_transient_error_text(text: str) -> bool:
     )
 
 
-def parse_agy_json_output(stdout_text: str, stderr_text: str = "") -> Dict[str, Any]:
+def _validate_required_keys(
+    structured: Dict[str, Any],
+    required_keys: Optional[Sequence[str]],
+    *,
+    raw_output: str = "",
+) -> None:
+    if not required_keys:
+        return
+    missing = [str(k) for k in required_keys if str(k) not in structured or structured.get(str(k)) is None]
+    if missing:
+        raise AgyTurnError(
+            f"agy turn missing required structured_output keys: {', '.join(missing)}",
+            category="format_error",
+            retryable=True,
+            raw_output=raw_output[:2000],
+        )
+
+
+def parse_agy_stream_json_output(
+    stdout_text: str,
+    stderr_text: str = "",
+    *,
+    required_keys: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Parses NDJSON (`--output-format stream-json`) safely, flagging truncated lines and missing result events."""
+    raw = str(stdout_text or "")
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    if not lines:
+        detail = (stderr_text or "empty stream-json output").strip()[:300]
+        raise AgyTurnError(
+            f"Failed to parse agy stream-json output: {detail}",
+            category="format_error",
+            retryable=True,
+            raw_output=raw[:2000],
+        )
+
+    events: List[Dict[str, Any]] = []
+    truncated_last = False
+    for idx, ln in enumerate(lines):
+        try:
+            obj = json.loads(ln)
+        except Exception:
+            if idx == len(lines) - 1:
+                truncated_last = True
+                continue
+            raise AgyTurnError(
+                f"Corrupted NDJSON line #{idx + 1} in agy stream-json output",
+                category="format_error",
+                retryable=True,
+                raw_output=raw[:2000],
+            )
+        if isinstance(obj, dict):
+            events.append(obj)
+
+    if truncated_last:
+        raise AgyTurnError(
+            "Truncated trailing NDJSON line in agy stream-json output",
+            category="format_error",
+            retryable=True,
+            raw_output=raw[:2000],
+        )
+
+    result_env: Optional[Dict[str, Any]] = None
+    for ev in reversed(events):
+        ev_type = str(ev.get("type") or "").strip().lower()
+        if ev_type == "result" or "structured_output" in ev or "status" in ev:
+            result_env = ev
+            break
+
+    if result_env is None:
+        raise AgyTurnError(
+            "Missing final result event in agy stream-json output",
+            category="format_error",
+            retryable=True,
+            raw_output=raw[:2000],
+        )
+
+    inner = result_env.get("result") if isinstance(result_env.get("result"), dict) else result_env
+    return parse_agy_json_output(
+        json.dumps(inner, ensure_ascii=False),
+        stderr_text,
+        required_keys=required_keys,
+    )
+
+
+def parse_agy_json_output(
+    stdout_text: str,
+    stderr_text: str = "",
+    *,
+    required_keys: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
     """Parses `agy -p --output-format json` payload and validates structured_output."""
     envelope = _extract_json_object_from_text(stdout_text)
     if envelope is None:
@@ -464,6 +554,12 @@ def parse_agy_json_output(stdout_text: str, stderr_text: str = "") -> Dict[str, 
             retryable=True,
             raw_output=str(envelope.get("response") or stdout_text)[:2000],
         )
+
+    _validate_required_keys(
+        structured,
+        required_keys,
+        raw_output=str(envelope.get("response") or stdout_text),
+    )
 
     usage = envelope.get("usage") if isinstance(envelope.get("usage"), dict) else {}
     return {
@@ -562,6 +658,8 @@ async def run_agy_turn_async(
     locked_persona: Optional[str] = None,
     persona_secret: Optional[str] = None,
     isolated_worker: bool = False,
+    schema_required_keys: Optional[Sequence[str]] = None,
+    error_repeat_limit: int = 2,
 ) -> Dict[str, Any]:
     """Executes one non-interactive `agy -p` turn asynchronously with 1-shot exponential backoff recovery."""
     exe = agy_bin or resolve_agy_executable()
@@ -577,9 +675,22 @@ async def run_agy_turn_async(
     cur_resume = resume_id
     cur_effort = effort
     retries = max(0, int(max_retries))
+    repeat_cap = max(1, int(error_repeat_limit))
     effort_fallback_used = False
+    error_sig_counts: Dict[str, int] = {}
+
+    def _attach_timing(parsed: Dict[str, Any], start_ts: float) -> Dict[str, Any]:
+        wall_ms = int(round((time.monotonic() - start_ts) * 1000))
+        api_dur_sec = float(parsed.get("duration_seconds") or 0.0)
+        api_dur_ms = int(round(max(0.0, api_dur_sec) * 1000))
+        out = dict(parsed)
+        out["wall_ms"] = wall_ms
+        if api_dur_ms > 0:
+            out["startup_overhead_ms"] = max(0, wall_ms - api_dur_ms)
+        return out
 
     for attempt in range(retries + 1):
+        t_attempt = time.monotonic()
         try:
             rc, stdout_text, stderr_text = await _exec_agy_once_async(
                 exe,
@@ -601,6 +712,7 @@ async def run_agy_turn_async(
                 if cur_effort != DEFAULT_COUNCIL_EFFORT and not effort_fallback_used and _is_effort_unsupported_error(err_detail):
                     effort_fallback_used = True
                     cur_effort = DEFAULT_COUNCIL_EFFORT
+                    t_retry = time.monotonic()
                     rc2, stdout2, stderr2 = await _exec_agy_once_async(
                         exe,
                         cur_prompt,
@@ -616,7 +728,10 @@ async def run_agy_turn_async(
                         isolated_worker=isolated_worker,
                     )
                     if rc2 == 0:
-                        return parse_agy_json_output(stdout2, stderr2)
+                        return _attach_timing(
+                            parse_agy_json_output(stdout2, stderr2, required_keys=schema_required_keys),
+                            t_retry,
+                        )
                     env2 = _extract_json_object_from_text(stdout2)
                     err_detail = str(env2["error"]) if (env2 and env2.get("error")) else (stderr2 or stdout2).strip()[:300]
                     rc = rc2
@@ -628,11 +743,18 @@ async def run_agy_turn_async(
                     retryable=is_to or _is_transient_error_text(err_detail),
                     raw_output=(stdout_text or stderr_text)[:2000],
                 )
-            return parse_agy_json_output(stdout_text, stderr_text)
+            return _attach_timing(
+                parse_agy_json_output(stdout_text, stderr_text, required_keys=schema_required_keys),
+                t_attempt,
+            )
         except AgyTurnError as exc:
-            if attempt >= retries or not exc.retryable:
+            sig = normalize_error_signature(exc.category, str(exc))
+            error_sig_counts[sig] = error_sig_counts.get(sig, 0) + 1
+            repeat_tripped = error_sig_counts[sig] >= repeat_cap
+            if attempt >= retries or not exc.retryable or repeat_tripped:
+                suffix = f" [circuit_breaker:{sig}]" if repeat_tripped and attempt < retries else ""
                 raise AgyTurnError(
-                    f"{tag}{exc}" if not str(exc).startswith(tag) else str(exc),
+                    (f"{tag}{exc}" if not str(exc).startswith(tag) else str(exc)) + suffix,
                     category=exc.category,
                     retryable=False,
                     raw_output=exc.raw_output,
@@ -707,6 +829,8 @@ class AgyTurnRunner:
         locked_persona: Optional[str] = None,
         persona_secret: Optional[str] = None,
         isolated_worker: bool = False,
+        schema_required_keys: Optional[Sequence[str]] = None,
+        error_repeat_limit: int = 2,
     ) -> Dict[str, Any]:
         return await run_agy_turn_async(
             prompt,
@@ -725,6 +849,8 @@ class AgyTurnRunner:
             locked_persona=locked_persona,
             persona_secret=persona_secret,
             isolated_worker=isolated_worker,
+            schema_required_keys=schema_required_keys,
+            error_repeat_limit=error_repeat_limit,
         )
 
 
@@ -741,6 +867,7 @@ __all__ = [
     "load_cached_model_catalog",
     "parse_agy_json_output",
     "parse_agy_models_output",
+    "parse_agy_stream_json_output",
     "resolve_agy_executable",
     "run_agy_turn_async",
 ]

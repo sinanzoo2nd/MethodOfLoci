@@ -166,6 +166,8 @@
     councilToggle: $("council-toggle"),
     councilToolbar: $("council-toolbar"),
     councilModeGroup: $("council-mode-group"),
+    councilProfileToolbar: $("council-profile-toolbar"),
+    councilProfileGroup: $("council-profile-group"),
     councilCasualToolbar: $("council-casual-toolbar"),
     councilEffortGroup: $("council-effort-group"),
     councilSpeakersGroup: $("council-speakers-group"),
@@ -610,6 +612,7 @@
       rounds: 3,
       casual_effort: "auto",
       casual_max_speakers: 3,
+      profile: "alpha",
     };
     const live = council.live || { active: false, status: "idle", mode: "council", participants: [] };
     return { prefs, live };
@@ -844,6 +847,7 @@
     const enabled = Boolean(prefs.enabled);
     const mode = String(prefs.mode || "council") === "casual" ? "casual" : "council";
     const isCasual = mode === "casual";
+    const profile = String(prefs.profile || "alpha").toLowerCase() === "beta" ? "beta" : "alpha";
     const liveIsCasual = String(live.mode || mode) === "casual";
     const rounds = Number(prefs.rounds || (isCasual ? 1 : 3));
     const casualEffort = ["auto", "low", "medium", "high"].includes(String(prefs.casual_effort || "auto"))
@@ -964,6 +968,20 @@
       }
     }
 
+    if (els.councilProfileToolbar) {
+      els.councilProfileToolbar.classList.toggle("hidden", isCasual);
+    }
+    if (els.councilProfileGroup) {
+      for (const btn of els.councilProfileGroup.querySelectorAll(".profile-btn")) {
+        const val = String(btn.dataset.profile || "alpha");
+        btn.setAttribute("aria-pressed", val === profile ? "true" : "false");
+        if (state.savingCouncilPrefs) {
+          btn.setAttribute("aria-disabled", "true");
+        } else {
+          btn.removeAttribute("aria-disabled");
+        }
+      }
+    }
     if (els.councilCasualToolbar) {
       els.councilCasualToolbar.classList.toggle("hidden", !isCasual);
     }
@@ -995,9 +1013,10 @@
         els.councilHint.textContent = live.phase || (liveIsCasual ? "티타임 · 일상 수다 진행 중" : "원탁 진행 중");
       } else if (enabled) {
         const warn = effectiveSet.size < 2 ? " · 2명 이상 권장" : "";
+        const profTag = profile === "beta" ? " · 베타 P0" : "";
         els.councilHint.textContent = isCasual
           ? `티타임 · 사고 ${effortLabels[casualEffort] || casualEffort} · 최대 ${casualMaxSpeakers}명 발화${warn}`
-          : `채팅 입력 시 원탁 자동 발동${warn}`;
+          : `채팅 입력 시 원탁 자동 발동${profTag}${warn}`;
       } else {
         const recentLabel = live.mode === "casual" ? "최근 수다 기록 보기 가능" : "최근 발언록 보기 가능";
         els.councilHint.textContent = live.has_detail ? `꺼짐 · ${recentLabel}` : "꺼짐 · 1:1 대화";
@@ -1041,6 +1060,8 @@
         showToast(`티타임 사고 수준: ${effortLabels[patch.casual_effort] || patch.casual_effort}`);
       } else if (typeof patch.casual_max_speakers === "number") {
         showToast(`티타임 최대 발화: ${patch.casual_max_speakers}명`);
+      } else if (typeof patch.profile === "string") {
+        showToast(patch.profile === "beta" ? "원탁 프로필: 베타 (P0 시범)" : "원탁 프로필: 알파 (기존 기준)");
       } else if (Array.isArray(patch.personas)) {
         const count = patch.personas.length || ((state.snap && state.snap.personas && state.snap.personas.length) || 0);
         showToast(`참여 인원: ${count}명`);
@@ -2470,6 +2491,17 @@
         const curPrefs = getCouncilInfo(state.snap).prefs;
         if (curPrefs.mode === nextMode) return;
         saveCouncilPrefs({ mode: nextMode });
+      });
+    }
+  }
+  if (els.councilProfileGroup) {
+    for (const btn of els.councilProfileGroup.querySelectorAll(".profile-btn")) {
+      btn.addEventListener("click", () => {
+        if (btn.getAttribute("aria-disabled") === "true") return;
+        const nextProfile = btn.dataset.profile === "beta" ? "beta" : "alpha";
+        const curPrefs = getCouncilInfo(state.snap).prefs;
+        if (String(curPrefs.profile || "alpha") === nextProfile) return;
+        saveCouncilPrefs({ profile: nextProfile });
       });
     }
   }
