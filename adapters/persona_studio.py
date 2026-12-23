@@ -5307,6 +5307,8 @@ class PersonaStudioApp:
         else:
             self._rebuild_sidebar_rows()
             self._refresh_visuals_tab()
+            if sig[0] != prev_sig[0]:
+                self._refresh_council_preset_card()
             if default_changed:
                 self._set_status(
                     f"SYNCED (EXTERNAL) — 외부에서 '{new_default}' 활성화됨 (편집 중인 내용 유지)"

@@ -1301,6 +1301,40 @@ class TestPersonaStageSidecar(unittest.TestCase):
         self.assertEqual(m_by_fam["Claude"]["five_hour_pct"], 91.0)
         self.assertEqual(m_by_fam["Claude"]["weekly_pct"], 95.0)
 
+    def test_ssot_watcher_publishes_on_external_config_change_and_snapshot_version(self) -> None:
+        import tempfile
+        import time
+        from pathlib import Path
+        from loci import __version__
+        from sidecars.loci_stage.server import SidecarState
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pdir = root / "personas"
+            pdir.mkdir(parents=True)
+            state = SidecarState(
+                personas_dir=pdir,
+                db_path=root / "data" / "palace.db",
+                addons_dir=root / "addons",
+                host_id="neutral",
+            )
+            snap = state.build_snapshot()
+            self.assertEqual(snap["version"], __version__)
+            self.assertEqual(snap["runtime"]["version"], __version__)
+
+            seq_before = state.sse_bus.latest_seq
+            state.start_ssot_watcher(interval_sec=0.1)
+            try:
+                # Simulate external Studio write directly to config.json bypassing HTTP POST
+                state.store.set_council_prefs(profile="beta")
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline and state.sse_bus.latest_seq <= seq_before:
+                    time.sleep(0.05)
+                self.assertGreater(state.sse_bus.latest_seq, seq_before)
+            finally:
+                state.stop_ssot_watcher()
+                state.sse_bus.close()
+
 
 if __name__ == "__main__":
     unittest.main()

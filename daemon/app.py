@@ -257,6 +257,7 @@ class LociDaemon:
             self.state._daemon_shutdown_cb = self.request_shutdown
             self.state._daemon_mode = True
             self.state._shutdown_event = self.shutdown_event
+            self.state.start_ssot_watcher()
 
             # 1. Start exclusive loopback hub/admin listener (8765 or override)
             if self._hub_port_override is not None:
@@ -313,6 +314,11 @@ class LociDaemon:
         """Deterministic shutdown: signal SSE/bridge -> stop listeners -> WAL TRUNCATE -> release lock."""
         with self._stop_lock:
             self.shutdown_event.set()
+            if self.state is not None and hasattr(self.state, "stop_ssot_watcher"):
+                try:
+                    self.state.stop_ssot_watcher()
+                except Exception:
+                    pass
             if self.state is not None and hasattr(self.state, "sse_bus"):
                 try:
                     self.state.sse_bus.close()

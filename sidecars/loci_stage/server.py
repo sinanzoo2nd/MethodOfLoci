@@ -42,6 +42,7 @@ if str(ROOT_DIR) not in sys.path:
     sys.path.insert(0, str(ROOT_DIR))
 
 from loci import (
+    __version__ as LOCI_VERSION,
     DEFAULT_ADDONS_DIR,
     DEFAULT_DB_PATH,
     DEFAULT_LOCAL_HUB_HOST,
@@ -717,6 +718,9 @@ class SidecarState:
         self._daemon_shutdown_cb: Optional[Any] = None
         self._daemon_mode: bool = False
         self._shutdown_event: Optional[threading.Event] = None
+        self._ssot_watch_stop = threading.Event()
+        self._ssot_watch_thread: Optional[threading.Thread] = None
+        self._last_ssot_sig: Optional[Tuple[Tuple[int, int], ...]] = None
 
     def get_preload_js(self) -> str:
         if self._preload_cache is None:
@@ -823,6 +827,7 @@ class SidecarState:
 
         return {
             "ok": True,
+            "version": self._daemon_version or LOCI_VERSION,
             "active_persona": active_info,
             "personas": persona_rows,
             "mood": live_mood,
@@ -842,6 +847,7 @@ class SidecarState:
                 "zero_hook": True,
                 "reasoning_output": False,
                 "visual_management": "studio",
+                "version": self._daemon_version or LOCI_VERSION,
                 "gateway_mode": gateway_mode,
                 "host_id": self.host_provider.host_id,
                 "host_display_name": str(getattr(self.host_provider, "host_display_name", "") or self.host_provider.host_id),
@@ -892,9 +898,59 @@ class SidecarState:
 
     def publish_snapshot_event(self, reason: str = "update") -> str:
         try:
+            self._last_ssot_sig = self._compute_ssot_sig()
             return self.sse_bus.publish("snapshot", {"reason": str(reason or "update")})
         except Exception:
             return ""
+
+    def _compute_ssot_sig(self) -> Tuple[Tuple[int, int], ...]:
+        paths = (
+            self.store.config_path,
+            self.moods.mood_path,
+            self.council_cache.state_path,
+            self.personas_dir,
+        )
+        sigs: List[Tuple[int, int]] = []
+        for p in paths:
+            try:
+                st = p.stat()
+                sigs.append((int(st.st_mtime_ns), int(st.st_size)))
+            except OSError:
+                sigs.append((0, 0))
+        return tuple(sigs)
+
+    def start_ssot_watcher(self, interval_sec: float = 0.35) -> None:
+        if self._ssot_watch_thread is not None and self._ssot_watch_thread.is_alive():
+            return
+        self._ssot_watch_stop.clear()
+        self._last_ssot_sig = self._compute_ssot_sig()
+        poll_sec = max(0.1, float(interval_sec))
+
+        def _watch() -> None:
+            while not self._ssot_watch_stop.wait(poll_sec):
+                if self._shutdown_event is not None and self._shutdown_event.is_set():
+                    break
+                cur = self._compute_ssot_sig()
+                if self._last_ssot_sig is not None and cur != self._last_ssot_sig:
+                    self._last_ssot_sig = cur
+                    try:
+                        self.sse_bus.publish("snapshot", {"reason": "ssot_file_change"})
+                    except Exception:
+                        pass
+
+        self._ssot_watch_thread = threading.Thread(
+            target=_watch,
+            name="loci-ssot-watch",
+            daemon=True,
+        )
+        self._ssot_watch_thread.start()
+
+    def stop_ssot_watcher(self) -> None:
+        self._ssot_watch_stop.set()
+        thr = self._ssot_watch_thread
+        if thr is not None and thr.is_alive() and thr is not threading.current_thread():
+            thr.join(timeout=1.0)
+        self._ssot_watch_thread = None
 
     def switch_persona(self, persona_id: str) -> Dict[str, Any]:
         with self._switch_lock:
@@ -1393,7 +1449,7 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                     {
                         "ok": True,
                         "daemon_mode": bool(state._daemon_mode),
-                        "version": state._daemon_version,
+                        "version": state._daemon_version or LOCI_VERSION,
                         "boot_token": state._daemon_boot_token,
                         "started_at": state._daemon_started_at,
                         "hub_host": state._hub_bound_host or state._local_bound_host or DEFAULT_LOCAL_HUB_HOST,
@@ -1554,7 +1610,8 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
                 if asset is None:
                     self._send_json({"error": "puppet_asset_not_found"}, status=404)
                     return
-                self._serve_file(asset, cache_control="no-cache")
+                cc = "no-cache" if asset.name.lower() == "puppet.json" else "private, max-age=86400"
+                self._serve_file(asset, cache_control=cc)
                 return
 
             self._send_json({"error": "not_found"}, status=404)
@@ -2336,9 +2393,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     sys.stderr.write(f"[loci-stage] listening on http://{args.host}:{bound_port}\n")
     sys.stderr.flush()
+    state.start_ssot_watcher()
     try:
         server.serve_forever(poll_interval=0.25)
     finally:
+        state.stop_ssot_watcher()
         state.sse_bus.close()
         if bridge_client is not None:
             bridge_client.stop()
