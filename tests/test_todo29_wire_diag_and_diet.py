@@ -64,7 +64,7 @@ class TestTodo29HubDietAndParity(unittest.TestCase):
         self.clock = [datetime(2026, 12, 21, 9, 0, tzinfo=timezone(timedelta(hours=9)))]
 
         with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:
-            # Create enough anchors to trigger HEALTH[crowded] in direct wakeup()
+            # Create static pin overload (S_pin=4/3) to trigger HEALTH[crowded] in direct wakeup()
             for idx in range(14):
                 palace.remember(
                     title=f"Anchor Item {idx}",
@@ -74,7 +74,7 @@ class TestTodo29HubDietAndParity(unittest.TestCase):
                     room=f"room{idx}",
                     hall="fact",
                     importance=4,
-                    pinned=(idx == 0),
+                    pinned=(idx < 4),
                 )
             # Lounge item that will also match query (for reverse dedup check)
             self.lounge_res = palace.remember(

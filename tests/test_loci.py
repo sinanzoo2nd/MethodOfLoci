@@ -576,7 +576,7 @@ class TestMethodOfLoci(unittest.TestCase):
 
         wake_crowded = self.palace.wakeup(persona="alpha", max_chars=1400)
         self.assertEqual(wake_crowded["anchor_total"], 14)
-        self.assertEqual(wake_crowded["anchor_overflow"], 2)
+        self.assertEqual(wake_crowded["anchor_overflow"], 0)
         self.assertEqual(wake_crowded["shared_anchor_count"], 11)
         self.assertEqual(wake_crowded["private_anchor_count"], 3)
         self.assertEqual(wake_crowded["pinned_count"], 6)
@@ -590,7 +590,7 @@ class TestMethodOfLoci(unittest.TestCase):
         self.assertTrue(wake_crowded["health_signal_included"])
         self.assertLessEqual(len(wake_crowded["text"]), 1400)
         self.assertIn("HEALTH[crowded]:", wake_crowded["text"])
-        self.assertIn("anchors=14/12 [S:11 P:3]", wake_crowded["text"])
+        self.assertNotIn("anchors=", wake_crowded["text"])
         self.assertIn("S_pin=4/3", wake_crowded["text"])
         self.assertNotIn("P_pin=", wake_crowded["text"])
 
@@ -1045,8 +1045,11 @@ class TestMethodOfLoci(unittest.TestCase):
                 dedupe=False,
             )
             rep_20 = p.doctor(persona="alpha", max_rooms=30)
-            self.assertEqual(rep_20["grade"], "WARN")
-            self.assertEqual({f["code"]: f for f in rep_20["findings"]}["untagged_drawers"]["level"], "warn")
+            # Anti-ratchet contract: untagged absolute count >= 20 stays INFO (never loops WARN forever)
+            self.assertEqual(rep_20["grade"], "HEALTHY")
+            self.assertEqual({f["code"]: f for f in rep_20["findings"]}["untagged_drawers"]["level"], "info")
+            self.assertEqual(rep_20["search_hygiene"]["untagged_active_count"], 20)
+            self.assertEqual(rep_20["search_hygiene"]["untagged_recent_30d_count"], 20)
 
         # 3. 300+ drawer scale: SQL DB aggregation stays accurate even when body_scan_limit overflows
         with _new_palace("scale300.db") as p:
@@ -1122,7 +1125,7 @@ class TestMethodOfLoci(unittest.TestCase):
                 importance=2,
                 dedupe=False,
             )
-            rep_p = p.doctor(persona="alpha", max_highlights=1)
+            rep_p = p.doctor(persona="alpha", max_private_static=1)
             serialized = json.dumps(rep_p, ensure_ascii=False)
             cli_text = _format_doctor_report(rep_p)
             buf = io.StringIO()

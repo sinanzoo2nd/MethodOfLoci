@@ -42,8 +42,12 @@ DEFAULT_SOURCE_APP = "unknown"
 DEFAULT_WAKEUP_MAX_CHARS = 2000
 DEFAULT_MAX_SHARED_PINNED = 3
 DEFAULT_MAX_PRIVATE_PINNED = 3
+DEFAULT_MAX_SHARED_STATIC = 6
+DEFAULT_MAX_PRIVATE_STATIC = 4
+DEFAULT_WAKEUP_MAP_MAX_CHARS = 350
 DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS = 100
 DEFAULT_UNTAGGED_WARN_THRESHOLD = 20
+DEFAULT_STALE_IMP4_DAYS = 90
 DEDUPE_MAJOR_CHANGE_RATIO_THRESHOLD = 0.55
 IDEMPOTENCY_KEY_MAX_LEN = 128
 
@@ -186,6 +190,72 @@ def _resolve_pin_limits(
     )
     eff_total = max(0, int(max_pinned)) if legacy_mode else (eff_shared + eff_private)
     return legacy_mode, eff_shared, eff_private, eff_total
+
+
+def _resolve_static_limits(
+    *,
+    max_shared_static: Optional[int] = None,
+    max_private_static: Optional[int] = None,
+) -> Tuple[int, int]:
+    """Resolves mutually exclusive static anchor caps (pinned + unpinned imp=5)."""
+    eff_shared = max(
+        0,
+        int(DEFAULT_MAX_SHARED_STATIC if max_shared_static is None else max_shared_static),
+    )
+    eff_private = max(
+        0,
+        int(DEFAULT_MAX_PRIVATE_STATIC if max_private_static is None else max_private_static),
+    )
+    return eff_shared, eff_private
+
+
+def _format_compact_map_line(
+    rooms: Sequence[Dict[str, Any]],
+    *,
+    shared_scope: str,
+    max_chars: int = DEFAULT_WAKEUP_MAP_MAX_CHARS,
+) -> Tuple[str, int]:
+    """Formats the `MAP:` summary line within `max_chars`, folding tail rooms as `(+N rooms)`."""
+    if not rooms:
+        return "", 0
+
+    def _fmt_room(r: Dict[str, Any]) -> str:
+        prefix = "S" if r["scope"] == shared_scope else "P"
+        return f"{prefix}:{r['wing']}/{r['room']}({r['count']})"
+
+    full_line = "MAP: " + ", ".join(_fmt_room(r) for r in rooms)
+    cap = int(max_chars)
+    if cap <= 0 or len(full_line) <= cap:
+        return full_line, 0
+
+    # Fold least-populated rooms first while keeping highest-activity rooms visible
+    ranked = sorted(
+        rooms,
+        key=lambda r: (-int(r.get("count") or 0), str(r["scope"]), str(r["wing"]), str(r["room"])),
+    )
+    header = "MAP: "
+    kept: List[str] = []
+    used = len(header)
+    total = len(ranked)
+    for idx, r in enumerate(ranked):
+        tok = _fmt_room(r)
+        rem_after = total - (idx + 1)
+        sep_len = 2 if kept else 0
+        suffix_len = len(f", ...(+{rem_after} rooms)") if rem_after > 0 else 0
+        if used + sep_len + len(tok) + suffix_len <= cap:
+            kept.append(tok)
+            used += sep_len + len(tok)
+        else:
+            break
+
+    if not kept:
+        summary = f"MAP: (+{total} rooms)"
+        return (summary if len(summary) <= cap else ""), total
+
+    folded = total - len(kept)
+    if folded > 0:
+        return f"{header}{', '.join(kept)}, ...(+{folded} rooms)", folded
+    return f"{header}{', '.join(kept)}", 0
 
 
 def _normalize_lounge_rooms(lounge_rooms: Optional[List[str] | Tuple[str, ...]]) -> Optional[set[str]]:
@@ -1004,6 +1074,270 @@ class MemoryPalace:
                 out.append(note)
         return "\n".join(out)
 
+    def _query_l1_slices(
+        self,
+        *,
+        pid: str,
+        p_scope: Optional[str],
+        scopes: List[str],
+        max_highlights: int,
+        lounge_limit: int,
+        private_limit: int,
+        lounge_rooms: Optional[List[str] | Tuple[str, ...]],
+        excl_wings: set[str],
+        excl_paths: set[str],
+        for_split: bool = False,
+    ) -> Dict[str, Any]:
+        """Single orthogonal SQL query helper shared by `wakeup()`, `wakeup_split()`, and `doctor()`.
+
+        Strictly partitions non-lounge active drawers into 3 mutually exclusive buckets:
+        - `pinned = 1` (static pinned, regardless of importance)
+        - `pinned = 0 AND importance = 5` (static unpinned constitutional)
+        - `pinned = 0 AND importance = 4` (dynamic sliding-window anchor)
+        All recency-ordered queries enforce deterministic `id DESC` tie-breaking.
+        """
+        shared_scope = self.registry.shared_scope
+        placeholders = ",".join("?" for _ in scopes)
+
+        # 1. Mutually exclusive DB counts (zero double counting)
+        density_rows = self.storage.conn.execute(
+            f"""
+            SELECT
+              scope,
+              SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END) AS pinned_cnt,
+              SUM(CASE WHEN pinned = 0 AND importance = 5 THEN 1 ELSE 0 END) AS imp5_unpinned_cnt,
+              SUM(CASE WHEN pinned = 0 AND importance = 4 THEN 1 ELSE 0 END) AS imp4_unpinned_cnt
+            FROM drawers
+            WHERE scope IN ({placeholders})
+              AND status = 'active'
+              AND wing != 'lounge'
+              AND (pinned = 1 OR importance >= 4)
+            GROUP BY scope
+            """,
+            scopes,
+        ).fetchall()
+
+        shared_pinned = 0
+        shared_imp5_unpinned = 0
+        shared_dynamic = 0
+        private_pinned = 0
+        private_imp5_unpinned = 0
+        private_dynamic = 0
+        for dr in density_rows:
+            p_cnt = int(dr["pinned_cnt"] or 0)
+            i5_cnt = int(dr["imp5_unpinned_cnt"] or 0)
+            i4_cnt = int(dr["imp4_unpinned_cnt"] or 0)
+            if dr["scope"] == shared_scope:
+                shared_pinned += p_cnt
+                shared_imp5_unpinned += i5_cnt
+                shared_dynamic += i4_cnt
+            else:
+                private_pinned += p_cnt
+                private_imp5_unpinned += i5_cnt
+                private_dynamic += i4_cnt
+
+        # 2. Static pinned rows for wakeup_split() byte-identical `(scope ASC, id ASC)` determinism
+        static_pinned_rows: List[sqlite3.Row] = []
+        if for_split:
+            static_pinned_rows = self.storage.conn.execute(
+                f"""
+                SELECT id, scope, wing, room, hall, title, tags, importance, pinned
+                FROM drawers
+                WHERE scope IN ({placeholders})
+                  AND status = 'active'
+                  AND wing != 'lounge'
+                  AND pinned = 1
+                ORDER BY scope ASC, id ASC
+                """,
+                scopes,
+            ).fetchall()
+
+        # 3. Private slot rows (`L1[private:<pid>]`, strictly orthogonal to shared queries)
+        if p_scope and private_limit > 0:
+            if for_split:
+                private_rows = self.storage.conn.execute(
+                    """
+                    SELECT id, scope, wing, room, hall, title, tags, importance, pinned
+                    FROM drawers
+                    WHERE scope = ?
+                      AND status = 'active'
+                      AND wing != 'lounge'
+                      AND pinned = 0
+                    ORDER BY importance DESC, updated_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (p_scope, max(0, int(private_limit))),
+                ).fetchall()
+            else:
+                private_rows = self.storage.conn.execute(
+                    """
+                    SELECT id, scope, wing, room, hall, title, tags, importance, pinned
+                    FROM drawers
+                    WHERE scope = ?
+                      AND status = 'active'
+                      AND wing != 'lounge'
+                    ORDER BY pinned DESC, importance DESC, updated_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (p_scope, max(0, int(private_limit))),
+                ).fetchall()
+        else:
+            private_rows = []
+        private_ids = {int(r["id"]) for r in private_rows}
+
+        # 4. Shared static anchors (full fetch so constitutional core is never starved)
+        shared_static_rows = self.storage.conn.execute(
+            """
+            SELECT id, scope, wing, room, hall, title, tags, importance, pinned
+            FROM drawers
+            WHERE scope = ?
+              AND status = 'active'
+              AND wing != 'lounge'
+              AND (pinned = 1 OR importance = 5)
+            ORDER BY pinned DESC, importance DESC, updated_at DESC, id DESC
+            """,
+            (shared_scope,),
+        ).fetchall()
+
+        # 5. Private static anchors NOT already rendered in L1[private:<pid>]
+        if p_scope:
+            if private_ids:
+                not_ph = ",".join("?" for _ in private_ids)
+                private_static_extra_rows = self.storage.conn.execute(
+                    f"""
+                    SELECT id, scope, wing, room, hall, title, tags, importance, pinned
+                    FROM drawers
+                    WHERE scope = ?
+                      AND status = 'active'
+                      AND wing != 'lounge'
+                      AND (pinned = 1 OR importance = 5)
+                      AND id NOT IN ({not_ph})
+                    ORDER BY pinned DESC, importance DESC, updated_at DESC, id DESC
+                    """,
+                    (p_scope, *sorted(private_ids)),
+                ).fetchall()
+            else:
+                private_static_extra_rows = self.storage.conn.execute(
+                    """
+                    SELECT id, scope, wing, room, hall, title, tags, importance, pinned
+                    FROM drawers
+                    WHERE scope = ?
+                      AND status = 'active'
+                      AND wing != 'lounge'
+                      AND (pinned = 1 OR importance = 5)
+                    ORDER BY pinned DESC, importance DESC, updated_at DESC, id DESC
+                    """,
+                    (p_scope,),
+                ).fetchall()
+        else:
+            private_static_extra_rows = []
+
+        # 6. Dynamic imp=4 candidates (SQL-orthogonal: shared never contends with private!)
+        safe_hl = max(0, int(max_highlights))
+        dyn_fetch = safe_hl * (4 if (excl_wings or excl_paths) else 1)
+        if dyn_fetch > 0:
+            shared_dynamic_rows = self.storage.conn.execute(
+                """
+                SELECT id, scope, wing, room, hall, title, tags, importance, pinned
+                FROM drawers
+                WHERE scope = ?
+                  AND status = 'active'
+                  AND wing != 'lounge'
+                  AND pinned = 0
+                  AND importance = 4
+                ORDER BY updated_at DESC, id DESC
+                LIMIT ?
+                """,
+                (shared_scope, dyn_fetch),
+            ).fetchall()
+            if p_scope:
+                if private_ids:
+                    not_ph = ",".join("?" for _ in private_ids)
+                    private_dynamic_rows = self.storage.conn.execute(
+                        f"""
+                        SELECT id, scope, wing, room, hall, title, tags, importance, pinned
+                        FROM drawers
+                        WHERE scope = ?
+                          AND status = 'active'
+                          AND wing != 'lounge'
+                          AND pinned = 0
+                          AND importance = 4
+                          AND id NOT IN ({not_ph})
+                        ORDER BY updated_at DESC, id DESC
+                        LIMIT ?
+                        """,
+                        (p_scope, *sorted(private_ids), safe_hl),
+                    ).fetchall()
+                else:
+                    private_dynamic_rows = self.storage.conn.execute(
+                        """
+                        SELECT id, scope, wing, room, hall, title, tags, importance, pinned
+                        FROM drawers
+                        WHERE scope = ?
+                          AND status = 'active'
+                          AND wing != 'lounge'
+                          AND pinned = 0
+                          AND importance = 4
+                        ORDER BY updated_at DESC, id DESC
+                        LIMIT ?
+                        """,
+                        (p_scope, safe_hl),
+                    ).fetchall()
+            else:
+                private_dynamic_rows = []
+        else:
+            shared_dynamic_rows = []
+            private_dynamic_rows = []
+
+        # 7. Recent lounge messages
+        norm_lounge_rooms = _normalize_lounge_rooms(lounge_rooms)
+        lounge_fetch_limit = max(0, int(lounge_limit)) * (4 if (excl_wings or excl_paths) else 1)
+        if lounge_limit <= 0 or norm_lounge_rooms == set():
+            recent_lounge_raw: List[sqlite3.Row] = []
+        elif norm_lounge_rooms is not None:
+            room_placeholders = ",".join("?" for _ in norm_lounge_rooms)
+            recent_lounge_raw = self.storage.conn.execute(
+                f"""
+                SELECT id, scope, wing, room, author, title, tags, importance, pinned, created_at
+                FROM drawers
+                WHERE scope = ? AND wing = 'lounge' AND status = 'active'
+                  AND LOWER(room) IN ({room_placeholders})
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (shared_scope, *sorted(norm_lounge_rooms), lounge_fetch_limit),
+            ).fetchall()
+        else:
+            recent_lounge_raw = self.storage.conn.execute(
+                """
+                SELECT id, scope, wing, room, author, title, tags, importance, pinned, created_at
+                FROM drawers
+                WHERE scope = ? AND wing = 'lounge' AND status = 'active'
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (shared_scope, lounge_fetch_limit),
+            ).fetchall()
+
+        return {
+            "shared_pinned": shared_pinned,
+            "shared_imp5_unpinned": shared_imp5_unpinned,
+            "shared_static": shared_pinned + shared_imp5_unpinned,
+            "shared_dynamic": shared_dynamic,
+            "private_pinned": private_pinned,
+            "private_imp5_unpinned": private_imp5_unpinned,
+            "private_static": private_pinned + private_imp5_unpinned,
+            "private_dynamic": private_dynamic,
+            "static_pinned_rows": static_pinned_rows,
+            "private_rows": private_rows,
+            "private_ids": private_ids,
+            "shared_static_rows": shared_static_rows,
+            "private_static_extra_rows": private_static_extra_rows,
+            "shared_dynamic_rows": shared_dynamic_rows,
+            "private_dynamic_rows": private_dynamic_rows,
+            "recent_lounge_raw": recent_lounge_raw,
+        }
+
     def wakeup(
         self,
         *,
@@ -1013,6 +1347,9 @@ class MemoryPalace:
         max_shared_pinned: Optional[int] = None,
         max_private_pinned: Optional[int] = None,
         max_pinned: Optional[int] = None,
+        max_shared_static: Optional[int] = None,
+        max_private_static: Optional[int] = None,
+        max_map_chars: int = DEFAULT_WAKEUP_MAP_MAX_CHARS,
         lounge_limit: int = 3,
         private_limit: int = 4,
         pin_line_max_chars: int = DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS,
@@ -1027,7 +1364,7 @@ class MemoryPalace:
         pid = self.registry.resolve_persona_id(persona)
         p_scope = None if pid == self.registry.shared_scope else f"persona:{pid}"
         scopes = self.registry.allowed_scopes(pid, "default")
-        placeholders = ",".join("?" for _ in scopes)
+        shared_scope = self.registry.shared_scope
 
         # Normalize optional blacklist (`wing` or `wing/room`), strictly pure without reading meta.json
         excl_wings: set[str] = set()
@@ -1055,7 +1392,7 @@ class MemoryPalace:
         def _should_exclude(row: Any) -> bool:
             if not excl_wings and not excl_paths:
                 return False
-            if row["scope"] != self.registry.shared_scope:
+            if row["scope"] != shared_scope:
                 return False
             wing = str(row["wing"] or "").strip().lower()
             room = str(row["room"] or "").strip().lower()
@@ -1070,91 +1407,57 @@ class MemoryPalace:
                 return False
             return wing in excl_wings
 
-        shared_id = self.get_identity(self.registry.shared_scope)
+        shared_id = self.get_identity(shared_scope)
         persona_id = self.get_identity(p_scope) if p_scope else None
 
-        private_rows = (
-            self.storage.conn.execute(
-                """
-                SELECT id, scope, wing, room, hall, title, importance, pinned
-                FROM drawers
-                WHERE scope = ?
-                  AND status = 'active'
-                  AND wing != 'lounge'
-                ORDER BY pinned DESC, importance DESC, updated_at DESC, id DESC
-                LIMIT ?
-                """,
-                (p_scope, max(0, int(private_limit))),
-            ).fetchall()
-            if (p_scope and private_limit > 0)
-            else []
+        slices = self._query_l1_slices(
+            pid=pid,
+            p_scope=p_scope,
+            scopes=scopes,
+            max_highlights=max_highlights,
+            lounge_limit=lounge_limit,
+            private_limit=private_limit,
+            lounge_rooms=lounge_rooms,
+            excl_wings=excl_wings,
+            excl_paths=excl_paths,
+            for_split=False,
         )
-        private_ids = {int(r["id"]) for r in private_rows}
 
-        highlights_raw = self.storage.conn.execute(
-            f"""
-            SELECT id, scope, wing, room, hall, title, tags, importance, pinned
-            FROM drawers
-            WHERE scope IN ({placeholders})
-              AND status = 'active'
-              AND wing != 'lounge'
-              AND (pinned = 1 OR importance >= 4)
-            ORDER BY pinned DESC, importance DESC, updated_at DESC
-            LIMIT ?
-            """,
-            (*scopes, max_highlights),
-        ).fetchall()
-        highlights = [h for h in highlights_raw if not _should_exclude(h)]
+        shared_pinned = slices["shared_pinned"]
+        shared_imp5_unpinned = slices["shared_imp5_unpinned"]
+        shared_static = slices["shared_static"]
+        shared_dynamic = slices["shared_dynamic"]
+        private_pinned = slices["private_pinned"]
+        private_imp5_unpinned = slices["private_imp5_unpinned"]
+        private_static = slices["private_static"]
+        private_dynamic = slices["private_dynamic"]
 
-        density_rows = self.storage.conn.execute(
-            f"""
-            SELECT
-              scope,
-              COUNT(*) AS total_anchors,
-              SUM(CASE WHEN pinned = 1 THEN 1 ELSE 0 END) AS pinned_count
-            FROM drawers
-            WHERE scope IN ({placeholders})
-              AND status = 'active'
-              AND wing != 'lounge'
-              AND (pinned = 1 OR importance >= 4)
-            GROUP BY scope
-            """,
-            scopes,
-        ).fetchall()
-        shared_anchors = 0
-        private_anchors = 0
-        shared_pinned = 0
-        private_pinned = 0
-        for dr in density_rows:
-            cnt = int(dr["total_anchors"] or 0)
-            pins = int(dr["pinned_count"] or 0)
-            if dr["scope"] == self.registry.shared_scope:
-                shared_anchors += cnt
-                shared_pinned += pins
-            else:
-                private_anchors += cnt
-                private_pinned += pins
+        shared_anchors = shared_static + shared_dynamic
+        private_anchors = private_static + private_dynamic
         total_anchors = shared_anchors + private_anchors
         pinned_count = shared_pinned + private_pinned
-        safe_max_highlights = max(0, int(max_highlights))
+
         legacy_pin_mode, eff_shared_pin_cap, eff_private_pin_cap, eff_total_pin_cap = _resolve_pin_limits(
             max_shared_pinned=max_shared_pinned,
             max_private_pinned=max_private_pinned,
             max_pinned=max_pinned,
         )
-        anchor_overflow = max(0, total_anchors - safe_max_highlights)
+        eff_shared_static_cap, eff_private_static_cap = _resolve_static_limits(
+            max_shared_static=max_shared_static,
+            max_private_static=max_private_static,
+        )
         shared_pinned_overflow = max(0, shared_pinned - eff_shared_pin_cap)
         private_pinned_overflow = max(0, private_pinned - eff_private_pin_cap)
+        shared_static_overflow = max(0, shared_static - eff_shared_static_cap)
+        private_static_overflow = max(0, private_static - eff_private_static_cap)
+        anchor_overflow = shared_static_overflow + private_static_overflow
         if legacy_pin_mode:
             pinned_overflow = max(0, pinned_count - eff_total_pin_cap)
         else:
             pinned_overflow = shared_pinned_overflow + private_pinned_overflow
 
+        # Hard invariants ONLY (dynamic unpinned imp=4 accumulation NEVER triggers HEALTH[crowded])
         health_parts: List[str] = []
-        if anchor_overflow > 0:
-            health_parts.append(
-                f"anchors={total_anchors}/{safe_max_highlights} [S:{shared_anchors} P:{private_anchors}]"
-            )
         if legacy_pin_mode:
             if pinned_overflow > 0:
                 health_parts.append(
@@ -1165,6 +1468,11 @@ class MemoryPalace:
                 health_parts.append(f"S_pin={shared_pinned}/{eff_shared_pin_cap}")
             if private_pinned_overflow > 0:
                 health_parts.append(f"P_pin={private_pinned}/{eff_private_pin_cap}")
+        if shared_static_overflow > 0:
+            health_parts.append(f"S_static={shared_static}/{eff_shared_static_cap}")
+        if private_static_overflow > 0:
+            health_parts.append(f"P_static={private_static}/{eff_private_static_cap}")
+
         health_warning = (
             f"HEALTH[crowded]: {', '.join(health_parts)} (S:council/P:self)"
             if health_parts
@@ -1172,40 +1480,18 @@ class MemoryPalace:
         )
         health_line = health_warning if include_health_signal else ""
 
-        # Normalize optional lounge room filter (scopes L1[lounge] auto-push only; MAP & recall stay intact)
-        norm_lounge_rooms = _normalize_lounge_rooms(lounge_rooms)
-
-        # Fetch extra rows when room/wing filtering is active so excluded lounge/dev rows never starve lounge/main
-        lounge_fetch_limit = max(0, int(lounge_limit)) * (4 if (excl_wings or excl_paths) else 1)
-        if lounge_limit <= 0 or norm_lounge_rooms == set():
-            recent_lounge_raw = []
-        elif norm_lounge_rooms is not None:
-            room_placeholders = ",".join("?" for _ in norm_lounge_rooms)
-            recent_lounge_raw = self.storage.conn.execute(
-                f"""
-                SELECT id, scope, wing, room, author, title, tags, importance, pinned, created_at
-                FROM drawers
-                WHERE scope = ? AND wing = 'lounge' AND status = 'active'
-                  AND LOWER(room) IN ({room_placeholders})
-                ORDER BY created_at DESC, id DESC
-                LIMIT ?
-                """,
-                (self.registry.shared_scope, *sorted(norm_lounge_rooms), lounge_fetch_limit),
-            ).fetchall()
-        else:
-            recent_lounge_raw = self.storage.conn.execute(
-                """
-                SELECT id, scope, wing, room, author, title, tags, importance, pinned, created_at
-                FROM drawers
-                WHERE scope = ? AND wing = 'lounge' AND status = 'active'
-                ORDER BY created_at DESC, id DESC
-                LIMIT ?
-                """,
-                (self.registry.shared_scope, lounge_fetch_limit),
-            ).fetchall()
+        private_rows = slices["private_rows"]
         recent_lounge = [
-            m for m in recent_lounge_raw if not _should_exclude(m)
+            m for m in slices["recent_lounge_raw"] if not _should_exclude(m)
         ][: max(0, int(lounge_limit))]
+        shared_static_filtered = [
+            h for h in slices["shared_static_rows"] if not _should_exclude(h)
+        ]
+        private_static_extra = slices["private_static_extra_rows"]
+        shared_dynamic_filtered = [
+            h for h in slices["shared_dynamic_rows"] if not _should_exclude(h)
+        ][: max(0, int(max_highlights))]
+        private_dynamic_rows = slices["private_dynamic_rows"]
 
         rooms_raw = self.map_palace(persona=pid) if include_map else []
         if excl_wings or excl_paths:
@@ -1213,7 +1499,7 @@ class MemoryPalace:
                 r
                 for r in rooms_raw
                 if not (
-                    r["scope"] == self.registry.shared_scope
+                    r["scope"] == shared_scope
                     and (
                         str(r["wing"] or "").lower() in excl_wings
                         or f"{str(r['wing'] or '').lower()}/{str(r['room'] or '').lower()}" in excl_paths
@@ -1223,11 +1509,21 @@ class MemoryPalace:
         else:
             rooms = rooms_raw
 
+        eff_map_cap = int(max_map_chars)
+        if max_chars > 0 and eff_map_cap > 0:
+            eff_map_cap = min(eff_map_cap, max_chars)
+        map_line, map_folded_count = _format_compact_map_line(
+            rooms,
+            shared_scope=shared_scope,
+            max_chars=eff_map_cap,
+        )
+
         base_lines: List[str] = [f"[LOCI WAKEUP | persona={pid}]"]
         if shared_id and shared_id.get("summary"):
             base_lines.append(f"L0[shared]: {shared_id['summary']}")
         if persona_id and persona_id.get("summary"):
             base_lines.append(f"L0[{pid}]: {persona_id['summary']}")
+        base_text = "\n".join(base_lines)
 
         def _digest_title(raw_title: Any, max_len: int = 56) -> str:
             t = str(raw_title or "").strip()
@@ -1235,7 +1531,6 @@ class MemoryPalace:
                 return t[: max_len - 1].rstrip() + "…"
             return t
 
-        # Newest lounge items first so budget trimming never drops the most recent tea-time / chat
         lounge_items = [
             f"- #{m['id']}[{m['room']}|{m['author']}] {_digest_title(m['title'])}"
             for m in recent_lounge
@@ -1244,55 +1539,118 @@ class MemoryPalace:
         private_items = [
             _format_l1_entry(
                 f"- #{p['id']}[P{'*' if p['pinned'] else ''}|{p['wing']}/{p['room']}] {_digest_title(p['title'])}",
-                is_pinned=bool(p["pinned"]),
+                is_pinned=(bool(p["pinned"]) or int(p["importance"] or 0) >= 5),
                 pin_line_max_chars=safe_pin_line_cap,
             )
             for p in private_rows
         ]
-        anchor_items = [
+        private_visible_dyn = sum(
+            1 for p in private_rows if int(p["pinned"] or 0) == 0 and int(p["importance"] or 0) == 4
+        )
+
+        # Core static anchors (must stay visible) vs elastic dynamic imp=4 anchors (fill remaining budget)
+        core_anchor_rows = list(shared_static_filtered) + list(private_static_extra)
+        core_anchor_items = [
             _format_l1_entry(
-                f"- #{h['id']}[{'S' if h['scope'] == self.registry.shared_scope else 'P'}{'*' if h['pinned'] else ''}|{h['wing']}/{h['room']}] {_digest_title(h['title'], 44)}",
-                is_pinned=bool(h["pinned"]),
+                f"- #{h['id']}[{'S' if h['scope'] == shared_scope else 'P'}{'*' if h['pinned'] else ''}|{h['wing']}/{h['room']}] {_digest_title(h['title'], 44)}",
+                is_pinned=True,  # cap both pinned=1 and unpinned imp=5 display lines at 100 chars
                 pin_line_max_chars=safe_pin_line_cap,
             )
-            for h in highlights
-            if int(h["id"]) not in private_ids
+            for h in core_anchor_rows
         ]
-        map_line = ""
-        if rooms:
-            compact_map = ", ".join(
-                f"{'S' if r['scope'] == self.registry.shared_scope else 'P'}:{r['wing']}/{r['room']}({r['count']})"
-                for r in rooms
-            )
-            map_line = f"MAP: {compact_map}"
 
-        full_sections: List[str] = ["\n".join(base_lines)]
+        # Interleave/rank elastic dynamic candidates deterministically (`updated_at` already DESC, `id` DESC)
+        elastic_rows = list(shared_dynamic_filtered) + list(private_dynamic_rows)
+        elastic_items = [
+            f"- #{h['id']}[{'S' if h['scope'] == shared_scope else 'P'}|{h['wing']}/{h['room']}] {_digest_title(h['title'], 44)}"
+            for h in elastic_rows[: max(0, int(max_highlights))]
+        ]
+        all_anchor_items = core_anchor_items + elastic_items
+
+        # Core measurement (excludes elastic dynamic imp=4 so accumulation never triggers wakeup_truncated)
+        core_sections: List[str] = [base_text]
         if lounge_items:
-            full_sections.append("L1[lounge]:\n" + "\n".join(lounge_items))
+            core_sections.append("L1[lounge]:\n" + "\n".join(lounge_items))
         if private_items:
-            full_sections.append(f"L1[private:{pid}]:\n" + "\n".join(private_items))
-        if anchor_items:
-            full_sections.append("L1[anchors]:\n" + "\n".join(anchor_items))
+            core_sections.append(f"L1[private:{pid}]:\n" + "\n".join(private_items))
+        if core_anchor_items:
+            core_sections.append("L1[anchors]:\n" + "\n".join(core_anchor_items))
         if map_line:
-            full_sections.append(map_line)
+            core_sections.append(map_line)
         if health_line:
-            full_sections.append(health_line)
-        full_text = "\n".join(full_sections)
+            core_sections.append(health_line)
+        core_text = "\n".join(core_sections)
+        core_chars = len(core_text)
 
-        if max_chars <= 0 or len(full_text) <= max_chars:
-            text = full_text
+        unclipped_sections: List[str] = [base_text]
+        if lounge_items:
+            unclipped_sections.append("L1[lounge]:\n" + "\n".join(lounge_items))
+        if private_items:
+            unclipped_sections.append(f"L1[private:{pid}]:\n" + "\n".join(private_items))
+        if all_anchor_items:
+            unclipped_sections.append("L1[anchors]:\n" + "\n".join(all_anchor_items))
+        if map_line:
+            unclipped_sections.append(map_line)
+        if health_line:
+            unclipped_sections.append(health_line)
+        unclipped_chars = len("\n".join(unclipped_sections))
+
+        elastic_included = 0
+        if max_chars <= 0:
+            text = "\n".join(unclipped_sections)
+            elastic_included = len(elastic_items)
+        elif core_chars <= max_chars:
+            # Core fits intact -> greedily fill remaining Python-char budget with elastic dynamic imp=4 items
+            rem_budget = max_chars - core_chars
+            chosen_elastic: List[str] = []
+            if elastic_items and rem_budget > 0:
+                header_overhead = 0 if core_anchor_items else len("\nL1[anchors]:")
+                used_extra = header_overhead
+                total_el = len(elastic_items)
+                for idx, line in enumerate(elastic_items):
+                    rem_after = total_el - (idx + 1)
+                    note_reserve = len(f"\n- ...({rem_after}건 생략)") if rem_after > 0 else 0
+                    needed = 1 + len(line)
+                    if used_extra + needed + note_reserve <= rem_budget:
+                        chosen_elastic.append(line)
+                        used_extra += needed
+                    else:
+                        break
+                elastic_included = len(chosen_elastic)
+                omitted_el = total_el - elastic_included
+                if chosen_elastic and omitted_el > 0:
+                    note_line = f"- ...({omitted_el}건 생략)"
+                    if used_extra + 1 + len(note_line) <= rem_budget:
+                        chosen_elastic.append(note_line)
+
+            packed_ok: List[str] = [base_text]
+            if lounge_items:
+                packed_ok.append("L1[lounge]:\n" + "\n".join(lounge_items))
+            if private_items:
+                packed_ok.append(f"L1[private:{pid}]:\n" + "\n".join(private_items))
+            combined_anchors = core_anchor_items + chosen_elastic
+            if combined_anchors:
+                packed_ok.append("L1[anchors]:\n" + "\n".join(combined_anchors))
+            if map_line:
+                packed_ok.append(map_line)
+            if health_line:
+                packed_ok.append(health_line)
+            text = "\n".join(packed_ok)
+            if len(text) > max_chars:
+                # Defensive guard should never trigger under exact overhead math
+                text = core_text
+                elastic_included = 0
         else:
-            base_text = "\n".join(base_lines)
+            # Core itself exceeds max_chars -> guaranteed slot allocation fallback
             if len(base_text) + 32 >= max_chars:
                 cut = max(1, max_chars - 18)
-                text = full_text[:cut] + "\n...(budget trim)"
+                text = core_text[:cut] + "\n...(budget trim)"
             else:
                 remaining = max_chars - len(base_text)
                 has_lounge = bool(lounge_items)
                 has_private = bool(private_items)
-                has_anchors = bool(anchor_items)
+                has_anchors = bool(all_anchor_items)
 
-                # Guaranteed slot allocation: lounge & active persona private memories are protected first
                 lounge_full_len = (len("L1[lounge]:\n") + sum(len(x) + 1 for x in lounge_items)) if has_lounge else 0
                 private_full_len = (
                     len(f"L1[private:{pid}]:\n") + sum(len(x) + 1 for x in private_items)
@@ -1308,7 +1666,6 @@ class MemoryPalace:
                 if has_lounge and has_private:
                     lounge_budget = min(lounge_full_len, max(120, lp_pool // 2))
                     private_budget = min(private_full_len, max(120, lp_pool - lounge_budget))
-                    # Re-check combined cap so anchors retain at least their floor
                     if lounge_budget + private_budget > lp_pool and lp_pool > 0:
                         half = lp_pool // 2
                         lounge_budget = min(lounge_full_len, half)
@@ -1351,10 +1708,11 @@ class MemoryPalace:
                         if (map_line and avail_for_a_and_map > len(map_line) + 140)
                         else 0
                     )
-                    sec_a = self._pack_section("L1[anchors]:", anchor_items, avail_for_a_and_map - map_reserve)
+                    sec_a = self._pack_section("L1[anchors]:", all_anchor_items, avail_for_a_and_map - map_reserve)
                     if sec_a:
                         packed_sections.append(sec_a)
                         used_chars += 1 + len(sec_a)
+                        elastic_included = sum(1 for ln in elastic_items if ln in sec_a)
 
                 health_tail_reserve = (1 + len(health_line)) if health_reserve > 0 else 0
                 if map_line and used_chars + 1 + len(map_line) + health_tail_reserve <= max_chars:
@@ -1369,14 +1727,22 @@ class MemoryPalace:
                 if len(text) > max_chars:
                     text = text[: max(1, max_chars - 18)] + "\n...(budget trim)"
 
+        dynamic_total = shared_dynamic + private_dynamic
+        dynamic_visible = min(dynamic_total, private_visible_dyn + elastic_included)
+        dynamic_graduated = max(0, dynamic_total - dynamic_visible)
+
         return {
             "persona": pid,
             "scopes": scopes,
             "text": text,
             "char_count": len(text),
+            "core_chars": core_chars,
+            "unclipped_chars": unclipped_chars,
+            "map_chars": len(map_line),
+            "map_folded_count": map_folded_count,
             "approx_tokens": estimate_tokens(text),
             "token_estimator": TOKEN_ESTIMATOR_VERSION,
-            "highlights_count": len(highlights),
+            "highlights_count": len(all_anchor_items),
             "private_count": len(private_rows),
             "lounge_count": len(recent_lounge),
             "room_count": len(rooms),
@@ -1384,6 +1750,18 @@ class MemoryPalace:
             "anchor_overflow": anchor_overflow,
             "shared_anchor_count": shared_anchors,
             "private_anchor_count": private_anchors,
+            "shared_static_count": shared_static,
+            "private_static_count": private_static,
+            "shared_imp5_unpinned_count": shared_imp5_unpinned,
+            "private_imp5_unpinned_count": private_imp5_unpinned,
+            "shared_dynamic_count": shared_dynamic,
+            "private_dynamic_count": private_dynamic,
+            "dynamic_visible_count": dynamic_visible,
+            "dynamic_graduated_count": dynamic_graduated,
+            "max_shared_static": eff_shared_static_cap,
+            "max_private_static": eff_private_static_cap,
+            "shared_static_overflow": shared_static_overflow,
+            "private_static_overflow": private_static_overflow,
             "pinned_count": pinned_count,
             "shared_pinned_count": shared_pinned,
             "private_pinned_count": private_pinned,
@@ -1407,6 +1785,7 @@ class MemoryPalace:
         private_limit: int = 4,
         pin_line_max_chars: int = DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS,
         include_map: bool = True,
+        max_map_chars: int = DEFAULT_WAKEUP_MAP_MAX_CHARS,
         lounge_rooms: Optional[List[str] | Tuple[str, ...]] = None,
     ) -> Dict[str, Any]:
         """Returns deterministic `static_text` and volatile `dynamic_text` wakeup fragments.
@@ -1418,24 +1797,26 @@ class MemoryPalace:
         pid = self.registry.resolve_persona_id(persona)
         p_scope = None if pid == self.registry.shared_scope else f"persona:{pid}"
         scopes = self.registry.allowed_scopes(pid, "default")
-        placeholders = ",".join("?" for _ in scopes)
+        shared_scope = self.registry.shared_scope
         safe_pin_line_cap = max(0, int(pin_line_max_chars))
 
-        shared_id = self.get_identity(self.registry.shared_scope)
+        shared_id = self.get_identity(shared_scope)
         persona_id = self.get_identity(p_scope) if p_scope else None
 
-        pinned_rows = self.storage.conn.execute(
-            f"""
-            SELECT id, scope, wing, room, hall, title, importance, pinned
-            FROM drawers
-            WHERE scope IN ({placeholders})
-              AND status = 'active'
-              AND wing != 'lounge'
-              AND pinned = 1
-            ORDER BY scope ASC, id ASC
-            """,
-            scopes,
-        ).fetchall()
+        slices = self._query_l1_slices(
+            pid=pid,
+            p_scope=p_scope,
+            scopes=scopes,
+            max_highlights=max_highlights,
+            lounge_limit=lounge_limit,
+            private_limit=private_limit,
+            lounge_rooms=lounge_rooms,
+            excl_wings=set(),
+            excl_paths=set(),
+            for_split=True,
+        )
+
+        pinned_rows = slices["static_pinned_rows"]
         pinned_ids = {int(r["id"]) for r in pinned_rows}
 
         static_lines: List[str] = [f"[LOCI WAKEUP STATIC | persona={pid}]"]
@@ -1446,7 +1827,7 @@ class MemoryPalace:
 
         static_pins = [
             _format_l1_entry(
-                f"- #{r['id']}[{'S' if r['scope'] == self.registry.shared_scope else 'P'}*|{r['wing']}/{r['room']}] {r['title']}",
+                f"- #{r['id']}[{'S' if r['scope'] == shared_scope else 'P'}*|{r['wing']}/{r['room']}] {r['title']}",
                 is_pinned=True,
                 pin_line_max_chars=safe_pin_line_cap,
             )
@@ -1464,66 +1845,23 @@ class MemoryPalace:
             static_text = static_raw
             static_tokens = estimate_tokens(static_raw)
 
-        # Dynamic fragment: volatile lounge, non-pinned recent private, non-pinned anchors, room map
-        norm_lounge_rooms = _normalize_lounge_rooms(lounge_rooms)
-        if lounge_limit <= 0 or norm_lounge_rooms == set():
-            recent_lounge = []
-        elif norm_lounge_rooms is not None:
-            room_placeholders = ",".join("?" for _ in norm_lounge_rooms)
-            recent_lounge = self.storage.conn.execute(
-                f"""
-                SELECT id, room, author, title, created_at
-                FROM drawers
-                WHERE scope = ? AND wing = 'lounge' AND status = 'active'
-                  AND LOWER(room) IN ({room_placeholders})
-                ORDER BY created_at DESC, id DESC
-                LIMIT ?
-                """,
-                (self.registry.shared_scope, *sorted(norm_lounge_rooms), max(0, int(lounge_limit))),
-            ).fetchall()
-        else:
-            recent_lounge = self.storage.conn.execute(
-                """
-                SELECT id, room, author, title, created_at
-                FROM drawers
-                WHERE scope = ? AND wing = 'lounge' AND status = 'active'
-                ORDER BY created_at DESC, id DESC
-                LIMIT ?
-                """,
-                (self.registry.shared_scope, max(0, int(lounge_limit))),
-            ).fetchall()
-        private_rows = (
-            self.storage.conn.execute(
-                """
-                SELECT id, scope, wing, room, hall, title, importance, pinned
-                FROM drawers
-                WHERE scope = ?
-                  AND status = 'active'
-                  AND wing != 'lounge'
-                  AND pinned = 0
-                ORDER BY importance DESC, updated_at DESC, id DESC
-                LIMIT ?
-                """,
-                (p_scope, max(0, int(private_limit))),
-            ).fetchall()
-            if (p_scope and private_limit > 0)
-            else []
-        )
-        dyn_private_ids = {int(r["id"]) for r in private_rows}
-        active_highlights = self.storage.conn.execute(
-            f"""
-            SELECT id, scope, wing, room, hall, title, importance, pinned
-            FROM drawers
-            WHERE scope IN ({placeholders})
-              AND status = 'active'
-              AND wing != 'lounge'
-              AND pinned = 0
-              AND importance >= 4
-            ORDER BY importance DESC, updated_at DESC, id DESC
-            LIMIT ?
-            """,
-            (*scopes, max(0, int(max_highlights))),
-        ).fetchall()
+        # Dynamic fragment: volatile lounge, non-pinned recent private, orthogonal active anchors, compact MAP
+        recent_lounge = slices["recent_lounge_raw"][: max(0, int(lounge_limit))]
+        private_rows = slices["private_rows"]
+        dyn_private_ids = slices["private_ids"]
+
+        unpinned_shared_imp5 = [
+            r for r in slices["shared_static_rows"] if int(r["pinned"] or 0) == 0
+        ]
+        unpinned_private_imp5 = [
+            r for r in slices["private_static_extra_rows"] if int(r["pinned"] or 0) == 0
+        ]
+        active_highlights = (
+            unpinned_shared_imp5
+            + unpinned_private_imp5
+            + list(slices["shared_dynamic_rows"])
+            + list(slices["private_dynamic_rows"])
+        )[: max(0, int(max_highlights))]
 
         dyn_sections: List[str] = []
         if recent_lounge:
@@ -1541,7 +1879,7 @@ class MemoryPalace:
             if priv_items:
                 dyn_sections.append(f"L1[private:{pid}:recent]:\n" + "\n".join(priv_items))
         active_items = [
-            f"- #{h['id']}[{'S' if h['scope'] == self.registry.shared_scope else 'P'}|{h['wing']}/{h['room']}] {h['title']}"
+            f"- #{h['id']}[{'S' if h['scope'] == shared_scope else 'P'}|{h['wing']}/{h['room']}] {h['title']}"
             for h in active_highlights
             if int(h["id"]) not in pinned_ids and int(h["id"]) not in dyn_private_ids
         ]
@@ -1550,11 +1888,13 @@ class MemoryPalace:
 
         rooms = self.map_palace(persona=pid) if include_map else []
         if rooms:
-            compact_map = ", ".join(
-                f"{'S' if r['scope'] == self.registry.shared_scope else 'P'}:{r['wing']}/{r['room']}({r['count']})"
-                for r in rooms
+            map_line, _folded = _format_compact_map_line(
+                rooms,
+                shared_scope=shared_scope,
+                max_chars=max_map_chars,
             )
-            dyn_sections.append(f"MAP: {compact_map}")
+            if map_line:
+                dyn_sections.append(map_line)
 
         dyn_raw = "\n".join(dyn_sections).replace("\r\n", "\n").replace("\r", "\n").strip()
         if max_dynamic_tokens > 0:
@@ -1892,16 +2232,22 @@ class MemoryPalace:
         max_shared_pinned: Optional[int] = None,
         max_private_pinned: Optional[int] = None,
         max_pinned: Optional[int] = None,
+        max_shared_static: Optional[int] = None,
+        max_private_static: Optional[int] = None,
+        max_map_chars: int = DEFAULT_WAKEUP_MAP_MAX_CHARS,
         max_rooms: int = 20,
         body_scan_limit: int = 300,
     ) -> Dict[str, Any]:
         """Read-only diagnostics for scaling bottlenecks, search blindspots, and DB integrity."""
         pid = self.registry.resolve_persona_id(persona)
+        p_scope = None if pid == self.registry.shared_scope else f"persona:{pid}"
         scopes = self.registry.allowed_scopes(pid, "default")
         placeholders = ",".join("?" for _ in scopes)
         conn = self.storage.conn
+        shared_scope = self.registry.shared_scope
 
         findings: List[Dict[str, Any]] = []
+        advisories: List[Dict[str, Any]] = []
 
         # 1. SQLite structural integrity, FTS5 integrity, version compatibility & freelist
         qc_rows = conn.execute("PRAGMA quick_check").fetchall()
@@ -1989,33 +2335,102 @@ class MemoryPalace:
             ).fetchone()[0]
         )
 
-        # 3. L1 anchor density & overflow check
-        anchor_rows = conn.execute(
-            f"""
-            SELECT id, scope, wing, room, hall, title, importance, pinned
-            FROM drawers
-            WHERE scope IN ({placeholders})
-              AND status = 'active'
-              AND wing != 'lounge'
-              AND (pinned = 1 OR importance >= 4)
-            ORDER BY pinned DESC, importance DESC, updated_at DESC
-            """,
-            scopes,
-        ).fetchall()
-        shared_pinned_count = sum(
-            1 for r in anchor_rows if int(r["pinned"]) == 1 and r["scope"] == self.registry.shared_scope
-        )
-        private_pinned_count = sum(
-            1 for r in anchor_rows if int(r["pinned"]) == 1 and r["scope"] != self.registry.shared_scope
-        )
-        pinned_count = shared_pinned_count + private_pinned_count
-        high_imp_count = len(anchor_rows)
+        # 3. L1 static anchor invariants (mutually exclusive 3-way partition; dynamic imp=4 graduates to L2)
         legacy_pin_mode, eff_shared_pin_cap, eff_private_pin_cap, eff_total_pin_cap = _resolve_pin_limits(
             max_shared_pinned=max_shared_pinned,
             max_private_pinned=max_private_pinned,
             max_pinned=max_pinned,
         )
-        shared_scope = self.registry.shared_scope
+        eff_shared_static_cap, eff_private_static_cap = _resolve_static_limits(
+            max_shared_static=max_shared_static,
+            max_private_static=max_private_static,
+        )
+
+        # Fetch static rows with #97 SQL CASE masking so private wing/room/title never leave SQLite
+        shared_static_rows = conn.execute(
+            """
+            SELECT id, scope, wing, room, hall, title, importance, pinned
+            FROM drawers
+            WHERE scope = ?
+              AND status = 'active'
+              AND wing != 'lounge'
+              AND (pinned = 1 OR importance = 5)
+            ORDER BY pinned DESC, importance DESC, updated_at DESC, id DESC
+            """,
+            (shared_scope,),
+        ).fetchall()
+        private_static_rows = (
+            conn.execute(
+                """
+                SELECT id, scope, hall, importance, pinned
+                FROM drawers
+                WHERE scope = ?
+                  AND status = 'active'
+                  AND wing != 'lounge'
+                  AND (pinned = 1 OR importance = 5)
+                ORDER BY pinned DESC, importance DESC, updated_at DESC, id DESC
+                """,
+                (p_scope,),
+            ).fetchall()
+            if p_scope
+            else []
+        )
+
+        shared_pinned_count = sum(1 for r in shared_static_rows if int(r["pinned"]) == 1)
+        shared_imp5_unpinned_count = sum(1 for r in shared_static_rows if int(r["pinned"]) == 0)
+        shared_static_count = len(shared_static_rows)
+        private_pinned_count = sum(1 for r in private_static_rows if int(r["pinned"]) == 1)
+        private_imp5_unpinned_count = sum(1 for r in private_static_rows if int(r["pinned"]) == 0)
+        private_static_count = len(private_static_rows)
+        pinned_count = shared_pinned_count + private_pinned_count
+
+        shared_static_overflow_rows = shared_static_rows[eff_shared_static_cap:]
+        private_static_overflow_rows = private_static_rows[eff_private_static_cap:]
+        shared_static_overflow = len(shared_static_overflow_rows)
+        private_static_overflow = len(private_static_overflow_rows)
+
+        dyn_rows_cnt = conn.execute(
+            f"""
+            SELECT
+              scope,
+              COUNT(*) AS cnt
+            FROM drawers
+            WHERE scope IN ({placeholders})
+              AND status = 'active'
+              AND wing != 'lounge'
+              AND pinned = 0
+              AND importance = 4
+            GROUP BY scope
+            """,
+            scopes,
+        ).fetchall()
+        shared_dynamic_count = 0
+        private_dynamic_count = 0
+        for dr in dyn_rows_cnt:
+            if dr["scope"] == shared_scope:
+                shared_dynamic_count += int(dr["cnt"] or 0)
+            else:
+                private_dynamic_count += int(dr["cnt"] or 0)
+        dynamic_total_count = shared_dynamic_count + private_dynamic_count
+        high_imp_count = shared_static_count + private_static_count + dynamic_total_count
+
+        cutoff_90d = (
+            datetime.now(timezone.utc) - timedelta(days=DEFAULT_STALE_IMP4_DAYS)
+        ).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        stale_imp4_90d_count = int(
+            conn.execute(
+                f"""
+                SELECT COUNT(*) FROM drawers
+                WHERE scope IN ({placeholders})
+                  AND status = 'active'
+                  AND wing != 'lounge'
+                  AND pinned = 0
+                  AND importance = 4
+                  AND COALESCE(last_accessed_at, updated_at) < ?
+                """,
+                (*scopes, cutoff_90d),
+            ).fetchone()[0]
+        )
 
         def _mask_target_entry(
             scope_val: str,
@@ -2042,33 +2457,34 @@ class MemoryPalace:
 
         overflow_anchors: List[Dict[str, Any]] = []
         overflow_targets_map: Dict[Tuple[str, str, str, str], int] = {}
-        for r in anchor_rows[max_highlights:]:
+        for r in shared_static_overflow_rows:
+            r_hall = str(r["hall"] or "")
+            overflow_anchors.append(
+                {
+                    "scope_class": "shared",
+                    "id": int(r["id"]),
+                    "wing": r["wing"],
+                    "room": r["room"],
+                    "hall": r_hall,
+                    "title": r["title"],
+                    "importance": int(r["importance"]),
+                }
+            )
+            tkey = (shared_scope, str(r["wing"] or ""), str(r["room"] or ""), r_hall)
+            overflow_targets_map[tkey] = overflow_targets_map.get(tkey, 0) + 1
+        for r in private_static_overflow_rows:
             r_scope = str(r["scope"])
             r_hall = str(r["hall"] or "")
-            if r_scope == shared_scope:
-                overflow_anchors.append(
-                    {
-                        "scope_class": "shared",
-                        "id": int(r["id"]),
-                        "wing": r["wing"],
-                        "room": r["room"],
-                        "hall": r_hall,
-                        "title": r["title"],
-                        "importance": int(r["importance"]),
-                    }
-                )
-                tkey = (r_scope, str(r["wing"] or ""), str(r["room"] or ""), r_hall)
-            else:
-                target_pid = r_scope.split(":", 1)[1] if r_scope.startswith("persona:") else pid
-                overflow_anchors.append(
-                    {
-                        "scope_class": "private",
-                        "persona_id": target_pid,
-                        "hall": r_hall,
-                        "importance": int(r["importance"]),
-                    }
-                )
-                tkey = (r_scope, "", "", r_hall)
+            target_pid = r_scope.split(":", 1)[1] if r_scope.startswith("persona:") else pid
+            overflow_anchors.append(
+                {
+                    "scope_class": "private",
+                    "persona_id": target_pid,
+                    "hall": r_hall,
+                    "importance": int(r["importance"]),
+                }
+            )
+            tkey = (r_scope, "", "", r_hall)
             overflow_targets_map[tkey] = overflow_targets_map.get(tkey, 0) + 1
         overflow_targets = [
             _mask_target_entry(s_val, w_pub, r_pub, [h_val] if h_val else [], cnt)
@@ -2105,38 +2521,53 @@ class MemoryPalace:
                     }
                 )
         if overflow_anchors:
+            parts_ov: List[str] = []
+            if shared_static_overflow > 0:
+                parts_ov.append(f"공용 정적 {shared_static_count}/{eff_shared_static_cap}")
+            if private_static_overflow > 0:
+                parts_ov.append(f"사적 정적 {private_static_count}/{eff_private_static_cap}")
             findings.append(
                 {
                     "level": "warn",
                     "code": "l1_anchor_overflow",
                     "message": (
-                        f"고중요도/고정 서랍이 {high_imp_count}건으로 wakeup 앵커 한도({max_highlights}건)를 "
-                        f"{len(overflow_anchors)}건 초과해 일부가 부팅 시 가려집니다."
+                        f"정적 앵커(고정핀·비고정 imp=5)가 한도를 초과했습니다: {', '.join(parts_ov)} "
+                        f"(총 초과 {len(overflow_anchors)}건)."
                     ),
-                    "hint": "오래된 결정 서랍은 supersede로 갱신하거나 reprioritize로 정리하십시오.",
+                    "hint": "비고정 imp=5 증설은 합의(공용 confirm_shared) 후 핵심만 유지하고, 일반 결정은 imp=4(L2 자연 졸업)로 두십시오.",
                     "targets": overflow_targets,
                 }
             )
 
-        # 4. Wakeup character/token budget utilization (measure unclipped length)
-        raw_wakeup = self.wakeup(
+        # 4. Wakeup character/token budget utilization (core-first measurement; dynamic imp=4 is elastic)
+        packed_wakeup = self.wakeup(
             persona=pid,
-            max_chars=1_000_000,
+            max_chars=max_chars,
             max_highlights=max_highlights,
             max_shared_pinned=max_shared_pinned,
             max_private_pinned=max_private_pinned,
             max_pinned=max_pinned,
+            max_shared_static=max_shared_static,
+            max_private_static=max_private_static,
+            max_map_chars=max_map_chars,
         )
-        raw_chars = len(raw_wakeup["text"])
-        usage_pct = round((raw_chars / max(1, max_chars)) * 100.0, 1)
-        truncated = raw_chars > max_chars
+        core_chars = int(packed_wakeup["core_chars"])
+        packed_chars = int(packed_wakeup["char_count"])
+        unclipped_chars = int(packed_wakeup["unclipped_chars"])
+        dynamic_visible_count = int(packed_wakeup["dynamic_visible_count"])
+        dynamic_graduated_count = int(packed_wakeup["dynamic_graduated_count"])
+        map_chars = int(packed_wakeup["map_chars"])
+        map_folded_count = int(packed_wakeup["map_folded_count"])
+
+        usage_pct = round((core_chars / max(1, max_chars)) * 100.0, 1)
+        truncated = core_chars > max_chars
         if truncated:
             findings.append(
                 {
                     "level": "warn",
                     "code": "wakeup_truncated",
-                    "message": f"wakeup 출력({raw_chars}자)이 예산 한도({max_chars}자, {usage_pct}%)를 초과해 말미가 잘립니다.",
-                    "hint": "방 지도를 표준 분류로 통합하거나 L1 앵커 제목을 짧게 유지하십시오.",
+                    "message": f"필수 코어 wakeup({core_chars}자)이 예산 한도({max_chars}자, {usage_pct}%)를 초과해 압축됩니다.",
+                    "hint": "정적 앵커 제목을 간결하게 줄이거나 L0 요약 및 정적 앵커 수를 조정하십시오.",
                 }
             )
         elif usage_pct >= 80.0:
@@ -2144,8 +2575,30 @@ class MemoryPalace:
                 {
                     "level": "info",
                     "code": "wakeup_near_budget",
-                    "message": f"wakeup 출력이 예산의 {usage_pct}%({raw_chars}/{max_chars}자)에 도달했습니다.",
-                    "hint": "추가 방 생성을 자제하고 기존 wing/room을 재사용하십시오.",
+                    "message": f"필수 코어 wakeup이 예산의 {usage_pct}%({core_chars}/{max_chars}자)에 도달했습니다.",
+                    "hint": "동적 imp=4 서랍은 잔여 예산에 탄력 배치되며, 정적 앵커 추가만 신중히 관리하십시오.",
+                }
+            )
+
+        if dynamic_total_count > 0:
+            advisories.append(
+                {
+                    "level": "info",
+                    "code": "dynamic_l2_queue",
+                    "message": (
+                        f"동적 imp=4 활성 앵커 {dynamic_total_count}건 "
+                        f"(부팅 노출 {dynamic_visible_count}건 · L2 자연 대기 {dynamic_graduated_count}건)."
+                    ),
+                    "hint": "정상 누적 상태입니다. 수동 강등(imp=3) 대신 L2 온디맨드 회상과 supersede 갱신을 활용하십시오.",
+                }
+            )
+        if stale_imp4_90d_count > 0:
+            advisories.append(
+                {
+                    "level": "info",
+                    "code": "stale_imp4_review",
+                    "message": f"{DEFAULT_STALE_IMP4_DAYS}일 이상 미갱신·미회상된 비고정 imp=4 서랍이 {stale_imp4_90d_count}건 있습니다.",
+                    "hint": "폐기·변경된 옛 결정이라면 해당 세션에서 supersede로 정리하십시오(자동 변경 없음).",
                 }
             )
 
@@ -2218,6 +2671,30 @@ class MemoryPalace:
                     cnt,
                 )
             )
+        cutoff_30d = (
+            datetime.now(timezone.utc) - timedelta(days=30)
+        ).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        recent_untagged_row = conn.execute(
+            f"""
+            SELECT
+                COUNT(*) AS recent_total,
+                SUM(CASE WHEN TRIM(COALESCE(tags, '')) = '' THEN 1 ELSE 0 END) AS recent_untagged
+            FROM drawers
+            WHERE scope IN ({placeholders})
+              AND status = 'active'
+              AND hall NOT IN ({nd_placeholders})
+              AND updated_at >= ?
+            """,
+            [*scopes, *non_dedupe_sorted, cutoff_30d],
+        ).fetchone()
+        recent_30d_knowledge_count = int(recent_untagged_row["recent_total"] or 0) if recent_untagged_row else 0
+        untagged_recent_30d_count = int(recent_untagged_row["recent_untagged"] or 0) if recent_untagged_row else 0
+        untagged_recent_30d_ratio = (
+            round(untagged_recent_30d_count / recent_30d_knowledge_count, 3)
+            if recent_30d_knowledge_count > 0
+            else 0.0
+        )
+
         untagged_sample_ids = sorted(untagged_shared_ids)[:5]
         if untagged_count > 0:
             has_private_untagged = any(t["scope_class"] == "private" for t in untagged_targets)
@@ -2227,11 +2704,15 @@ class MemoryPalace:
                 sample_suffix = f" (공용 {ids_txt}" + (", 사적 포함)" if has_private_untagged else ")")
             elif has_private_untagged:
                 sample_suffix = " (사적 서랍 — 경로 비노출)"
+            ratio_pct = round(untagged_recent_30d_ratio * 100.0, 1)
             findings.append(
                 {
-                    "level": "warn" if untagged_count >= DEFAULT_UNTAGGED_WARN_THRESHOLD else "info",
+                    "level": "info",
                     "code": "untagged_drawers",
-                    "message": f"태그가 비어 있는 지식 서랍이 {untagged_count}건 있습니다{sample_suffix}.",
+                    "message": (
+                        f"태그가 비어 있는 지식 서랍이 {untagged_count}건 있습니다{sample_suffix} "
+                        f"(최근 30일 {untagged_recent_30d_count}/{recent_30d_knowledge_count}건, {ratio_pct}%)."
+                    ),
                     "hint": (
                         "동의어/단문 검색 누락을 막으려면 핵심 키워드와 영문 약어를 tags에 함께 저장하십시오. "
                         + ("사적 서랍은 해당 페르소나 세션에서 자가 점검하십시오." if has_private_untagged else "")
@@ -2389,17 +2870,37 @@ class MemoryPalace:
                 "private_pinned_count": private_pinned_count,
                 "max_private_pinned": eff_private_pin_cap,
                 "pin_limit_mode": "legacy_total" if legacy_pin_mode else "split",
+                "shared_imp5_unpinned_count": shared_imp5_unpinned_count,
+                "shared_static_count": shared_static_count,
+                "max_shared_static": eff_shared_static_cap,
+                "shared_static_overflow": shared_static_overflow,
+                "private_imp5_unpinned_count": private_imp5_unpinned_count,
+                "private_static_count": private_static_count,
+                "max_private_static": eff_private_static_cap,
+                "private_static_overflow": private_static_overflow,
+                "shared_dynamic_count": shared_dynamic_count,
+                "private_dynamic_count": private_dynamic_count,
+                "dynamic_total_count": dynamic_total_count,
+                "dynamic_visible_count": dynamic_visible_count,
+                "dynamic_graduated_count": dynamic_graduated_count,
+                "stale_imp4_90d_count": stale_imp4_90d_count,
                 "high_importance_count": high_imp_count,
                 "max_highlights": max_highlights,
                 "overflow_count": len(overflow_anchors),
                 "overflow_sample": overflow_anchors[:5],
             },
             "wakeup_budget": {
-                "raw_chars": raw_chars,
+                "raw_chars": core_chars,
+                "core_chars": core_chars,
+                "packed_chars": packed_chars,
+                "unclipped_chars": unclipped_chars,
+                "map_chars": map_chars,
+                "map_max_chars": max_map_chars,
+                "map_folded_count": map_folded_count,
                 "max_chars": max_chars,
                 "usage_pct": usage_pct,
                 "truncated": truncated,
-                "est_tokens": round(raw_chars / 3.5),
+                "est_tokens": round(packed_chars / 3.5),
             },
             "rooms": {
                 "count": room_count,
@@ -2409,6 +2910,9 @@ class MemoryPalace:
             "search_hygiene": {
                 "untagged_active_count": untagged_count,
                 "untagged_sample_ids": untagged_sample_ids,
+                "recent_30d_knowledge_count": recent_30d_knowledge_count,
+                "untagged_recent_30d_count": untagged_recent_30d_count,
+                "untagged_recent_30d_ratio": untagged_recent_30d_ratio,
                 "body_scan_limit": body_scan_limit,
                 "body_scan_overflow": scoped_active > body_scan_limit,
                 "duplicate_group_count": len(duplicate_groups),
@@ -2421,5 +2925,6 @@ class MemoryPalace:
                 "freelist_count": freelist_count,
                 "reclaimable_bytes": reclaimable_bytes,
             },
+            "advisories": advisories,
             "findings": findings,
         }

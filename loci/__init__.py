@@ -1,6 +1,6 @@
 """Method of Loci — Zero-dependency app-neutral memory palace & persona hub."""
 
-__version__ = "5.2.1"
+__version__ = "5.2.2"
 DEFAULT_GITHUB_REPO = "sinanzoo2nd/MethodOfLoci"
 
 from .addons import (
@@ -156,8 +156,11 @@ from .mood import (
 )
 from .palace import (
     DEFAULT_MAX_PRIVATE_PINNED,
+    DEFAULT_MAX_PRIVATE_STATIC,
     DEFAULT_MAX_SHARED_PINNED,
+    DEFAULT_MAX_SHARED_STATIC,
     DEFAULT_SOURCE_APP,
+    DEFAULT_WAKEUP_MAP_MAX_CHARS,
     DEFAULT_WAKEUP_MAX_CHARS,
     DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS,
     IDEMPOTENCY_KEY_MAX_LEN,
@@ -555,7 +558,10 @@ __all__ = [
     "DEFAULT_MAX_UNAPPROVED_DRAFTS",
     "DEFAULT_WEEKLY_BACKUP_DAYS",
     "DEFAULT_MAX_PRIVATE_PINNED",
+    "DEFAULT_MAX_PRIVATE_STATIC",
     "DEFAULT_MAX_SHARED_PINNED",
+    "DEFAULT_MAX_SHARED_STATIC",
+    "DEFAULT_WAKEUP_MAP_MAX_CHARS",
     "DEFAULT_WAKEUP_MAX_CHARS",
     "DEFAULT_WAKEUP_PIN_LINE_MAX_CHARS",
     "IDEMPOTENCY_KEY_MAX_LEN",

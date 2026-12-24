@@ -4467,9 +4467,9 @@ class PersonaStudioApp:
                     VoltTheme.INK_STRONG,
                 ),
                 (
-                    "L1 부팅 앵커",
-                    f"고정 S:{a.get('shared_pinned_count', 0)}/{a.get('max_shared_pinned', 3)} · P:{a.get('private_pinned_count', 0)}/{a.get('max_private_pinned', 3)}",
-                    f"고중요 {a['high_importance_count']}/{a['max_highlights']} · 가려짐 {a['overflow_count']}건",
+                    "L1 정적 앵커",
+                    f"핀 S:{a.get('shared_pinned_count', 0)}/{a.get('max_shared_pinned', 3)} · P:{a.get('private_pinned_count', 0)}/{a.get('max_private_pinned', 3)}",
+                    f"정적 S:{a.get('shared_static_count', 0)}/{a.get('max_shared_static', 6)} · P:{a.get('private_static_count', 0)}/{a.get('max_private_static', 4)} · L2대기 {a.get('dynamic_graduated_count', 0)}",
                     VoltTheme.WARN
                     if (
                         a["overflow_count"] > 0
@@ -4481,7 +4481,8 @@ class PersonaStudioApp:
                 (
                     "방 지도 (MAP)",
                     f"{r['count']} / {r['max_rooms']} rooms",
-                    f"단건 방 {r['singleton_count']}개",
+                    f"단건 방 {r['singleton_count']}개"
+                    + (f" · +{w.get('map_folded_count', 0)} 접힘" if w.get("map_folded_count", 0) else ""),
                     VoltTheme.PRIMARY_SOFT if r["count"] > r["max_rooms"] else VoltTheme.INK_STRONG,
                 ),
                 (
@@ -4491,7 +4492,7 @@ class PersonaStudioApp:
                     if not s["body_scan_overflow"]
                     else "단문 스캔 300건 초과 (중복·태그 전수)",
                     VoltTheme.WARN
-                    if (s["untagged_active_count"] >= 20 or s.get("duplicate_group_count", len(s["duplicate_title_groups"])))
+                    if s.get("duplicate_group_count", len(s["duplicate_title_groups"]))
                     else VoltTheme.INK_STRONG,
                 ),
                 (
@@ -4538,10 +4539,13 @@ class PersonaStudioApp:
                 side=tk.LEFT
             )
             pct = float(w["usage_pct"])
+            core_c = w.get("core_chars", w["raw_chars"])
+            packed_c = w.get("packed_chars", core_c)
+            fold_note = f" · MAP +{w.get('map_folded_count', 0)}" if w.get("map_folded_count", 0) else ""
             bar_color = VoltTheme.DANGER_TEXT if w["truncated"] else (VoltTheme.WARN if pct >= 80.0 else VoltTheme.PRIMARY)
             tk.Label(
                 whdr,
-                text=f"{w['raw_chars']} / {w['max_chars']} chars ({pct:.1f}% · ~{w['est_tokens']} tok)",
+                text=f"코어 {core_c}/{w['max_chars']} ({pct:.1f}%) · 출력 {packed_c}자 (~{w['est_tokens']} tok){fold_note}",
                 bg=VoltTheme.CANVAS_SOFT,
                 fg=bar_color,
                 font=self.f_mono_sm,
@@ -4574,7 +4578,8 @@ class PersonaStudioApp:
                 anchor="w", pady=(0, 8)
             )
             findings = rep.get("findings") or []
-            if not findings:
+            advisories = rep.get("advisories") or []
+            if not findings and not advisories:
                 ok_row = tk.Frame(fbox, bg=VoltTheme.CANVAS)
                 ok_row.pack(fill=tk.X, pady=8)
                 dot = tk.Canvas(ok_row, width=8, height=8, bg=VoltTheme.CANVAS, highlightthickness=0)
@@ -4596,8 +4601,22 @@ class PersonaStudioApp:
                 f_canvas.bind("<Configure>", lambda e: f_canvas.itemconfigure(f_win, width=e.width))
                 f_canvas.configure(yscrollcommand=f_scroll.set)
                 f_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-                if len(findings) > 3:
+                if len(findings) + len(advisories) > 3:
                     f_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+                if not findings:
+                    ok_row = tk.Frame(f_inner, bg=VoltTheme.CANVAS)
+                    ok_row.pack(fill=tk.X, pady=(0, 8))
+                    dot = tk.Canvas(ok_row, width=8, height=8, bg=VoltTheme.CANVAS, highlightthickness=0)
+                    dot.create_oval(1, 1, 7, 7, fill=VoltTheme.PRIMARY, outline="")
+                    dot.pack(side=tk.LEFT, padx=(0, 8))
+                    tk.Label(
+                        ok_row,
+                        text="조치 필요 항목 없음 · 모든 정적 불변식이 정상 범위입니다.",
+                        bg=VoltTheme.CANVAS,
+                        fg=VoltTheme.PRIMARY_SOFT,
+                        font=self.f_sm_bold,
+                    ).pack(side=tk.LEFT)
 
                 for item in findings:
                     lvl = str(item.get("level", "info")).upper()
@@ -4646,6 +4665,31 @@ class PersonaStudioApp:
                         tk.Label(
                             row,
                             text=f"→ {item['hint']}",
+                            bg=VoltTheme.CANVAS_SOFT,
+                            fg=VoltTheme.BODY,
+                            font=self.f_sm,
+                            justify=tk.LEFT,
+                            wraplength=560,
+                            anchor="w",
+                        ).pack(fill=tk.X, pady=(3, 0))
+
+                for adv in advisories:
+                    row = tk.Frame(f_inner, bg=VoltTheme.CANVAS_SOFT, padx=10, pady=8)
+                    row.pack(fill=tk.X, pady=(0, 6))
+                    tk.Label(
+                        row,
+                        text=f"[INFO] {adv.get('message', '')}",
+                        bg=VoltTheme.CANVAS_SOFT,
+                        fg=VoltTheme.MUTE,
+                        font=self.f_sm_bold,
+                        justify=tk.LEFT,
+                        wraplength=560,
+                        anchor="w",
+                    ).pack(fill=tk.X)
+                    if adv.get("hint"):
+                        tk.Label(
+                            row,
+                            text=f"→ {adv['hint']}",
                             bg=VoltTheme.CANVAS_SOFT,
                             fg=VoltTheme.BODY,
                             font=self.f_sm,

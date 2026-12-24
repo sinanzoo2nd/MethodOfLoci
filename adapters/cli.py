@@ -115,17 +115,33 @@ def _format_doctor_report(rep: dict) -> str:
             f"(total {a['pinned_count']}/{a['max_pinned']})"
         )
 
+    static_desc = (
+        f"static=S:{a.get('shared_static_count', 0)}/{a.get('max_shared_static', 6)} "
+        f"P:{a.get('private_static_count', 0)}/{a.get('max_private_static', 4)}"
+    )
+    dyn_desc = (
+        f"dynamic={a.get('dynamic_total_count', 0)} "
+        f"(vis={a.get('dynamic_visible_count', 0)}, L2={a.get('dynamic_graduated_count', 0)})"
+    )
+    core_c = w.get("core_chars", w["raw_chars"])
+    packed_c = w.get("packed_chars", core_c)
+    map_info = f"map={w.get('map_chars', 0)}c"
+    if w.get("map_folded_count", 0):
+        map_info += f"(+{w['map_folded_count']} folded)"
+    unt_30d = f"{s.get('untagged_recent_30d_count', 0)}/{s.get('recent_30d_knowledge_count', 0)}"
+
     lines = [
         f"[LOCI DOCTOR | {rep['grade']} | persona={rep['persona']}]",
         f"  SQLite integrity : {rep['sqlite_integrity']} · FTS5: {rep.get('fts_integrity', 'ok')}",
         f"  Drawers          : active={c['active_scoped']} (global active={c['active_global']}, superseded={c['superseded_global']}, archived={c['archived_global']})",
-        f"  L1 anchors       : {pin_desc} · high_imp={a['high_importance_count']}/{a['max_highlights']} (overflow={a['overflow_count']})",
-        f"  Wakeup budget    : {w['raw_chars']}/{w['max_chars']} chars ({w['usage_pct']}%, ~{w['est_tokens']} tok, truncated={w['truncated']})",
+        f"  L1 anchors       : {pin_desc} · {static_desc} (overflow={a['overflow_count']}) · {dyn_desc}",
+        f"  Wakeup budget    : core={core_c}/{w['max_chars']} ({w['usage_pct']}%) · packed={packed_c} (~{w['est_tokens']} tok, truncated={w['truncated']}, {map_info})",
         f"  Room map         : {r['count']}/{r['max_rooms']} rooms (singleton={r['singleton_count']})",
-        f"  Search hygiene   : untagged={s['untagged_active_count']} · dup_groups={dup_total} · body_scan_overflow={s['body_scan_overflow']}",
+        f"  Search hygiene   : untagged={s['untagged_active_count']} (30d {unt_30d}) · dup_groups={dup_total} · body_scan_overflow={s['body_scan_overflow']}",
         f"  Storage          : {st['db_file_bytes'] / 1024:.1f} KB (compression={st['compression_ratio']}, reclaimable={st['reclaimable_bytes'] / 1024:.1f} KB)",
     ]
     findings = rep.get("findings") or []
+    advisories = rep.get("advisories") or []
     if not findings:
         lines.append("  Findings         : (none — all checks passed)")
     else:
@@ -140,6 +156,12 @@ def _format_doctor_report(rep: dict) -> str:
                 lines.append(f"      target: ... 외 {len(targets) - 5}건")
             if f.get("hint"):
                 lines.append(f"      hint: {f['hint']}")
+    if advisories:
+        lines.append("  Advisories:")
+        for adv in advisories:
+            lines.append(f"    - [INFO] {adv.get('code')}: {adv.get('message')}")
+            if adv.get("hint"):
+                lines.append(f"      hint: {adv['hint']}")
     return "\n".join(lines)
 
 
