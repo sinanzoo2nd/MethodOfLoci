@@ -59,6 +59,7 @@ from adapters.studio_updater import (
     default_releases_url,
     format_version_tag,
     is_safe_github_url,
+    normalize_github_repo,
 )
 
 from loci import (
@@ -5574,13 +5575,27 @@ class PersonaStudioApp:
             target = default_releases_url(self.update_checker.repo)
         if not is_safe_github_url(target):
             return False
+        opened = False
+        last_err: Optional[Exception] = None
         try:
-            webbrowser.open(target, new=2)
+            opened = bool(webbrowser.open(target, new=2))
+        except Exception as exc:
+            last_err = exc
+        if not opened and IS_WINDOWS and hasattr(os, "startfile"):
+            try:
+                os.startfile(target)  # type: ignore[attr-defined]
+                opened = True
+            except Exception as exc:
+                last_err = exc
+        if opened:
             self._set_status(f"UPDATE — 브라우저에서 {target} 열기 완료")
             return True
-        except Exception as exc:
-            self._volt_alert("브라우저 열기 실패", str(exc), eyebrow="E R R O R", tone="danger")
-            return False
+        msg = f"기본 브라우저로 링크를 열지 못했습니다.\n\n{target}"
+        if last_err is not None:
+            msg += f"\n\n원인: {last_err}"
+        self._set_status(f"UPDATE — 브라우저 열기 실패 ({target})")
+        self._volt_alert("브라우저 열기 실패", msg, eyebrow="E R R O R", tone="danger")
+        return False
 
     def _open_update_modal(self) -> tk.Toplevel:
         win, body = self._create_volt_dialog(
@@ -5635,7 +5650,12 @@ class PersonaStudioApp:
 
         var_cur = tk.StringVar(value=format_version_tag(self.update_checker.current_version))
         var_latest = tk.StringVar(value="-")
-        var_meta = tk.StringVar(value=f"저장소: github.com/{self.update_checker.repo}")
+        var_repo_link = tk.StringVar(value=f"github.com/{self.update_checker.repo}")
+        var_meta_suffix = tk.StringVar(value="")
+        modal_state: Dict[str, Any] = {
+            "result": self._latest_update_result,
+            "repo": normalize_github_repo(self.update_checker.repo),
+        }
 
         row_ver = tk.Frame(card, bg=VoltTheme.CANVAS_SOFT)
         row_ver.pack(fill=tk.X)
@@ -5662,14 +5682,45 @@ class PersonaStudioApp:
         )
         lbl_latest.pack(anchor="w", pady=(2, 0))
 
+        meta_row = tk.Frame(card, bg=VoltTheme.CANVAS_SOFT)
+        meta_row.pack(fill=tk.X, pady=(8, 0))
         tk.Label(
-            card,
-            textvariable=var_meta,
+            meta_row,
+            text="저장소: ",
+            bg=VoltTheme.CANVAS_SOFT,
+            fg=VoltTheme.MUTE,
+            font=self.f_mono_sm,
+        ).pack(side=tk.LEFT)
+        link_font = tkfont.Font(font=self.f_mono_sm)
+        link_font.configure(underline=True)
+
+        def _open_repo_home() -> None:
+            repo_slug = normalize_github_repo(modal_state.get("repo") or self.update_checker.repo)
+            self._open_update_release_url(f"https://github.com/{repo_slug}")
+
+        lbl_repo_link = tk.Label(
+            meta_row,
+            textvariable=var_repo_link,
+            bg=VoltTheme.CANVAS_SOFT,
+            fg=VoltTheme.PRIMARY_SOFT,
+            font=link_font,
+            cursor="hand2",
+            anchor="w",
+        )
+        lbl_repo_link._font_ref = link_font  # type: ignore[attr-defined]
+        lbl_repo_link.bind("<Button-1>", lambda _e: _open_repo_home())
+        lbl_repo_link.bind("<Enter>", lambda _e: lbl_repo_link.configure(fg=VoltTheme.PRIMARY))
+        lbl_repo_link.bind("<Leave>", lambda _e: lbl_repo_link.configure(fg=VoltTheme.PRIMARY_SOFT))
+        lbl_repo_link.pack(side=tk.LEFT)
+
+        tk.Label(
+            meta_row,
+            textvariable=var_meta_suffix,
             bg=VoltTheme.CANVAS_SOFT,
             fg=VoltTheme.MUTE,
             font=self.f_mono_sm,
             anchor="w",
-        ).pack(fill=tk.X, pady=(8, 0))
+        ).pack(side=tk.LEFT)
 
         tk.Label(
             body,
@@ -5679,16 +5730,15 @@ class PersonaStudioApp:
             font=self.f_eyebrow,
         ).pack(anchor="w", pady=(0, 6))
 
-        txt_notes = self._make_code_editor(body, height=8, font=self.f_body)
-        txt_notes.configure(state=tk.DISABLED)
-
-        modal_state: Dict[str, Any] = {"result": self._latest_update_result}
-
+        # Pack button bar BEFORE the expandable notes editor so high-DPI fonts never clip buttons.
         btn_row = tk.Frame(body, bg=VoltTheme.CANVAS)
-        btn_row.pack(fill=tk.X, pady=(12, 0))
+        btn_row.pack(side=tk.BOTTOM, fill=tk.X, pady=(12, 0))
 
         skip_host = tk.Frame(btn_row, bg=VoltTheme.CANVAS)
         skip_host.pack(side=tk.LEFT)
+
+        txt_notes = self._make_code_editor(body, height=8, font=self.f_body)
+        txt_notes.configure(state=tk.DISABLED)
 
         def _render_result(res: Optional[UpdateCheckResult]) -> None:
             if not win.winfo_exists():
@@ -5698,6 +5748,9 @@ class PersonaStudioApp:
                 ch.destroy()
 
             if res is None:
+                modal_state["repo"] = normalize_github_repo(self.update_checker.repo)
+                var_repo_link.set(f"github.com/{modal_state['repo']}")
+                var_meta_suffix.set("")
                 state_pill.set_text("조회 중...", fg=VoltTheme.MUTE, border=VoltTheme.HAIRLINE, dot_color="")
                 var_latest.set("확인 중...")
                 lbl_latest.configure(fg=VoltTheme.MUTE)
@@ -5715,10 +5768,13 @@ class PersonaStudioApp:
                     "cache": "로컬 캐시",
                     "error": "오프라인 / 오류",
                 }.get(res.source, res.source or "-")
-                meta_parts = [f"github.com/{res.repo}", f"출처: {src_label}"]
+                repo_slug = normalize_github_repo(res.repo or self.update_checker.repo)
+                modal_state["repo"] = repo_slug
+                var_repo_link.set(f"github.com/{repo_slug}")
+                suffix_parts = [f"출처: {src_label}"]
                 if checked_str:
-                    meta_parts.append(f"확인: {checked_str}")
-                var_meta.set(" · ".join(meta_parts))
+                    suffix_parts.append(f"확인: {checked_str}")
+                var_meta_suffix.set(" · " + " · ".join(suffix_parts))
 
                 if res.status == "error":
                     state_pill.set_text("확인 실패", fg=VoltTheme.DANGER_TEXT, border=VoltTheme.DANGER_BORDER, dot_color="")
@@ -5829,6 +5885,12 @@ class PersonaStudioApp:
         ).pack(side=tk.RIGHT, padx=(0, 8))
 
         _render_result(self._latest_update_result)
+        win.update_idletasks()
+        max_w = max(620, win.winfo_screenwidth() - 80)
+        max_h = max(490, win.winfo_screenheight() - 80)
+        fit_w = min(max_w, max(620, win.winfo_reqwidth()))
+        fit_h = min(max_h, max(490, win.winfo_reqheight()))
+        _center_over_parent(win, self.root, fit_w, fit_h)
         if self._latest_update_result is None:
             win.after(20, _trigger_recheck)
         win.focus_force()

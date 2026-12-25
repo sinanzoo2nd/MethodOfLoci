@@ -128,7 +128,7 @@ class TestAgyFlashSuppression(unittest.TestCase):
 
 class TestStudioUpdaterCore(unittest.TestCase):
     def test_version_ssot_and_semver_comparison(self) -> None:
-        self.assertEqual(__version__, "5.2.2")
+        self.assertEqual(__version__, "5.2.3")
         self.assertEqual(DEFAULT_GITHUB_REPO, "sinanzoo2nd/MethodOfLoci")
         self.assertIsNotNone(parse_semver("v4.2.0"))
         self.assertTrue(is_newer_version("4.1.0", "v4.2.0"))
@@ -318,10 +318,70 @@ class TestStudioUpdateUiIntegration(unittest.TestCase):
                 menu_labels = [item.label for item in app._build_tray_menu_items()]
                 self.assertTrue(any("업데이트 알림 (v4.4.0)" in lbl for lbl in menu_labels))
 
-                # Modal opens cleanly
+                # Modal opens cleanly with clickable repo link, safe fit sizing, and visible button bar
+                root.geometry("800x600+2000+2000")
+                root.deiconify()
                 win = app._open_update_modal()
-                root.update_idletasks()
+                win.geometry("+2000+2000")
+                root.update()
                 self.assertTrue(win.winfo_exists())
+                self.assertGreaterEqual(win.winfo_width(), min(win.winfo_reqwidth(), win.winfo_screenwidth() - 80))
+                self.assertGreaterEqual(win.winfo_height(), min(win.winfo_reqheight(), win.winfo_screenheight() - 80))
+
+                body = win.winfo_children()[1]
+                card = body.winfo_children()[2]
+                meta_row = card.winfo_children()[1]
+                link_labels = [
+                    w
+                    for w in meta_row.winfo_children()
+                    if isinstance(w, tk.Label) and str(w.cget("cursor")) == "hand2"
+                ]
+                self.assertEqual(len(link_labels), 1)
+                self.assertIn("github.com/sinanzoo2nd/MethodOfLoci", str(link_labels[0].cget("text")))
+                with mock.patch("adapters.persona_studio.webbrowser.open", return_value=True) as m_open:
+                    link_labels[0].event_generate("<Button-1>", x=5, y=5)
+                    root.update()
+                    m_open.assert_called_once_with("https://github.com/sinanzoo2nd/MethodOfLoci", new=2)
+
+                # Bottom button bar is packed before expandable notes and exposes GitHub 열기
+                btn_row = body.winfo_children()[4]
+                gh_buttons = [
+                    w for w in btn_row.winfo_children() if getattr(w, "_text", "") == "GitHub 열기"
+                ]
+                self.assertEqual(len(gh_buttons), 1)
+                self.assertTrue(gh_buttons[0].winfo_ismapped())
+                with mock.patch("adapters.persona_studio.webbrowser.open", return_value=True) as m_open_btn:
+                    gh_buttons[0].event_generate("<Button-1>", x=10, y=10)
+                    root.update()
+                    m_open_btn.assert_called_once_with(
+                        "https://github.com/sinanzoo2nd/MethodOfLoci/releases/tag/v4.4.0",
+                        new=2,
+                    )
+
+                # Verify browser fallback & failure handling
+                with (
+                    mock.patch("adapters.persona_studio.webbrowser.open", return_value=False) as m_wb,
+                    mock.patch("adapters.persona_studio.IS_WINDOWS", True),
+                    mock.patch("adapters.persona_studio.os.startfile", create=True) as m_sf,
+                ):
+                    self.assertTrue(
+                        app._open_update_release_url("https://github.com/sinanzoo2nd/MethodOfLoci/releases/tag/v4.4.0")
+                    )
+                    m_wb.assert_called_once()
+                    m_sf.assert_called_once_with("https://github.com/sinanzoo2nd/MethodOfLoci/releases/tag/v4.4.0")
+
+                with (
+                    mock.patch("adapters.persona_studio.webbrowser.open", return_value=False),
+                    mock.patch("adapters.persona_studio.IS_WINDOWS", True),
+                    mock.patch("adapters.persona_studio.os.startfile", create=True, side_effect=OSError("no handler")),
+                    mock.patch.object(app, "_volt_alert") as m_alert,
+                ):
+                    self.assertFalse(
+                        app._open_update_release_url("https://github.com/sinanzoo2nd/MethodOfLoci/releases/tag/v4.4.0")
+                    )
+                    m_alert.assert_called_once()
+                    self.assertNotIn("열기 완료", app.status_var.get())
+
                 win.destroy()
             finally:
                 app.quit_app()
