@@ -1,15 +1,20 @@
 """Method of Loci — Zero-dependency app-neutral memory palace & persona hub."""
 
-__version__ = "5.2.3"
+__version__ = "5.3.0"
 DEFAULT_GITHUB_REPO = "sinanzoo2nd/MethodOfLoci"
 
 from .addons import (
     AddonPlugin,
     DEFAULT_ADDONS_DIR,
     FieldSpec,
+    UTILITY_ADDON_STATES,
+    UTILITY_STATUS_ALLOWED_KEYS,
     discover_addons,
+    normalize_utility_status,
+    redact_utility_text,
     resolve_addon_stage_host,
     resolve_addon_turn_runner,
+    safe_utility_status,
 )
 from .contracts import (
     NullStageHostProvider,
@@ -359,6 +364,11 @@ __all__ = [
     "CouncilReplayLogger",
     "CouncilStateStore",
     "DEFAULT_ADDONS_DIR",
+    "UTILITY_ADDON_STATES",
+    "UTILITY_STATUS_ALLOWED_KEYS",
+    "normalize_utility_status",
+    "redact_utility_text",
+    "safe_utility_status",
     "DEFAULT_BACKUP_DIR",
     "DEFAULT_BACKUP_KEEP",
     "DEFAULT_IDEMPOTENCY_TTL_SEC",

@@ -8,7 +8,7 @@
 | 코어 런타임 | Python 3.11~3.15+ 표준 라이브러리 전용 (`pip` 필수 의존성 0) |
 | 저장소 · 검색 | SQLite3 WAL · `zlib` 압축 · FTS5 `trigram` 하이브리드 검색 · `Idempotency-Key` 24h |
 | 서버 아키텍처 | 헤드리스 `loci-daemon` 단일 소유 · `8765` 로컬 관리 전용 + `8766` 원격 전용 + stdlib SSE |
-| 공식 연동 | Antigravity (`addons/antigravity`, Thin Host Bridge) · PocketRisu / RisuAI (`addons/risuai`) · stdio MCP |
+| 공식 연동 | Antigravity (`addons/antigravity`, Thin Host Bridge) · PocketRisu / RisuAI (`addons/risuai`) · Spotify MCP (`addons/spotify`) · stdio MCP |
 
 ![Method of Loci Architecture](docs/assets/architecture.svg)
 
@@ -128,7 +128,7 @@ MethodOfLoci\
 ├── sidecars\           # Layer 2 호스트 중립 Persona Stage, HubRouter, Thin Host Bridge, stdlib SSE
 ├── adapters\           # Layer 2 CLI, stdio MCP(8도구), Persona Studio 감독자, Win32 트레이
 ├── workflows\          # Layer 2 run_workflow / TurnRunner 하이브리드 오케스트레이터
-├── addons\             # Layer 3 외부 앱 애드온 (공식 antigravity, risuai / 개인 애드온은 git 제외)
+├── addons\             # Layer 3 외부 앱 애드온 (공식 antigravity, risuai, spotify MCP / 개인 애드온은 git 제외)
 ├── personas.example\   # 공개 배포용 기본 4인 2.5D 퍼펫 풀팩 및 중립 assistant 템플릿
 ├── docs\               # 아키텍처 헌법, 프롬프트 규격, 2.5D 퍼펫 가이드, 미리보기 에셋
 └── tests\              # AST 경계, P0 보안 매트릭스, 데몬·브리지·멱등·SSE·RisuAI 회귀 테스트
@@ -147,6 +147,7 @@ MethodOfLoci\
 - [docs/PUPPET_25D_GUIDE.md](docs/PUPPET_25D_GUIDE.md) — 스탠딩 원화 기반 2.5D 스프링 퍼펫 제작 · 검증 가이드
 - [addons/README.md](addons/README.md) — 커스텀 애드온 · `TurnRunner` · `StageHostProvider` 구현 가이드
 - [addons/risuai/README.md](addons/risuai/README.md) — PocketRisu / RisuAI Windows 네이티브 설정 · 보안 고지 · Docker 가이드
+- [addons/spotify/README.md](addons/spotify/README.md) — Spotify Web API Personal Tier 비공개 BYO MCP 애드온 등록 · PKCE 로그인 · 오류 대응 가이드
 
 ```powershell
 py -3 -m unittest discover -s tests -p "test_*.py"

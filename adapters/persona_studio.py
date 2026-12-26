@@ -89,6 +89,7 @@ from loci import (
     normalize_council_effort,
     normalize_council_model,
     normalize_council_profile,
+    safe_utility_status,
     slugify_persona_id,
     split_model_effort_suffix,
 )
@@ -958,6 +959,12 @@ class PersonaStudioApp:
         self.addon_field_vars: Dict[Tuple[str, str], tk.StringVar] = {}
         self.addon_target_vars: Dict[str, tk.BooleanVar] = {}
         self.addon_editors: Dict[str, scrolledtext.ScrolledText] = {}
+        self._utility_status_cache: Dict[str, Optional[Dict[str, Any]]] = {}
+        self._utility_checklist_open: Dict[str, bool] = {}
+        self._utility_addons_host: Optional[tk.Frame] = None
+        self._utility_jump_host: Optional[tk.Frame] = None
+        self._addons_scroll_canvas: Optional[tk.Canvas] = None
+        self._addons_util_wrap: Optional[tk.Frame] = None
 
         if start_in_tray and self._can_use_tray():
             self.root.withdraw()
@@ -1114,6 +1121,12 @@ class PersonaStudioApp:
 
     def _importable_addons(self) -> List[AddonPlugin]:
         return [a for a in self.addons.values() if a.supports_import]
+
+    def _prompt_addons(self) -> List[AddonPlugin]:
+        return [a for a in self.addons.values() if getattr(a, "supports_prompt_addon", True)]
+
+    def _utility_addons(self) -> List[AddonPlugin]:
+        return [a for a in self.addons.values() if not getattr(a, "supports_prompt_addon", True)]
 
     def _opt_in_addons(self) -> List[AddonPlugin]:
         return [a for a in self.addons.values() if a.opt_in_per_persona]
@@ -1330,7 +1343,7 @@ class PersonaStudioApp:
         tabs_spec = [
             ("meta", "01  기본 정보 · 스코프"),
             ("prompt", "02  코어 프롬프트  prompt.md"),
-            ("addons", f"03  앱별 애드온  addons/ ({len(self.addons)})"),
+            ("addons", f"03  애드온  addons/ ({len(self.addons)})"),
             ("visuals", "04  비주얼 · 스테이지  live2d / puppet"),
             ("versions", "05  버전 · 백업  versions/"),
         ]
@@ -2550,11 +2563,411 @@ class PersonaStudioApp:
         self.load_persona(persona_id)
         self._sync_external_baseline()
 
+    def _copy_text_value(self, text: str, status_msg: str) -> None:
+        if not text:
+            return
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+            self.root.update_idletasks()
+            self._set_status(status_msg)
+        except Exception as exc:
+            self._volt_alert("클립보드 복사 실패", str(exc), eyebrow="E R R O R", tone="danger")
+
+    def _open_local_folder(self, folder: str) -> None:
+        target = Path(folder)
+        if not target.is_dir():
+            self._volt_alert("폴더 열기 실패", f"폴더를 찾을 수 없습니다: {target}", eyebrow="E R R O R", tone="danger")
+            return
+        try:
+            if IS_WINDOWS and hasattr(os, "startfile"):
+                os.startfile(str(target))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                proc = subprocess.Popen(["open", str(target)])
+                if proc.poll() not in (None, 0):
+                    raise OSError(f"open exit code {proc.poll()}")
+            else:
+                proc = subprocess.Popen(["xdg-open", str(target)])
+                if proc.poll() not in (None, 0):
+                    raise OSError(f"xdg-open exit code {proc.poll()}")
+            self._set_status(f"ADDON — 폴더 열기: {target}")
+        except FileNotFoundError as exc:
+            self._volt_alert("폴더 열기 실패", f"파일 탐색기 실행 도구를 찾을 수 없습니다: {exc}", eyebrow="E R R O R", tone="danger")
+        except Exception as exc:
+            self._volt_alert("폴더 열기 실패", str(exc), eyebrow="E R R O R", tone="danger")
+
+    def _open_markdown_guide_modal(self, title: str, doc_path: str) -> Optional[tk.Toplevel]:
+        path = Path(doc_path)
+        if not path.is_file():
+            self._volt_alert("가이드 열기 실패", f"문서를 찾을 수 없습니다: {path}", eyebrow="E R R O R", tone="danger")
+            return None
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except Exception as exc:
+            self._volt_alert("가이드 읽기 실패", str(exc), eyebrow="E R R O R", tone="danger")
+            return None
+
+        win = tk.Toplevel(self.root)
+        win.title(f"{title} — 설정 가이드")
+        win.configure(bg=VoltTheme.CANVAS)
+        win.resizable(True, True)
+        win.minsize(640, 480)
+        win.transient(self.root)
+        _center_over_parent(win, self.root, 780, 620)
+        _apply_win_dark_titlebar(win)
+
+        tk.Frame(win, bg=VoltTheme.PRIMARY, height=2).pack(fill=tk.X)
+        body = tk.Frame(win, bg=VoltTheme.CANVAS, padx=20, pady=16)
+        body.pack(fill=tk.BOTH, expand=True)
+
+        hdr = tk.Frame(body, bg=VoltTheme.CANVAS)
+        hdr.pack(fill=tk.X, pady=(0, 10))
+        tk.Label(hdr, text=f"{title}  —  {path.name}", bg=VoltTheme.CANVAS, fg=VoltTheme.INK_STRONG, font=self.f_section).pack(
+            side=tk.LEFT
+        )
+        btn_row = tk.Frame(body, bg=VoltTheme.CANVAS)
+        btn_row.pack(side=tk.BOTTOM, fill=tk.X, pady=(12, 0))
+        VoltButton(btn_row, text="닫기", command=win.destroy, variant="primary", font=self.f_sm_bold, padx=16, pady=6).pack(
+            side=tk.RIGHT
+        )
+        VoltButton(
+            btn_row,
+            text="폴더 열기",
+            command=lambda p=str(path.parent): self._open_local_folder(p),
+            variant="outline",
+            font=self.f_sm_bold,
+            padx=12,
+            pady=6,
+        ).pack(side=tk.RIGHT, padx=(0, 8))
+
+        viewer = self._make_code_editor(body, height=22, font=self.f_mono_sm)
+        viewer.insert("1.0", content)
+        viewer.configure(state=tk.DISABLED)
+        win.bind("<Escape>", lambda _e: win.destroy())
+        win.focus_force()
+        return win
+
+    def _get_utility_status_cached(self, addon: AddonPlugin, *, force: bool = False) -> Optional[Dict[str, Any]]:
+        if not force and addon.id in self._utility_status_cache:
+            return self._utility_status_cache[addon.id]
+        status = safe_utility_status(addon)
+        self._utility_status_cache[addon.id] = status
+        return status
+
+    def _jump_to_utility_addons(self) -> None:
+        canvas = getattr(self, "_addons_scroll_canvas", None)
+        if canvas is None or not canvas.winfo_exists():
+            return
+        try:
+            canvas.update_idletasks()
+            bbox = canvas.bbox("all")
+            if bbox is not None:
+                canvas.configure(scrollregion=bbox)
+            canvas.yview_moveto(1.0)
+        except Exception:
+            pass
+
+    def _toggle_utility_checklist(self, addon_id: str) -> None:
+        self._utility_checklist_open[addon_id] = not self._utility_checklist_open.get(addon_id, False)
+        self._refresh_utility_addons(force=False)
+
+    def _run_utility_init_config(self, addon: AddonPlugin) -> None:
+        try:
+            res = addon.init_utility_config() or {}
+        except Exception as exc:
+            self._volt_alert("예제 설정 생성 실패", str(exc), eyebrow="E R R O R", tone="danger")
+            return
+        if not res.get("ok"):
+            self._volt_alert(
+                "예제 설정 생성 실패",
+                str(res.get("error") or "설정을 초기화할 수 없습니다."),
+                eyebrow="E R R O R",
+                tone="danger",
+            )
+            return
+        self._set_status(f"ADDON — {res.get('message') or (addon.display_name + ' 설정 초기화 완료')}")
+        self._refresh_utility_addons(force=True)
+
+    def _refresh_utility_addons(self, *, force: bool = True) -> None:
+        host = getattr(self, "_utility_addons_host", None)
+        jump_host = getattr(self, "_utility_jump_host", None)
+        if host is None or not host.winfo_exists():
+            return
+        for ch in host.winfo_children():
+            ch.destroy()
+        if jump_host is not None and jump_host.winfo_exists():
+            for ch in jump_host.winfo_children():
+                ch.destroy()
+
+        util_entries: List[Tuple[AddonPlugin, Dict[str, Any]]] = []
+        for addon in self._utility_addons():
+            info = self._get_utility_status_cached(addon, force=force)
+            if info is not None:
+                util_entries.append((addon, info))
+
+        if not util_entries:
+            if jump_host is not None and jump_host.winfo_exists():
+                jump_host.pack_forget()
+            util_wrap = getattr(self, "_addons_util_wrap", None)
+            if util_wrap is not None and util_wrap.winfo_exists():
+                util_wrap.pack_forget()
+            return
+
+        tone_map = {
+            "connected": (VoltTheme.PRIMARY_SOFT, VoltTheme.PRIMARY, VoltTheme.PRIMARY),
+            "refreshable": (VoltTheme.PRIMARY_SOFT, VoltTheme.HAIRLINE_HOVER, VoltTheme.PRIMARY_SOFT),
+            "needs_auth": (VoltTheme.WARN, VoltTheme.WARN, VoltTheme.WARN),
+            "not_configured": (VoltTheme.BODY, VoltTheme.HAIRLINE_HOVER, ""),
+            "config_error": (VoltTheme.DANGER_TEXT, VoltTheme.DANGER_BORDER, ""),
+            "error": (VoltTheme.DANGER_TEXT, VoltTheme.DANGER_BORDER, ""),
+        }
+
+        if jump_host is not None and jump_host.winfo_exists():
+            jump_host.pack(fill=tk.X, pady=(0, 10))
+            chip_bar = tk.Frame(
+                jump_host,
+                bg=VoltTheme.CANVAS_SOFT,
+                highlightbackground=VoltTheme.HAIRLINE,
+                highlightthickness=1,
+                padx=12,
+                pady=6,
+            )
+            chip_bar.pack(fill=tk.X)
+            summary_bits = [f"{a.display_name}: {info['badge']}" for a, info in util_entries]
+            tk.Label(
+                chip_bar,
+                text=f"전역 유틸리티 · MCP 애드온 {len(util_entries)}개  —  " + " · ".join(summary_bits),
+                bg=VoltTheme.CANVAS_SOFT,
+                fg=VoltTheme.BODY,
+                font=self.f_mono_sm,
+                anchor="w",
+            ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            VoltButton(
+                chip_bar,
+                text="아래 카드로 이동 ↓",
+                command=self._jump_to_utility_addons,
+                variant="ghost",
+                font=self.f_mono_sm,
+                padx=8,
+                pady=2,
+                canvas_bg=VoltTheme.CANVAS_SOFT,
+            ).pack(side=tk.RIGHT)
+
+        util_wrap = getattr(self, "_addons_util_wrap", None)
+        if util_wrap is not None and util_wrap.winfo_exists() and not util_wrap.winfo_ismapped():
+            util_wrap.pack(fill=tk.X, pady=(10, 0))
+
+        hdr = tk.Frame(host, bg=VoltTheme.CANVAS)
+        hdr.pack(fill=tk.X, pady=(0, 6))
+        tk.Label(
+            hdr,
+            text="U T I L I T Y  ·  M C P   A D D O N S  (전역 · 페르소나 무관)",
+            bg=VoltTheme.CANVAS,
+            fg=VoltTheme.MUTE,
+            font=self.f_eyebrow,
+        ).pack(side=tk.LEFT)
+        VoltButton(
+            hdr,
+            text="상태 새로고침",
+            command=lambda: self._refresh_utility_addons(force=True),
+            variant="ghost",
+            font=self.f_mono_sm,
+            padx=8,
+            pady=2,
+        ).pack(side=tk.RIGHT)
+
+        for idx, (addon, info) in enumerate(util_entries):
+            state_key = str(info.get("state") or "not_configured")
+            fg_col, bd_col, dot_col = tone_map.get(state_key, tone_map["not_configured"])
+            badge_txt = str(info.get("badge") or state_key)
+            summary_txt = str(info.get("summary") or addon.description or "독립 유틸리티 애드온")
+            warning_txt = str(info.get("warning") or "").strip()
+            checklist = list(info.get("checklist") or [])
+
+            card = tk.Frame(
+                host,
+                bg=VoltTheme.CANVAS_SOFT,
+                highlightbackground=VoltTheme.HAIRLINE,
+                highlightthickness=1,
+                padx=14,
+                pady=10,
+            )
+            card.pack(fill=tk.X, pady=(0, 8 if idx < len(util_entries) - 1 else 0))
+
+            top = tk.Frame(card, bg=VoltTheme.CANVAS_SOFT)
+            top.pack(fill=tk.X)
+            tag_label = addon.badge_label or addon.id.upper()
+            VoltPill(
+                top,
+                text=tag_label,
+                font=self.f_mono_sm,
+                fg=VoltTheme.PRIMARY_SOFT,
+                border=VoltTheme.HAIRLINE,
+                canvas_bg=VoltTheme.CANVAS_SOFT,
+                padx=7,
+                pady=1,
+            ).pack(side=tk.LEFT, padx=(0, 8))
+            tk.Label(
+                top,
+                text=addon.display_name,
+                bg=VoltTheme.CANVAS_SOFT,
+                fg=VoltTheme.INK_STRONG,
+                font=self.f_body_bold,
+            ).pack(side=tk.LEFT)
+            tk.Label(
+                top,
+                text="  · 전역 · 페르소나 무관",
+                bg=VoltTheme.CANVAS_SOFT,
+                fg=VoltTheme.MUTE,
+                font=self.f_mono_sm,
+            ).pack(side=tk.LEFT)
+            VoltPill(
+                top,
+                text=badge_txt,
+                font=self.f_mono_sm,
+                fg=fg_col,
+                border=bd_col,
+                dot_color=dot_col,
+                canvas_bg=VoltTheme.CANVAS_SOFT,
+                padx=8,
+                pady=2,
+            ).pack(side=tk.RIGHT)
+
+            tk.Label(
+                card,
+                text=summary_txt,
+                bg=VoltTheme.CANVAS_SOFT,
+                fg=VoltTheme.BODY,
+                font=self.f_sm,
+                anchor="w",
+                justify=tk.LEFT,
+            ).pack(fill=tk.X, pady=(6, 0))
+            if warning_txt:
+                tk.Label(
+                    card,
+                    text=warning_txt,
+                    bg=VoltTheme.CANVAS_SOFT,
+                    fg=VoltTheme.WARN,
+                    font=self.f_mono_sm,
+                    anchor="w",
+                ).pack(fill=tk.X, pady=(2, 0))
+
+            if checklist and self._utility_checklist_open.get(addon.id, False):
+                steps_box = tk.Frame(
+                    card,
+                    bg=VoltTheme.CANVAS,
+                    highlightbackground=VoltTheme.HAIRLINE,
+                    highlightthickness=1,
+                    padx=10,
+                    pady=6,
+                )
+                steps_box.pack(fill=tk.X, pady=(6, 0))
+                for step_txt in checklist:
+                    tk.Label(
+                        steps_box,
+                        text=step_txt,
+                        bg=VoltTheme.CANVAS,
+                        fg=VoltTheme.BODY,
+                        font=self.f_mono_sm,
+                        anchor="w",
+                        justify=tk.LEFT,
+                    ).pack(fill=tk.X, pady=1)
+
+            actions = tk.Frame(card, bg=VoltTheme.CANVAS_SOFT)
+            actions.pack(fill=tk.X, pady=(8, 0))
+            doc_path = str(info.get("doc_path") or "").strip()
+            folder_path = str(info.get("folder_path") or "").strip()
+            setup_cmd = str(info.get("setup_command") or "").strip()
+            mcp_snippet = str(info.get("mcp_snippet") or "").strip()
+
+            if info.get("can_init_config"):
+                VoltButton(
+                    actions,
+                    text=str(info.get("init_config_label") or "예제 설정 생성"),
+                    command=lambda a=addon: self._run_utility_init_config(a),
+                    variant="primary",
+                    font=self.f_mono_sm,
+                    padx=10,
+                    pady=3,
+                    canvas_bg=VoltTheme.CANVAS_SOFT,
+                ).pack(side=tk.LEFT, padx=(0, 6))
+            if doc_path:
+                VoltButton(
+                    actions,
+                    text="가이드 보기",
+                    command=lambda a=addon, p=doc_path: self._open_markdown_guide_modal(a.display_name, p),
+                    variant="outline",
+                    font=self.f_mono_sm,
+                    padx=10,
+                    pady=3,
+                    canvas_bg=VoltTheme.CANVAS_SOFT,
+                ).pack(side=tk.LEFT, padx=(0, 6))
+            if mcp_snippet:
+                VoltButton(
+                    actions,
+                    text="MCP JSON 복사",
+                    command=lambda a=addon, s=mcp_snippet: self._copy_text_value(
+                        s, f"ADDON — {a.display_name} MCP 설정 JSON 복사 완료"
+                    ),
+                    variant="outline",
+                    font=self.f_mono_sm,
+                    padx=10,
+                    pady=3,
+                    canvas_bg=VoltTheme.CANVAS_SOFT,
+                ).pack(side=tk.LEFT, padx=(0, 6))
+            if setup_cmd:
+                VoltButton(
+                    actions,
+                    text="로그인 명령 복사",
+                    command=lambda a=addon, c=setup_cmd: self._copy_text_value(
+                        c, f"ADDON — {a.display_name} 로그인 명령 복사 완료"
+                    ),
+                    variant="outline",
+                    font=self.f_mono_sm,
+                    padx=10,
+                    pady=3,
+                    canvas_bg=VoltTheme.CANVAS_SOFT,
+                ).pack(side=tk.LEFT, padx=(0, 6))
+            if checklist:
+                is_open = self._utility_checklist_open.get(addon.id, False)
+                VoltButton(
+                    actions,
+                    text="설정 순서 접기 ▴" if is_open else "설정 순서 ▾",
+                    command=lambda aid=addon.id: self._toggle_utility_checklist(aid),
+                    variant="ghost",
+                    font=self.f_mono_sm,
+                    padx=8,
+                    pady=3,
+                    canvas_bg=VoltTheme.CANVAS_SOFT,
+                ).pack(side=tk.LEFT, padx=(0, 6))
+            if folder_path:
+                VoltButton(
+                    actions,
+                    text="폴더 열기",
+                    command=lambda p=folder_path: self._open_local_folder(p),
+                    variant="ghost",
+                    font=self.f_mono_sm,
+                    padx=8,
+                    pady=3,
+                    canvas_bg=VoltTheme.CANVAS_SOFT,
+                ).pack(side=tk.RIGHT)
+
+        canvas = getattr(self, "_addons_scroll_canvas", None)
+        if canvas is not None and canvas.winfo_exists():
+            try:
+                canvas.update_idletasks()
+                bbox = canvas.bbox("all")
+                if bbox is not None:
+                    canvas.configure(scrollregion=bbox)
+            except Exception:
+                pass
+
     def _build_addons_tab(self, parent: tk.Misc) -> tk.Frame:
         page = tk.Frame(parent, bg=VoltTheme.CANVAS)
-        addon_list = list(self.addons.values())
+        addon_list = self._prompt_addons()
+        util_list = self._utility_addons()
 
-        if not addon_list:
+        if not addon_list and not util_list:
             empty = tk.Frame(
                 page,
                 bg=VoltTheme.CANVAS,
@@ -2573,19 +2986,56 @@ class PersonaStudioApp:
             ).pack(anchor="w")
             tk.Label(
                 empty,
-                text="addons/<app_id>/addon.py 플러그인을 추가하면 이 탭에 앱별 프롬프트 편집기가 자동으로 생성됩니다.",
+                text="addons/<app_id>/addon.py 플러그인을 추가하면 이 탭에 자동 표시됩니다.",
                 bg=VoltTheme.CANVAS,
                 fg=VoltTheme.MUTE,
                 font=self.f_sm,
             ).pack(anchor="w", pady=(6, 0))
             return page
 
-        editor_height = 8 if len(addon_list) <= 2 else 5
+        # Scrollable container guarantees visibility across 100-200% DPI and compact windows.
+        scroll_canvas = tk.Canvas(page, bg=VoltTheme.CANVAS, highlightthickness=0, bd=0)
+        vbar = tk.Scrollbar(page, orient=tk.VERTICAL, command=scroll_canvas.yview)
+        scroll_canvas.configure(yscrollcommand=vbar.set)
+        vbar.pack(side=tk.RIGHT, fill=tk.Y)
+        scroll_canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        self._addons_scroll_canvas = scroll_canvas
+
+        inner = tk.Frame(scroll_canvas, bg=VoltTheme.CANVAS)
+        win_id = scroll_canvas.create_window((0, 0), window=inner, anchor="nw")
+
+        def _sync_scrollregion(_e: Any = None) -> None:
+            bbox = scroll_canvas.bbox("all")
+            if bbox is not None:
+                scroll_canvas.configure(scrollregion=bbox)
+
+        def _sync_inner_width(event: Any) -> None:
+            if event.width > 10:
+                scroll_canvas.itemconfigure(win_id, width=event.width)
+
+        def _on_wheel(event: Any) -> None:
+            w = event.widget
+            if isinstance(w, tk.Text):
+                return
+            delta = int(-1 * (event.delta / 120)) if getattr(event, "delta", 0) else 0
+            if delta:
+                scroll_canvas.yview_scroll(delta, "units")
+
+        inner.bind("<Configure>", _sync_scrollregion)
+        scroll_canvas.bind("<Configure>", _sync_inner_width)
+        scroll_canvas.bind("<Enter>", lambda _e: scroll_canvas.bind_all("<MouseWheel>", _on_wheel))
+        scroll_canvas.bind("<Leave>", lambda _e: scroll_canvas.unbind_all("<MouseWheel>"))
+
+        # Top 1-line summary + jump chip for utility/MCP addons (hidden cleanly when none exist).
+        jump_host = tk.Frame(inner, bg=VoltTheme.CANVAS)
+        self._utility_jump_host = jump_host
+
+        editor_height = 7 if len(addon_list) <= 2 else 5
         for idx, addon in enumerate(addon_list):
             if idx > 0:
-                DashedDivider(page).pack(fill=tk.X, pady=(0, 12))
+                DashedDivider(inner).pack(fill=tk.X, pady=(0, 10))
 
-            hdr = tk.Frame(page, bg=VoltTheme.CANVAS)
+            hdr = tk.Frame(inner, bg=VoltTheme.CANVAS)
             hdr.pack(fill=tk.X, pady=(0, 6))
             if addon.default_prompt_addon.strip():
                 VoltButton(
@@ -2607,9 +3057,21 @@ class PersonaStudioApp:
                 anchor="w",
             ).pack(side=tk.LEFT, fill=tk.X, expand=True)
 
-            wrap = tk.Frame(page, bg=VoltTheme.CANVAS)
-            wrap.pack(fill=tk.BOTH, expand=True, pady=(0, 12 if idx < len(addon_list) - 1 else 0))
+            wrap = tk.Frame(inner, bg=VoltTheme.CANVAS)
+            wrap.pack(fill=tk.X, pady=(0, 10 if idx < len(addon_list) - 1 else 0))
             self.addon_editors[addon.id] = self._make_code_editor(wrap, height=editor_height, font=self.f_mono)
+
+        self._utility_addons_host = None
+        self._addons_util_wrap = None
+        if util_list:
+            util_wrap = tk.Frame(inner, bg=VoltTheme.CANVAS)
+            if addon_list:
+                DashedDivider(util_wrap).pack(fill=tk.X, pady=(0, 10))
+            util_host = tk.Frame(util_wrap, bg=VoltTheme.CANVAS)
+            util_host.pack(fill=tk.X)
+            self._addons_util_wrap = util_wrap
+            self._utility_addons_host = util_host
+            self._refresh_utility_addons(force=False)
 
         return page
 
@@ -3732,7 +4194,7 @@ class PersonaStudioApp:
             viewer.insert("1.0", preview_text)
             viewer.configure(state=tk.DISABLED)
 
-        addon_list = list(self.addons.values())
+        addon_list = self._prompt_addons()
         for addon in addon_list:
             VoltButton(
                 mode_bar,
@@ -3828,6 +4290,30 @@ class PersonaStudioApp:
             self._set_status("UPDATED — 애드온 엔드포인트 설정 저장 완료")
             win.destroy()
 
+        util_addons = self._utility_addons()
+        if util_addons:
+            util_names = ", ".join(a.display_name for a in util_addons)
+            util_row = tk.Frame(body, bg=VoltTheme.CANVAS)
+            util_row.grid(row=row_idx, column=0, columnspan=2, sticky="ew", pady=(14, 0))
+            tk.Label(
+                util_row,
+                text=f"독립 유틸리티 · MCP 애드온 {len(util_addons)}개 감지됨 ({util_names})",
+                bg=VoltTheme.CANVAS,
+                fg=VoltTheme.MUTE,
+                font=self.f_mono_sm,
+                anchor="w",
+            ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            VoltButton(
+                util_row,
+                text="03 애드온 열기",
+                command=lambda: (win.destroy(), self._switch_tab("addons")),
+                variant="ghost",
+                font=self.f_mono_sm,
+                padx=8,
+                pady=2,
+            ).pack(side=tk.RIGHT)
+            row_idx += 1
+
         btn_row = tk.Frame(body, bg=VoltTheme.CANVAS)
         btn_row.grid(row=row_idx, column=0, columnspan=2, sticky="e", pady=(20, 0))
         VoltButton(btn_row, text="취소", command=win.destroy, variant="outline", font=self.f_sm_bold, padx=14, pady=6).pack(
@@ -3837,6 +4323,10 @@ class PersonaStudioApp:
             side=tk.LEFT
         )
         body.columnconfigure(0, weight=1)
+        win.update_idletasks()
+        fit_w = max(720, min(win.winfo_screenwidth() - 80, win.winfo_reqwidth()))
+        fit_h = max(win_h, min(win.winfo_screenheight() - 80, win.winfo_reqheight()))
+        _center_over_parent(win, self.root, fit_w, fit_h)
 
     def _run_doctor_snapshot(self) -> Dict[str, Any]:
         with MemoryPalace(db_path=self.db_path, personas_dir=self.personas_dir) as palace:

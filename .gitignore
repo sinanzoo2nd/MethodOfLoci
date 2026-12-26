@@ -34,6 +34,9 @@ addons/*
 !addons/antigravity/**
 !addons/risuai/
 !addons/risuai/**
+!addons/spotify/
+!addons/spotify/**
+addons/spotify/*.local.json
 
 # High-res local source artwork & personal reaction GIF (allowlist only public release assets)
 assets/*

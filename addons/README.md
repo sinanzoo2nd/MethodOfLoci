@@ -2,7 +2,7 @@
 
 `addons/` 폴더는 Method of Loci 코어(`loci/`) 및 Persona Studio(`adapters/persona_studio.py`)에 외부 앱 연동을 플러그인 방식으로 결합하는 확장 영역입니다.
 
-- 공식 내장 애드온: `addons/antigravity/`, `addons/risuai/` (Git 추적 대상)
+- 공식 내장 애드온: `addons/antigravity/`, `addons/risuai/`, `addons/spotify/` (Git 추적 대상; `addons/spotify/*.local.json`은 개인 설정·토큰 격리 제외)
 - 개인/커스텀 애드온: `addons/<my_app>/` (`.gitignore`에 의해 기본 제외되므로 개인 앱 연동 코드를 안전하게 추가·제거 가능)
 
 ## 자동 탐지 규칙
@@ -26,6 +26,7 @@
 - 선택적 v4 프로토콜 확장(`loci/contracts.py`):
   - `create_turn_runner(**kwargs) -> Optional[TurnRunner]`: 원탁 회의와 티타임 오케스트레이터에 커스텀 LLM 실행기를 제공합니다. `cli.py council --runner <addon_id>` 또는 `LOCI_TURN_RUNNER=<addon_id>`로 선택됩니다.
   - `create_stage_host_provider(**kwargs) -> Optional[StageHostProvider]`: Persona Stage 서버에 호스트 텔레메트리, 할당량, 대화 목록, 슬롯 점검, 프리로드 스크립트, 호스트 런타임 환경변수 해석(`resolve_runtime_env`)을 제공합니다. `LOCI_STAGE_HOST=<addon_id>` 또는 `--host-provider <addon_id>`로 선택됩니다.
+- `opt_in_per_persona = False` / `supports_prompt_addon = False`: 페르소나별 프롬프트 동기화 체크박스 및 편집기, 합성 미리보기에서 제외되는 독립 유틸리티 · MCP 애드온(예: `addons/spotify/`)을 선언할 수 있습니다. `utility_status()`(로컬 전용, 비밀값·네트워크 호출 금지)와 선택적 `init_utility_config()`(덮어쓰기 금지형 예제 복제)를 구현하면 Persona Studio `03 애드온` 탭 상단 요약 점프 칩과 하단 전역 카드에 자동 노출되며, `safe_utility_status()`가 허용 키 화이트리스트·상태 열거형·자유 텍스트 민감 패턴 마스킹·예외 격리를 수행합니다.
 - 의존성 경계 규칙: 코어(`loci/`)와 Layer 2(`adapters/`, `workflows/`, `sidecars/loci_stage/`)는 애드온 패키지를 정적 import하지 않습니다. 상세 규약은 [docs/ARCHITECTURE.md](../docs/ARCHITECTURE.md)를 참고하십시오.
 
 ## 최소 애드온 작성 예시
