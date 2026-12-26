@@ -8,9 +8,21 @@
 | 코어 런타임 | Python 3.11~3.15+ 표준 라이브러리 전용 (`pip` 필수 의존성 0) |
 | 저장소 · 검색 | SQLite3 WAL · `zlib` 압축 · FTS5 `trigram` 하이브리드 검색 · `Idempotency-Key` 24h |
 | 서버 아키텍처 | 헤드리스 `loci-daemon` 단일 소유 · `8765` 로컬 관리 전용 + `8766` 원격 전용 + stdlib SSE |
-| 공식 연동 | Antigravity (`addons/antigravity`, Thin Host Bridge) · PocketRisu / RisuAI (`addons/risuai`) · Spotify MCP (`addons/spotify`) · stdio MCP |
+| 공식 연동 | [Antigravity](addons/antigravity/README.md) · [PocketRisu / RisuAI](addons/risuai/README.md) · [Spotify MCP](addons/spotify/README.md) · stdio MCP |
 
 ![Method of Loci Architecture](docs/assets/architecture.svg)
+
+## 공식 애드온 가이드
+
+Method of Loci의 공식 애드온은 각각 전용 `README.md`를 제공합니다. 설치·설정·보안 고지는 아래 링크에서 바로 확인하십시오.
+
+| 애드온 | 유형 | 핵심 기능 | 상세 가이드 |
+| :--- | :--- | :--- | :--- |
+| `antigravity` | 공식 내장 | 단일 핫스왑 슬롯, `pointer` 프라이버시 훅, Stage `AUX_PANE`, `persona-council` 스킬, `agy` 텔레메트리 | [addons/antigravity/README.md](addons/antigravity/README.md) |
+| `risuai` | 공식 내장 | PocketRisu / RisuAI 양방향 동기화, 2분할 캐시 최적화 주입, OOC 격리함, Plugin v3 번들 | [addons/risuai/README.md](addons/risuai/README.md) |
+| `spotify` | 공식 선택형 MCP | Spotify Web API Personal Tier BYO MCP, PKCE `S256`, 검색·재생·플레이리스트 13도구 | [addons/spotify/README.md](addons/spotify/README.md) |
+
+커스텀·비공개 애드온 작성 규약과 `utility_status()` 계약은 [addons/README.md](addons/README.md)를 참고하십시오.
 
 ## 핵심 구성
 
@@ -145,9 +157,10 @@ MethodOfLoci\
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — v5 계층 헌법, `loci-daemon` 이중 리스너, Thin Host Bridge, `Idempotency-Key`, SSE 및 원격 노출 보안 기준선
 - [docs/PERSONA_PROMPT_SPEC.md](docs/PERSONA_PROMPT_SPEC.md) — 프롬프트 1a 규격, 불변 번들 버전 관리, 롤백, 2단 프라이버시 격리
 - [docs/PUPPET_25D_GUIDE.md](docs/PUPPET_25D_GUIDE.md) — 스탠딩 원화 기반 2.5D 스프링 퍼펫 제작 · 검증 가이드
-- [addons/README.md](addons/README.md) — 커스텀 애드온 · `TurnRunner` · `StageHostProvider` 구현 가이드
+- [addons/README.md](addons/README.md) — 커스텀 애드온 · `TurnRunner` · `StageHostProvider` · 공식 애드온 README 필수 규약
+- [addons/antigravity/README.md](addons/antigravity/README.md) — Antigravity 단일 핫스왑 슬롯 · 훅 · 자동 번들링 가이드
 - [addons/risuai/README.md](addons/risuai/README.md) — PocketRisu / RisuAI Windows 네이티브 설정 · 보안 고지 · Docker 가이드
-- [addons/spotify/README.md](addons/spotify/README.md) — Spotify Web API Personal Tier 비공개 BYO MCP 애드온 등록 · PKCE 로그인 · 오류 대응 가이드
+- [addons/spotify/README.md](addons/spotify/README.md) — Spotify Web API Personal Tier 공식 선택형 BYO MCP 애드온 등록 · PKCE 로그인 · 오류 대응 가이드
 
 ```powershell
 py -3 -m unittest discover -s tests -p "test_*.py"
@@ -184,4 +197,4 @@ py -3 -m unittest discover -s tests -p "test_*.py"
   - 헬레나(`personas.example/helena/`, `assets/helena_live2d_target.png`): 원작자 허락 포함, `CC BY-NC-SA 4.0` — https://arca.live/b/characterai/189109290
   - 소피아(`personas.example/sophia/`, `assets/sophia_live2d_target.png`): `WTFPL`
 - Persona Stage `AUX_PANE` 연동 및 Fail-Closed 할당량 HUD 컨셉은 `AGY SUITE`(제작자 `BBsouS`)에서 영감을 받아 독자 구현했습니다: https://github.com/BBsouS/agy-suite
-- `data/palace.db`, `data/local_hub.json`, `data/remote_gateway.json`, `data/loci_daemon.lock`, `data/loci_daemon.pid.json`, `data/persona_mood.json`, `data/council_state.json`, `data/casual_sessions.json`, `data/council_replays/`, `data/model_catalog_cache/`, `data/privacy_audit.jsonl`, `*.locienc`, `personas/`, `personas.json`, 그리고 공식 애드온(`addons/antigravity/`, `addons/risuai/`)을 제외한 `addons/*`는 `.gitignore`로 격리되어 저장소에 포함되지 않습니다.
+- `data/palace.db`, `data/local_hub.json`, `data/remote_gateway.json`, `data/loci_daemon.lock`, `data/loci_daemon.pid.json`, `data/persona_mood.json`, `data/council_state.json`, `data/casual_sessions.json`, `data/council_replays/`, `data/model_catalog_cache/`, `data/privacy_audit.jsonl`, `*.locienc`, `personas/`, `personas.json`, 그리고 공식 애드온(`addons/antigravity/`, `addons/risuai/`, `addons/spotify/` — 단 `addons/spotify/*.local.json` 제외)을 제외한 `addons/*`는 `.gitignore`로 격리되어 저장소에 포함되지 않습니다.

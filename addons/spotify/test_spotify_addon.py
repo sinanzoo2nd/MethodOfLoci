@@ -279,6 +279,23 @@ class TestSpotifyClientAndMcp(unittest.TestCase):
             self.assertTrue(is_err)
             self.assertIn("client_id", text)
 
+            # Disabled addon short-circuits MCP tool calls before any config/API access
+            pdir = Path(td) / "personas"
+            from loci import PersonaStore
+
+            pstore = PersonaStore(pdir)
+            pstore.ensure_initialized()
+            pstore.set_addon_enabled("spotify", False)
+            disabled_srv = SpotifyMCPServer(
+                config_path=Path(td) / "missing_cfg.json",
+                tokens_path=Path(td) / "missing_tok.json",
+                personas_dir=pdir,
+                check_enabled=True,
+            )
+            dtext, dis_err = disabled_srv.call_tool("spotify_search", {"query": "test"})
+            self.assertTrue(dis_err)
+            self.assertIn("비활성화", dtext)
+
         addons = discover_addons()
         self.assertIn("spotify", addons)
         self.assertFalse(addons["spotify"].opt_in_per_persona)

@@ -5,6 +5,13 @@
 - 공식 내장 애드온: `addons/antigravity/`, `addons/risuai/`, `addons/spotify/` (Git 추적 대상; `addons/spotify/*.local.json`은 개인 설정·토큰 격리 제외)
 - 개인/커스텀 애드온: `addons/<my_app>/` (`.gitignore`에 의해 기본 제외되므로 개인 앱 연동 코드를 안전하게 추가·제거 가능)
 
+## 공식 애드온 필수 규약
+
+- `.gitignore`의 `!addons/<id>/` 허용 목록에 등록되어 Git으로 공개 추적되는 모든 공식 애드온은 반드시 `addons/<id>/README.md`를 동봉해야 합니다.
+- 각 공식 애드온 `README.md`에는 사전 요구사항, 설치·설정·인증 절차, 주요 기능 또는 도구 목록, 보안·약관 주의사항을 빠짐없이 작성합니다.
+- 새 공식 애드온을 추가할 때는 루트 `README.md`의 `공식 애드온 가이드` 표와 `문서 및 테스트` 목록에도 해당 `addons/<id>/README.md` 링크를 반드시 연결합니다.
+- 위 규약은 `tests/test_architecture_contracts.py`의 `test_official_addons_have_readme_and_root_links` 계약 테스트로 자동 검증됩니다.
+
 ## 자동 탐지 규칙
 
 `loci.discover_addons()`는 `addons/*/addon.py` 파일을 자동 탐색하여 다음 중 하나를 로드합니다.
@@ -21,8 +28,11 @@
   - 좌측 사이드바: `supports_hotswap=True` 시 즉시 핫스왑 버튼, `supports_import=True` 시 역수입 버튼, 페르소나별 뱃지
 - CLI:
   - `py -3 adapters/cli.py persona addons`
+  - `py -3 adapters/cli.py persona addon-enable <addon_id>`
+  - `py -3 adapters/cli.py persona addon-disable <addon_id>`
   - `py -3 adapters/cli.py persona sync --targets <addon_id>`
   - `py -3 adapters/cli.py persona import <addon_id>`
+- 전역 ON/OFF: `personas/config.json`의 `addons.<addon_id>.enabled`가 단일 SSOT입니다. 기본값은 `true`이며, 꺼 두면 동기화·역수입·사이드바 뱃지·호환 MCP 호출이 파일 삭제 없이 건너뛰어집니다. Persona Studio `03 애드온` 탭의 `ON · 끄기` / `OFF · 켜기` 버튼 또는 위 CLI 명령으로 즉시 전환합니다.
 - 선택적 v4 프로토콜 확장(`loci/contracts.py`):
   - `create_turn_runner(**kwargs) -> Optional[TurnRunner]`: 원탁 회의와 티타임 오케스트레이터에 커스텀 LLM 실행기를 제공합니다. `cli.py council --runner <addon_id>` 또는 `LOCI_TURN_RUNNER=<addon_id>`로 선택됩니다.
   - `create_stage_host_provider(**kwargs) -> Optional[StageHostProvider]`: Persona Stage 서버에 호스트 텔레메트리, 할당량, 대화 목록, 슬롯 점검, 프리로드 스크립트, 호스트 런타임 환경변수 해석(`resolve_runtime_env`)을 제공합니다. `LOCI_STAGE_HOST=<addon_id>` 또는 `--host-provider <addon_id>`로 선택됩니다.

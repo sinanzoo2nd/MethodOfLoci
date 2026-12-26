@@ -912,6 +912,33 @@ class TestArchitectureContracts(unittest.TestCase):
         self.assertNotIn("**", text)
         self.assertIsNone(re.search(r"^#{1,6}\s+\d+\.", text, re.MULTILINE))
 
+    def test_official_addons_have_readme_and_root_links(self) -> None:
+        gitignore_text = (ROOT_DIR / ".gitignore").read_text(encoding="utf-8")
+        official_ids = sorted(
+            set(re.findall(r"^!addons/([A-Za-z0-9_-]+)/$", gitignore_text, re.MULTILINE))
+        )
+        self.assertTrue(len(official_ids) >= 3, f"Expected official addons in .gitignore, got {official_ids}")
+
+        root_readme = (ROOT_DIR / "README.md").read_text(encoding="utf-8")
+        for aid in official_ids:
+            addon_readme = ROOT_DIR / "addons" / aid / "README.md"
+            self.assertTrue(
+                addon_readme.is_file(),
+                f"Official addon 'addons/{aid}/' must include README.md",
+            )
+            content = addon_readme.read_text(encoding="utf-8").strip()
+            self.assertGreaterEqual(
+                len(content),
+                200,
+                f"Official addon README is unexpectedly short: {addon_readme}",
+            )
+            rel_link = f"addons/{aid}/README.md"
+            self.assertIn(
+                f"]({rel_link})",
+                root_readme,
+                f"Root README.md must visibly link to '{rel_link}'",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

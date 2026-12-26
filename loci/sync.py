@@ -106,6 +106,28 @@ class PersonaSyncEngine:
         addon_cfg = dict(self.store.get_addon_config(addon_id))
         if addon_cfg_override:
             addon_cfg.update(addon_cfg_override)
+        raw_enabled = addon_cfg.get("enabled")
+        is_enabled = (
+            True
+            if raw_enabled is None
+            else (
+                raw_enabled
+                if isinstance(raw_enabled, bool)
+                else (
+                    raw_enabled.strip().lower() not in ("false", "0", "off", "no", "disabled")
+                    if isinstance(raw_enabled, str)
+                    else bool(raw_enabled)
+                )
+            )
+        )
+        if not is_enabled:
+            return {
+                "target": addon_id,
+                "ok": True,
+                "skipped": True,
+                "disabled": True,
+                "reason": f"Addon '{addon_id}' is disabled",
+            }
         return plugin.sync(
             store=self.store,
             addon_cfg=addon_cfg,
@@ -123,6 +145,8 @@ class PersonaSyncEngine:
         plugin = self.get_addon(addon_id)
         if plugin is None:
             raise ValueError(f"Addon '{addon_id}' is not installed")
+        if not self.store.is_addon_enabled(addon_id):
+            raise ValueError(f"Addon '{addon_id}' is disabled")
         if not plugin.supports_import:
             raise ValueError(f"Addon '{addon_id}' does not support importing personas")
         addon_cfg = self.store.get_addon_config(addon_id)

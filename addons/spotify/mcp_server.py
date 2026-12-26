@@ -24,6 +24,7 @@ from addons.spotify.auth import (
     load_spotify_config,
 )
 from addons.spotify.client import SpotifyApiError, SpotifyClient
+from loci.registry import DEFAULT_PERSONAS_DIR, PersonaStore
 
 SUPPORTED_PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 
@@ -196,12 +197,27 @@ class SpotifyMCPServer:
         *,
         config_path: Path | str = DEFAULT_CONFIG_PATH,
         tokens_path: Path | str = DEFAULT_TOKENS_PATH,
+        personas_dir: Optional[Path | str] = None,
+        check_enabled: Optional[bool] = None,
         client: Optional[SpotifyClient] = None,
     ) -> None:
         self.config_path = Path(config_path)
         self.tokens_path = Path(tokens_path)
+        self._personas_dir = Path(personas_dir) if personas_dir is not None else DEFAULT_PERSONAS_DIR
+        self._check_enabled = (client is None) if check_enabled is None else bool(check_enabled)
         self._injected_client = client
         self._cached_client: Optional[SpotifyClient] = None
+
+    def _is_enabled(self) -> bool:
+        if not self._check_enabled:
+            return True
+        cfg_file = self._personas_dir / "config.json"
+        if not cfg_file.is_file():
+            return True
+        try:
+            return PersonaStore(self._personas_dir).is_addon_enabled("spotify")
+        except Exception:
+            return True
 
     def _get_client(self) -> SpotifyClient:
         if self._injected_client is not None:
@@ -219,6 +235,12 @@ class SpotifyMCPServer:
 
     def call_tool(self, name: str, args: Dict[str, Any]) -> Tuple[str, bool]:
         args = args or {}
+        if not self._is_enabled():
+            return (
+                "Spotify 애드온이 비활성화되어 있습니다. Persona Studio `03 애드온` 탭 또는 "
+                "`py -3 adapters/cli.py persona addon-enable spotify`로 다시 켜십시오.",
+                True,
+            )
         try:
             client = self._get_client()
 

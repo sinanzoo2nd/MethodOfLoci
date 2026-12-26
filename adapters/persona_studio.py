@@ -116,6 +116,7 @@ class VoltTheme:
     CANVAS = "#101010"
     CANVAS_SOFT = "#1a1a1a"
     CANVAS_HOVER = "#222222"
+    EDITOR_DIM_BG = "#141414"
     CODE_TEXT = "#f5f6f7"
 
     DANGER_BORDER = "#7f3838"
@@ -409,6 +410,138 @@ class VoltToggle(tk.Frame):
         self.box.create_polygon(pts, smooth=True, fill=fill, outline=outline, width=1)
         if checked:
             self.box.create_line(4, 8, 7, 11, 12, 5, fill=VoltTheme.ON_PRIMARY, width=2, capstyle=tk.ROUND, joinstyle=tk.ROUND)
+
+
+class VoltSwitch(tk.Canvas):
+    """HiDPI-crisp 36x20 capsule switch (two ovals + rect) with keyboard focus ring and >=24px hit area."""
+
+    TRACK_W = 36
+    TRACK_H = 20
+    PAD_X = 4
+    PAD_Y = 4  # Total height = 28px (>=24px click target)
+    KNOB_D = 14
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        value: bool = True,
+        command: Optional[Callable[[bool], None]] = None,
+        canvas_bg: str = VoltTheme.CANVAS,
+    ) -> None:
+        self._value = bool(value)
+        self._command = command
+        self._canvas_bg = canvas_bg
+        self._hovered = False
+        self._focused = False
+
+        w = self.TRACK_W + self.PAD_X * 2
+        h = self.TRACK_H + self.PAD_Y * 2
+        super().__init__(
+            parent,
+            width=w,
+            height=h,
+            bg=canvas_bg,
+            highlightthickness=0,
+            bd=0,
+            takefocus=1,
+            cursor="hand2",
+        )
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<FocusIn>", self._on_focus_in)
+        self.bind("<FocusOut>", self._on_focus_out)
+        self.bind("<Button-1>", self._on_activate)
+        self.bind("<KeyPress-space>", self._on_activate)
+        self.bind("<Return>", self._on_activate)
+        self._draw()
+
+    @property
+    def value(self) -> bool:
+        return self._value
+
+    def set_state(self, value: bool) -> None:
+        new_val = bool(value)
+        if new_val != self._value:
+            self._value = new_val
+            self._draw()
+
+    def set_canvas_bg(self, bg: str) -> None:
+        if bg != self._canvas_bg:
+            self._canvas_bg = bg
+            self.configure(bg=bg)
+            self._draw()
+
+    def _on_enter(self, _e=None) -> None:
+        self._hovered = True
+        self._draw()
+
+    def _on_leave(self, _e=None) -> None:
+        self._hovered = False
+        self._draw()
+
+    def _on_focus_in(self, _e=None) -> None:
+        self._focused = True
+        self._draw()
+
+    def _on_focus_out(self, _e=None) -> None:
+        self._focused = False
+        self._draw()
+
+    def _on_activate(self, _e=None) -> None:
+        self._value = not self._value
+        self._draw()
+        if self._command is not None:
+            self._command(self._value)
+
+    def _draw_capsule(self, x1: float, y1: float, x2: float, y2: float, *, fill: str, outline: str = "", width: float = 0) -> None:
+        d = y2 - y1
+        if outline and width > 0:
+            # Outer ring capsule then inner fill capsule avoids polygon smoothing artifacts on HiDPI.
+            self.create_oval(x1, y1, x1 + d, y2, fill=outline, outline="")
+            self.create_oval(x2 - d, y1, x2, y2, fill=outline, outline="")
+            self.create_rectangle(x1 + d / 2.0, y1, x2 - d / 2.0, y2, fill=outline, outline="")
+            ix1, iy1, ix2, iy2 = x1 + width, y1 + width, x2 - width, y2 - width
+            id_ = iy2 - iy1
+            self.create_oval(ix1, iy1, ix1 + id_, iy2, fill=fill, outline="")
+            self.create_oval(ix2 - id_, iy1, ix2, iy2, fill=fill, outline="")
+            self.create_rectangle(ix1 + id_ / 2.0, iy1, ix2 - id_ / 2.0, iy2, fill=fill, outline="")
+        else:
+            self.create_oval(x1, y1, x1 + d, y2, fill=fill, outline="")
+            self.create_oval(x2 - d, y1, x2, y2, fill=fill, outline="")
+            self.create_rectangle(x1 + d / 2.0, y1, x2 - d / 2.0, y2, fill=fill, outline="")
+
+    def _draw(self) -> None:
+        self.delete("all")
+        x1 = self.PAD_X
+        y1 = self.PAD_Y
+        x2 = x1 + self.TRACK_W
+        y2 = y1 + self.TRACK_H
+
+        if self._focused:
+            self._draw_capsule(
+                x1 - 3,
+                y1 - 3,
+                x2 + 3,
+                y2 + 3,
+                fill=self._canvas_bg,
+                outline=VoltTheme.PRIMARY_SOFT,
+                width=2,
+            )
+
+        if self._value:
+            track_fill = VoltTheme.PRIMARY_SOFT if self._hovered else VoltTheme.PRIMARY
+            self._draw_capsule(x1, y1, x2, y2, fill=track_fill)
+            kx1 = x2 - 3 - self.KNOB_D
+            knob_fill = VoltTheme.ON_PRIMARY
+        else:
+            border = VoltTheme.MUTE if self._hovered else VoltTheme.HAIRLINE_HOVER
+            self._draw_capsule(x1, y1, x2, y2, fill=VoltTheme.CANVAS_SOFT, outline=border, width=1)
+            kx1 = x1 + 3
+            knob_fill = VoltTheme.INK if self._hovered else VoltTheme.MUTE
+
+        ky1 = y1 + (self.TRACK_H - self.KNOB_D) / 2.0
+        self.create_oval(kx1, ky1, kx1 + self.KNOB_D, ky1 + self.KNOB_D, fill=knob_fill, outline="")
 
 
 class VoltSegmentedControl(tk.Frame):
@@ -961,6 +1094,8 @@ class PersonaStudioApp:
         self.addon_editors: Dict[str, scrolledtext.ScrolledText] = {}
         self._utility_status_cache: Dict[str, Optional[Dict[str, Any]]] = {}
         self._utility_checklist_open: Dict[str, bool] = {}
+        self._prompt_addon_hdr_widgets: Dict[str, Dict[str, Any]] = {}
+        self._meta_opt_in_state_labels: Dict[str, tk.Frame] = {}
         self._utility_addons_host: Optional[tk.Frame] = None
         self._utility_jump_host: Optional[tk.Frame] = None
         self._addons_scroll_canvas: Optional[tk.Canvas] = None
@@ -1963,9 +2098,12 @@ class PersonaStudioApp:
         for addon in self._opt_in_addons():
             tvar = tk.BooleanVar(value=True)
             self.addon_target_vars[addon.id] = tvar
-            VoltToggle(chk_row, label=addon.display_name, variable=tvar, font=self.f_sm).pack(
-                side=tk.LEFT, padx=(0, 22)
-            )
+            cell = tk.Frame(chk_row, bg=VoltTheme.CANVAS)
+            cell.pack(side=tk.LEFT, padx=(0, 22))
+            VoltToggle(cell, label=addon.display_name, variable=tvar, font=self.f_sm).pack(side=tk.LEFT)
+            off_host = tk.Frame(cell, bg=VoltTheme.CANVAS)
+            self._meta_opt_in_state_labels[addon.id] = off_host
+        self._refresh_meta_opt_in_indicators()
 
         hs_addons = self._hotswap_addons()
         if hs_addons:
@@ -2688,6 +2826,104 @@ class PersonaStudioApp:
         self._set_status(f"ADDON — {res.get('message') or (addon.display_name + ' 설정 초기화 완료')}")
         self._refresh_utility_addons(force=True)
 
+    def _refresh_meta_opt_in_indicators(self) -> None:
+        for aid, host in getattr(self, "_meta_opt_in_state_labels", {}).items():
+            if not host.winfo_exists():
+                continue
+            for ch in host.winfo_children():
+                ch.destroy()
+            if self.store.is_addon_enabled(aid):
+                host.pack_forget()
+            else:
+                host.pack(side=tk.LEFT, padx=(6, 0))
+                tag = tk.Label(
+                    host,
+                    text="전역 OFF · 03 탭에서 켜기",
+                    bg=VoltTheme.CANVAS,
+                    fg=VoltTheme.MUTE,
+                    font=self.f_mono_sm,
+                    cursor="hand2",
+                )
+                tag.bind("<Button-1>", lambda _e: self._switch_tab("addons"))
+                tag.pack(side=tk.LEFT)
+
+    def _refresh_addon_enabled_views(self, *, force_utility: bool = False) -> None:
+        self._refresh_meta_opt_in_indicators()
+        for aid in list(getattr(self, "_prompt_addon_hdr_widgets", {}).keys()):
+            self._render_prompt_addon_header(aid)
+        if getattr(self, "_utility_addons_host", None) is not None:
+            self._refresh_utility_addons(force=force_utility)
+        self._rebuild_sidebar_rows()
+
+    def _set_addon_enabled_ui(self, addon: AddonPlugin, enabled: bool) -> None:
+        # Idempotent guard avoids redundant writes/rerenders on rapid double-clicks.
+        if self.store.is_addon_enabled(addon.id) == bool(enabled):
+            if addon.id in self._prompt_addon_hdr_widgets:
+                self._render_prompt_addon_header(addon.id)
+            return
+        self.store.set_addon_enabled(addon.id, enabled)
+        self._sync_external_baseline()
+        self._refresh_addon_enabled_views(force_utility=(enabled and not getattr(addon, "supports_prompt_addon", True)))
+        state_lbl = "활성(ON)" if enabled else "비활성(OFF)"
+        self._set_status(f"ADDON — {addon.display_name} {state_lbl} 전환 완료")
+
+    def _render_prompt_addon_header(self, addon_id: str) -> None:
+        entry = self._prompt_addon_hdr_widgets.get(addon_id)
+        if not entry:
+            return
+        addon: AddonPlugin = entry["addon"]
+        title_lbl: tk.Label = entry["title_lbl"]
+        btn_host: tk.Frame = entry["btn_host"]
+        switch: VoltSwitch = entry["switch"]
+        banner: tk.Frame = entry["banner"]
+        editor: Optional[scrolledtext.ScrolledText] = self.addon_editors.get(addon_id)
+
+        if not title_lbl.winfo_exists():
+            return
+        enabled = self.store.is_addon_enabled(addon.id)
+        hint = addon.addon_md_hint or f"{addon.display_name} 동기화 시 프롬프트 하단에 자동 합본"
+        title_lbl.configure(
+            text=f"addons/{addon.id}.md  —  {hint}",
+            fg=VoltTheme.INK if enabled else VoltTheme.MUTE,
+        )
+        switch.set_state(enabled)
+
+        for ch in btn_host.winfo_children():
+            ch.destroy()
+        if addon.default_prompt_addon.strip():
+            insert_lbl = tk.Label(
+                btn_host,
+                text="+ 기본 규칙 삽입",
+                bg=VoltTheme.CANVAS,
+                fg=VoltTheme.PRIMARY_SOFT if enabled else VoltTheme.MUTE,
+                font=self.f_sm_bold,
+                cursor="hand2",
+                padx=6,
+                pady=2,
+            )
+            insert_lbl.bind("<Button-1>", lambda _e, a=addon: self._insert_default_addon(a))
+            insert_lbl.bind(
+                "<Enter>",
+                lambda _e, lbl=insert_lbl: lbl.configure(fg=VoltTheme.PRIMARY if self.store.is_addon_enabled(addon.id) else VoltTheme.BODY),
+            )
+            insert_lbl.bind(
+                "<Leave>",
+                lambda _e, lbl=insert_lbl: lbl.configure(fg=VoltTheme.PRIMARY_SOFT if self.store.is_addon_enabled(addon.id) else VoltTheme.MUTE),
+            )
+            insert_lbl.pack(side=tk.LEFT, padx=(0, 8))
+
+        # Non-destructive soft dim: keep tk.Text editable so load/save/snapshot never break.
+        if editor is not None and editor.winfo_exists():
+            if enabled:
+                editor.configure(bg=VoltTheme.CANVAS_SOFT, fg=VoltTheme.CODE_TEXT)
+                editor.master.configure(highlightbackground=VoltTheme.HAIRLINE)
+                banner.pack_forget()
+            else:
+                editor.configure(bg=VoltTheme.EDITOR_DIM_BG, fg=VoltTheme.MUTE)
+                editor.master.configure(highlightbackground=VoltTheme.HAIRLINE)
+                if not banner.winfo_ismapped():
+                    banner.pack(fill=tk.X, pady=(0, 4), before=editor.master)
+
     def _refresh_utility_addons(self, *, force: bool = True) -> None:
         host = getattr(self, "_utility_addons_host", None)
         jump_host = getattr(self, "_utility_jump_host", None)
@@ -2699,11 +2935,12 @@ class PersonaStudioApp:
             for ch in jump_host.winfo_children():
                 ch.destroy()
 
-        util_entries: List[Tuple[AddonPlugin, Dict[str, Any]]] = []
+        util_entries: List[Tuple[AddonPlugin, Dict[str, Any], bool]] = []
         for addon in self._utility_addons():
+            enabled = self.store.is_addon_enabled(addon.id)
             info = self._get_utility_status_cached(addon, force=force)
             if info is not None:
-                util_entries.append((addon, info))
+                util_entries.append((addon, info, enabled))
 
         if not util_entries:
             if jump_host is not None and jump_host.winfo_exists():
@@ -2733,15 +2970,27 @@ class PersonaStudioApp:
                 pady=6,
             )
             chip_bar.pack(fill=tk.X)
-            summary_bits = [f"{a.display_name}: {info['badge']}" for a, info in util_entries]
             tk.Label(
                 chip_bar,
-                text=f"전역 유틸리티 · MCP 애드온 {len(util_entries)}개  —  " + " · ".join(summary_bits),
+                text="유틸리티 · MCP",
                 bg=VoltTheme.CANVAS_SOFT,
-                fg=VoltTheme.BODY,
+                fg=VoltTheme.MUTE,
                 font=self.f_mono_sm,
-                anchor="w",
-            ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            ).pack(side=tk.LEFT, padx=(0, 10))
+            for a, _info, en in util_entries:
+                dot_c = tk.Canvas(chip_bar, width=8, height=8, bg=VoltTheme.CANVAS_SOFT, highlightthickness=0)
+                if en:
+                    dot_c.create_oval(1, 1, 7, 7, fill=VoltTheme.PRIMARY, outline="")
+                else:
+                    dot_c.create_oval(1, 1, 7, 7, fill="", outline=VoltTheme.MUTE, width=1)
+                dot_c.pack(side=tk.LEFT, padx=(0, 4))
+                tk.Label(
+                    chip_bar,
+                    text=f"{a.display_name} · {'ON' if en else 'OFF'}",
+                    bg=VoltTheme.CANVAS_SOFT,
+                    fg=VoltTheme.BODY if en else VoltTheme.MUTE,
+                    font=self.f_mono_sm,
+                ).pack(side=tk.LEFT, padx=(0, 12))
             VoltButton(
                 chip_bar,
                 text="아래 카드로 이동 ↓",
@@ -2776,17 +3025,22 @@ class PersonaStudioApp:
             pady=2,
         ).pack(side=tk.RIGHT)
 
-        for idx, (addon, info) in enumerate(util_entries):
+        for idx, (addon, info, enabled) in enumerate(util_entries):
+            card_bg = VoltTheme.CANVAS_SOFT if enabled else VoltTheme.EDITOR_DIM_BG
             state_key = str(info.get("state") or "not_configured")
             fg_col, bd_col, dot_col = tone_map.get(state_key, tone_map["not_configured"])
             badge_txt = str(info.get("badge") or state_key)
-            summary_txt = str(info.get("summary") or addon.description or "독립 유틸리티 애드온")
-            warning_txt = str(info.get("warning") or "").strip()
+            summary_txt = (
+                str(info.get("summary") or addon.description or "독립 유틸리티 애드온")
+                if enabled
+                else "전역 OFF · sync/MCP 호출에서 제외됩니다."
+            )
+            warning_txt = str(info.get("warning") or "").strip() if enabled else ""
             checklist = list(info.get("checklist") or [])
 
             card = tk.Frame(
                 host,
-                bg=VoltTheme.CANVAS_SOFT,
+                bg=card_bg,
                 highlightbackground=VoltTheme.HAIRLINE,
                 highlightthickness=1,
                 padx=14,
@@ -2794,50 +3048,61 @@ class PersonaStudioApp:
             )
             card.pack(fill=tk.X, pady=(0, 8 if idx < len(util_entries) - 1 else 0))
 
-            top = tk.Frame(card, bg=VoltTheme.CANVAS_SOFT)
+            top = tk.Frame(card, bg=card_bg)
             top.pack(fill=tk.X)
             tag_label = addon.badge_label or addon.id.upper()
             VoltPill(
                 top,
                 text=tag_label,
                 font=self.f_mono_sm,
-                fg=VoltTheme.PRIMARY_SOFT,
+                fg=VoltTheme.PRIMARY_SOFT if enabled else VoltTheme.MUTE,
+                bg=card_bg,
                 border=VoltTheme.HAIRLINE,
-                canvas_bg=VoltTheme.CANVAS_SOFT,
+                canvas_bg=card_bg,
                 padx=7,
                 pady=1,
             ).pack(side=tk.LEFT, padx=(0, 8))
             tk.Label(
                 top,
                 text=addon.display_name,
-                bg=VoltTheme.CANVAS_SOFT,
-                fg=VoltTheme.INK_STRONG,
+                bg=card_bg,
+                fg=VoltTheme.INK_STRONG if enabled else VoltTheme.MUTE,
                 font=self.f_body_bold,
             ).pack(side=tk.LEFT)
             tk.Label(
                 top,
                 text="  · 전역 · 페르소나 무관",
-                bg=VoltTheme.CANVAS_SOFT,
+                bg=card_bg,
                 fg=VoltTheme.MUTE,
                 font=self.f_mono_sm,
             ).pack(side=tk.LEFT)
-            VoltPill(
+
+            # Single right-aligned VoltSwitch (no redundant text caption, no OFF primary button).
+            VoltSwitch(
                 top,
-                text=badge_txt,
-                font=self.f_mono_sm,
-                fg=fg_col,
-                border=bd_col,
-                dot_color=dot_col,
-                canvas_bg=VoltTheme.CANVAS_SOFT,
-                padx=8,
-                pady=2,
-            ).pack(side=tk.RIGHT)
+                value=enabled,
+                command=lambda val, a=addon: self._set_addon_enabled_ui(a, val),
+                canvas_bg=card_bg,
+            ).pack(side=tk.RIGHT, padx=(8, 0))
+            if enabled:
+                VoltPill(
+                    top,
+                    text=badge_txt,
+                    font=self.f_mono_sm,
+                    fg=fg_col,
+                    bg=card_bg,
+                    border=bd_col,
+                    dot_color=dot_col,
+                    canvas_bg=card_bg,
+                    padx=8,
+                    pady=2,
+                ).pack(side=tk.RIGHT)
 
             tk.Label(
                 card,
                 text=summary_txt,
-                bg=VoltTheme.CANVAS_SOFT,
-                fg=VoltTheme.BODY,
+                bg=card_bg,
+                fg=VoltTheme.BODY if enabled else VoltTheme.MUTE,
                 font=self.f_sm,
                 anchor="w",
                 justify=tk.LEFT,
@@ -2846,7 +3111,7 @@ class PersonaStudioApp:
                 tk.Label(
                     card,
                     text=warning_txt,
-                    bg=VoltTheme.CANVAS_SOFT,
+                    bg=card_bg,
                     fg=VoltTheme.WARN,
                     font=self.f_mono_sm,
                     anchor="w",
@@ -2873,36 +3138,36 @@ class PersonaStudioApp:
                         justify=tk.LEFT,
                     ).pack(fill=tk.X, pady=1)
 
-            actions = tk.Frame(card, bg=VoltTheme.CANVAS_SOFT)
+            actions = tk.Frame(card, bg=card_bg)
             actions.pack(fill=tk.X, pady=(8, 0))
             doc_path = str(info.get("doc_path") or "").strip()
             folder_path = str(info.get("folder_path") or "").strip()
             setup_cmd = str(info.get("setup_command") or "").strip()
             mcp_snippet = str(info.get("mcp_snippet") or "").strip()
 
-            if info.get("can_init_config"):
+            if enabled and info.get("can_init_config"):
                 VoltButton(
                     actions,
                     text=str(info.get("init_config_label") or "예제 설정 생성"),
                     command=lambda a=addon: self._run_utility_init_config(a),
-                    variant="primary",
+                    variant="outline",
                     font=self.f_mono_sm,
                     padx=10,
                     pady=3,
-                    canvas_bg=VoltTheme.CANVAS_SOFT,
+                    canvas_bg=card_bg,
                 ).pack(side=tk.LEFT, padx=(0, 6))
             if doc_path:
                 VoltButton(
                     actions,
                     text="가이드 보기",
                     command=lambda a=addon, p=doc_path: self._open_markdown_guide_modal(a.display_name, p),
-                    variant="outline",
+                    variant="outline" if enabled else "ghost",
                     font=self.f_mono_sm,
                     padx=10,
                     pady=3,
-                    canvas_bg=VoltTheme.CANVAS_SOFT,
+                    canvas_bg=card_bg,
                 ).pack(side=tk.LEFT, padx=(0, 6))
-            if mcp_snippet:
+            if enabled and mcp_snippet:
                 VoltButton(
                     actions,
                     text="MCP JSON 복사",
@@ -2913,9 +3178,9 @@ class PersonaStudioApp:
                     font=self.f_mono_sm,
                     padx=10,
                     pady=3,
-                    canvas_bg=VoltTheme.CANVAS_SOFT,
+                    canvas_bg=card_bg,
                 ).pack(side=tk.LEFT, padx=(0, 6))
-            if setup_cmd:
+            if enabled and setup_cmd:
                 VoltButton(
                     actions,
                     text="로그인 명령 복사",
@@ -2926,7 +3191,7 @@ class PersonaStudioApp:
                     font=self.f_mono_sm,
                     padx=10,
                     pady=3,
-                    canvas_bg=VoltTheme.CANVAS_SOFT,
+                    canvas_bg=card_bg,
                 ).pack(side=tk.LEFT, padx=(0, 6))
             if checklist:
                 is_open = self._utility_checklist_open.get(addon.id, False)
@@ -2938,7 +3203,7 @@ class PersonaStudioApp:
                     font=self.f_mono_sm,
                     padx=8,
                     pady=3,
-                    canvas_bg=VoltTheme.CANVAS_SOFT,
+                    canvas_bg=card_bg,
                 ).pack(side=tk.LEFT, padx=(0, 6))
             if folder_path:
                 VoltButton(
@@ -2949,7 +3214,7 @@ class PersonaStudioApp:
                     font=self.f_mono_sm,
                     padx=8,
                     pady=3,
-                    canvas_bg=VoltTheme.CANVAS_SOFT,
+                    canvas_bg=card_bg,
                 ).pack(side=tk.RIGHT)
 
         canvas = getattr(self, "_addons_scroll_canvas", None)
@@ -3031,35 +3296,59 @@ class PersonaStudioApp:
         self._utility_jump_host = jump_host
 
         editor_height = 7 if len(addon_list) <= 2 else 5
+        self._prompt_addon_hdr_widgets = {}
         for idx, addon in enumerate(addon_list):
             if idx > 0:
                 DashedDivider(inner).pack(fill=tk.X, pady=(0, 10))
 
             hdr = tk.Frame(inner, bg=VoltTheme.CANVAS)
             hdr.pack(fill=tk.X, pady=(0, 6))
-            if addon.default_prompt_addon.strip():
-                VoltButton(
-                    hdr,
-                    text="+ 기본 규칙 삽입",
-                    command=lambda a=addon: self._insert_default_addon(a),
-                    variant="ghost",
-                    font=self.f_sm_bold,
-                    padx=10,
-                    pady=4,
-                ).pack(side=tk.RIGHT, padx=(8, 0))
-            hint = addon.addon_md_hint or f"{addon.display_name} 동기화 시 프롬프트 하단에 자동 합본"
-            tk.Label(
+            switch = VoltSwitch(
                 hdr,
-                text=f"addons/{addon.id}.md  —  {hint}",
+                value=self.store.is_addon_enabled(addon.id),
+                command=lambda val, a=addon: self._set_addon_enabled_ui(a, val),
+                canvas_bg=VoltTheme.CANVAS,
+            )
+            switch.pack(side=tk.RIGHT, padx=(6, 15))
+            btn_host = tk.Frame(hdr, bg=VoltTheme.CANVAS)
+            btn_host.pack(side=tk.RIGHT)
+            title_lbl = tk.Label(
+                hdr,
+                text="",
                 bg=VoltTheme.CANVAS,
                 fg=VoltTheme.INK,
                 font=self.f_mono_bold,
                 anchor="w",
-            ).pack(side=tk.LEFT, fill=tk.X, expand=True)
+            )
+            title_lbl.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
             wrap = tk.Frame(inner, bg=VoltTheme.CANVAS)
             wrap.pack(fill=tk.X, pady=(0, 10 if idx < len(addon_list) - 1 else 0))
+            banner = tk.Frame(
+                wrap,
+                bg=VoltTheme.EDITOR_DIM_BG,
+                highlightbackground=VoltTheme.HAIRLINE,
+                highlightthickness=1,
+                padx=10,
+                pady=4,
+            )
+            tk.Label(
+                banner,
+                text="전역 OFF · 편집은 저장되지만 sync/import/MCP에는 반영되지 않습니다.",
+                bg=VoltTheme.EDITOR_DIM_BG,
+                fg=VoltTheme.MUTE,
+                font=self.f_mono_sm,
+                anchor="w",
+            ).pack(fill=tk.X)
             self.addon_editors[addon.id] = self._make_code_editor(wrap, height=editor_height, font=self.f_mono)
+            self._prompt_addon_hdr_widgets[addon.id] = {
+                "title_lbl": title_lbl,
+                "btn_host": btn_host,
+                "switch": switch,
+                "banner": banner,
+                "addon": addon,
+            }
+            self._render_prompt_addon_header(addon.id)
 
         self._utility_addons_host = None
         self._addons_util_wrap = None
@@ -3795,6 +4084,8 @@ class PersonaStudioApp:
             targets = set(p.get("targets") or [])
             tags: List[str] = []
             for addon in self.addons.values():
+                if not self.store.is_addon_enabled(addon.id):
+                    continue
                 badge = addon.badge_label or addon.id.upper()
                 if addon.opt_in_per_persona and addon.id in targets:
                     tags.append(badge)
@@ -4252,16 +4543,30 @@ class PersonaStudioApp:
         else:
             for addon, spec in fields_to_render:
                 cur_map = addons_cfg.get(addon.id) or {}
+                en_flag = self.store.is_addon_enabled(addon.id)
                 var = tk.StringVar(value=str(cur_map.get(spec.key, spec.default) or ""))
                 field_vars[(addon.id, spec.key)] = (var, spec)
 
+                lbl_row = tk.Frame(body, bg=VoltTheme.CANVAS)
+                lbl_row.grid(row=row_idx, column=0, columnspan=2, sticky="ew", pady=(10 if row_idx > 1 else 0, 4))
                 tk.Label(
-                    body,
+                    lbl_row,
                     text=f"[{addon.display_name}]  {spec.label}",
                     bg=VoltTheme.CANVAS,
-                    fg=VoltTheme.BODY,
+                    fg=VoltTheme.BODY if en_flag else VoltTheme.MUTE,
                     font=self.f_sm,
-                ).grid(row=row_idx, column=0, columnspan=2, sticky="w", pady=(10 if row_idx > 1 else 0, 4))
+                ).pack(side=tk.LEFT)
+                VoltPill(
+                    lbl_row,
+                    text="ON" if en_flag else "OFF",
+                    font=self.f_mono_sm,
+                    fg=VoltTheme.PRIMARY_SOFT if en_flag else VoltTheme.MUTE,
+                    border=VoltTheme.HAIRLINE,
+                    dot_color=VoltTheme.PRIMARY if en_flag else "",
+                    canvas_bg=VoltTheme.CANVAS,
+                    padx=6,
+                    pady=0,
+                ).pack(side=tk.RIGHT)
                 row_idx += 1
 
                 if spec.kind in ("file", "dir"):
@@ -4281,23 +4586,27 @@ class PersonaStudioApp:
                 row_idx += 1
 
         def save_paths() -> None:
+            # Read-modify-write only edited endpoint keys so concurrent `enabled` toggles are never clobbered.
+            updates: Dict[str, Dict[str, Any]] = {}
             for (aid, fkey), (var, spec) in field_vars.items():
                 raw_val = var.get().strip()
                 val = raw_val if spec.kind in ("file", "dir") else (raw_val or spec.default)
-                addons_cfg.setdefault(aid, {})[fkey] = val
-            self.store.save_config(cfg)
-            self._rebuild_sidebar_rows()
+                updates.setdefault(aid, {})[fkey] = val
+            if updates:
+                self.store.update_addon_configs(updates)
+            self._sync_external_baseline()
+            self._refresh_addon_enabled_views(force_utility=False)
             self._set_status("UPDATED — 애드온 엔드포인트 설정 저장 완료")
             win.destroy()
 
         util_addons = self._utility_addons()
         if util_addons:
-            util_names = ", ".join(a.display_name for a in util_addons)
+            util_bits = [f"{a.display_name} · {'ON' if self.store.is_addon_enabled(a.id) else 'OFF'}" for a in util_addons]
             util_row = tk.Frame(body, bg=VoltTheme.CANVAS)
             util_row.grid(row=row_idx, column=0, columnspan=2, sticky="ew", pady=(14, 0))
             tk.Label(
                 util_row,
-                text=f"독립 유틸리티 · MCP 애드온 {len(util_addons)}개 감지됨 ({util_names})",
+                text="유틸리티 · MCP: " + "  /  ".join(util_bits),
                 bg=VoltTheme.CANVAS,
                 fg=VoltTheme.MUTE,
                 font=self.f_mono_sm,
@@ -5832,11 +6141,17 @@ class PersonaStudioApp:
         dirty = self._has_unsaved_edits()
         if default_changed and self.store.get_persona(new_default) and not dirty:
             self.load_persona(new_default)
+            if sig[0] != prev_sig[0]:
+                self._refresh_council_preset_card()
+                self._refresh_addon_enabled_views(force_utility=False)
             self._last_external_sig = self._compute_external_sig()
             self._set_status(f"SYNCED (EXTERNAL) — 외부에서 '{new_default}' 활성화 감지")
         elif not default_changed and self.current_id and sig[2] != prev_sig[2] and not dirty:
             if self.store.get_persona(self.current_id):
                 self.load_persona(self.current_id)
+                if sig[0] != prev_sig[0]:
+                    self._refresh_council_preset_card()
+                    self._refresh_addon_enabled_views(force_utility=False)
                 self._last_external_sig = self._compute_external_sig()
                 self._set_status(f"SYNCED (EXTERNAL) — '{self.current_id}' 외부 변경 자동 반영")
         else:
@@ -5844,6 +6159,7 @@ class PersonaStudioApp:
             self._refresh_visuals_tab()
             if sig[0] != prev_sig[0]:
                 self._refresh_council_preset_card()
+                self._refresh_addon_enabled_views(force_utility=False)
             if default_changed:
                 self._set_status(
                     f"SYNCED (EXTERNAL) — 외부에서 '{new_default}' 활성화됨 (편집 중인 내용 유지)"

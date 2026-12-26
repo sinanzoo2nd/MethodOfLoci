@@ -213,6 +213,15 @@ PowerShell 5.1 또는 명령 프롬프트에서 경로에 공백이나 한글이
 - 검색 결과와 플레이리스트 항목은 할당량 절약을 위한 60초 인메모리 캐시 외에는 디스크나 SQLite에 저장하지 않으며 AI 학습·파인튜닝·피딩에 사용하지 않습니다.
 - Spotify 콘텐츠를 UI나 공개 화면에 노출할 경우 Spotify Design Guidelines에 따라 Spotify 로고와 출처를 표기하십시오.
 
+## 사용 및 비활성화
+
+Persona Studio `03 애드온` 탭의 `ON · 끄기` / `OFF · 켜기` 버튼이나 CLI로 파일 삭제 없이 잠시 꺼 둘 수 있습니다. 비활성 상태에서는 MCP 도구 호출이 API 요청 없이 즉시 안내 메시지를 반환합니다.
+
+```powershell
+py -3 adapters/cli.py persona addon-disable spotify
+py -3 adapters/cli.py persona addon-enable spotify
+```
+
 ## 테스트 실행
 
 ```powershell

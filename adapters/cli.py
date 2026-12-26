@@ -319,6 +319,10 @@ def build_parser() -> argparse.ArgumentParser:
     psub = s_per.add_subparsers(dest="pcmd", required=True)
 
     psub.add_parser("addons", help="List installed external app addons discovered under addons/")
+    p_aon = psub.add_parser("addon-enable", help="Enable an installed addon globally in personas/config.json")
+    p_aon.add_argument("addon_id", help="Installed addon id")
+    p_aoff = psub.add_parser("addon-disable", help="Disable an installed addon globally without deleting files")
+    p_aoff.add_argument("addon_id", help="Installed addon id")
     psub.add_parser("list", help="List all SSOT personas")
 
     p_show = psub.add_parser("show", help="Show details of a persona")
@@ -402,7 +406,9 @@ def _handle_persona_cmd(args: argparse.Namespace) -> int:
                 "id": a.id,
                 "display_name": a.display_name,
                 "description": a.description,
+                "enabled": store.is_addon_enabled(a.id),
                 "opt_in_per_persona": a.opt_in_per_persona,
+                "supports_prompt_addon": getattr(a, "supports_prompt_addon", True),
                 "supports_import": a.supports_import,
                 "supports_hotswap": a.supports_hotswap,
             }
@@ -421,8 +427,22 @@ def _handle_persona_cmd(args: argparse.Namespace) -> int:
                     caps.append("import")
                 if row["opt_in_per_persona"]:
                     caps.append("opt-in")
+                if not row["supports_prompt_addon"]:
+                    caps.append("utility")
                 cap_str = ",".join(caps) or "sync"
-                print(f"- {row['id']:<16} {row['display_name']:<16} [{cap_str}] {row['description']}")
+                state_tag = "ON " if row["enabled"] else "OFF"
+                print(f"- [{state_tag}] {row['id']:<16} {row['display_name']:<16} [{cap_str}] {row['description']}")
+        return 0
+
+    if args.pcmd in ("addon-enable", "addon-disable"):
+        aid = str(args.addon_id or "").strip()
+        if aid not in engine.get_addons():
+            print(f"Addon '{aid}' is not installed.", file=sys.stderr)
+            return 1
+        enabled = args.pcmd == "addon-enable"
+        store.set_addon_enabled(aid, enabled)
+        payload = {"addon_id": aid, "enabled": enabled}
+        _print_result(payload if args.json else f"addon:{aid} -> {'ON' if enabled else 'OFF'}", args.json)
         return 0
 
     if args.pcmd == "list":

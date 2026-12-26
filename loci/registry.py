@@ -751,6 +751,44 @@ class PersonaStore:
         self.save_config(cfg)
         return dict(values)
 
+    def is_addon_enabled(self, addon_id: str) -> bool:
+        """Returns global ON/OFF state for an addon (`personas/config.json -> addons.<id>.enabled`, default True)."""
+        raw = self.get_addon_config(addon_id).get("enabled")
+        if raw is None:
+            return True
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)):
+            return bool(raw)
+        if isinstance(raw, str):
+            return raw.strip().lower() not in ("false", "0", "off", "no", "disabled")
+        return bool(raw)
+
+    def set_addon_enabled(self, addon_id: str, enabled: bool) -> bool:
+        """Updates only `addons.<id>.enabled` without overwriting other addon settings."""
+        cfg = self.load_config()
+        addons_map = cfg.setdefault("addons", {})
+        cur = addons_map.get(addon_id)
+        updated = dict(cur) if isinstance(cur, dict) else {}
+        updated["enabled"] = bool(enabled)
+        addons_map[addon_id] = updated
+        self.save_config(cfg)
+        return bool(enabled)
+
+    def update_addon_configs(self, updates: Dict[str, Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+        """Read-modify-write merge of specific keys into `addons.<id>` preserving sibling keys (e.g. `enabled`)."""
+        cfg = self.load_config()
+        addons_map = cfg.setdefault("addons", {})
+        for aid, kv in updates.items():
+            if not isinstance(kv, dict):
+                continue
+            cur = addons_map.get(aid)
+            merged = dict(cur) if isinstance(cur, dict) else {}
+            merged.update(kv)
+            addons_map[str(aid)] = merged
+        saved = self.save_config(cfg)
+        return dict(saved.get("addons") or {})
+
     def set_default_persona(self, persona_id: str) -> str:
         pid = slugify_persona_id(persona_id)
         cfg = self.load_config()
