@@ -56,15 +56,22 @@ from loci import (
     PersonaMoodStore,
     PersonaStore,
     PersonaSyncEngine,
+    REMOTE_DEFAULT_SCOPES,
     RemoteGatewayStore,
+    SCOPE_PERSONA_MODEL,
+    SCOPE_STAGE_READ,
     SESSION_COOKIE_NAME,
     StageHostProvider,
+    VALID_COUNCIL_EFFORTS,
+    VALID_COUNCIL_TIERS,
     authorize_route,
     constant_time_token_equals,
     derive_rate_limit_key,
     derive_session_cookie,
+    discover_available_models,
     has_proxy_headers,
     is_trusted_proxy,
+    load_cached_model_catalog,
     mask_hub_token,
     max_participants_for_mode,
     resolve_addon_stage_host,
@@ -85,6 +92,8 @@ from sidecars.loci_stage.sse import (
 )
 
 MAX_POST_BYTES = 1024 * 1024  # 1 MiB
+MODEL_CATALOG_TTL_SEC = 600.0  # 10 min read cache TTL
+MODEL_CATALOG_FORCE_COOLDOWN_SEC = 60.0  # 60s server-wide cooldown on force refresh
 HTML_ATTR_RE = re.compile(r'\b(href|src)=(["\'])(/[^"\'\s>]*)\2')
 
 PRELOAD_STUB_JS = """// Standalone fallback stub when host preload.js is absent.
@@ -581,6 +590,7 @@ class SidecarState:
         hub_router: Optional[HubRouter] = None,
         bridge_registry: Optional[HostBridgeRegistry] = None,
         sse_bus: Optional[SSEEventBus] = None,
+        remote_scopes: Optional[Sequence[str]] = None,
         host_id: Optional[str] = None,
         env: Optional[Mapping[str, str]] = None,
         cli_port: Optional[int] = None,
@@ -706,6 +716,14 @@ class SidecarState:
         self.quota = getattr(self.host_provider, "quota", None)
         self.conversations = getattr(self.host_provider, "conversations", None)
         self.rate_limiter = _AuthRateLimiter()
+        self.remote_scopes: Tuple[str, ...] = (
+            tuple(str(s).strip() for s in remote_scopes if str(s).strip())
+            if remote_scopes is not None
+            else tuple(REMOTE_DEFAULT_SCOPES)
+        )
+        self._model_catalog_lock = threading.Lock()
+        self._model_catalog_refreshing = False
+        self._model_catalog_last_force_at = 0.0
         self._preload_cache: Optional[str] = None
         self._switch_lock = threading.Lock()
         self._remote_bound_host: str = ""
@@ -828,6 +846,17 @@ class SidecarState:
         return {
             "ok": True,
             "version": self._daemon_version or LOCI_VERSION,
+            "capabilities": [
+                "council_models",
+                "council_models_force",
+                "council_prefs_full",
+                "council_detail",
+                "quota",
+            ],
+            "council_models_scopes": {
+                "read": SCOPE_STAGE_READ,
+                "force": SCOPE_PERSONA_MODEL,
+            },
             "active_persona": active_info,
             "personas": persona_rows,
             "mood": live_mood,
@@ -990,6 +1019,199 @@ class SidecarState:
             }
         self.publish_snapshot_event("council_prefs")
         return out
+
+    @staticmethod
+    def _format_utc_iso(ts: float) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(ts))
+
+    def _build_council_models_payload(
+        self,
+        raw: Optional[Mapping[str, Any]],
+        *,
+        source: str,
+        stale: bool,
+        cooldown_remaining_sec: int,
+        error: str = "",
+    ) -> Dict[str, Any]:
+        entry = dict(raw or {})
+        base_models = list(entry.get("base_models") or [])
+        exact_models = list(entry.get("exact_models") or [])
+        tiers = list(entry.get("tiers") or VALID_COUNCIL_TIERS)
+        efforts = list(entry.get("efforts") or VALID_COUNCIL_EFFORTS)
+        cached_at_val: Optional[str] = None
+        fetched_at = entry.get("fetched_at")
+        if isinstance(fetched_at, (int, float)) and fetched_at > 0:
+            cached_at_val = self._format_utc_iso(float(fetched_at))
+        elif isinstance(entry.get("cached_at"), str) and entry.get("cached_at").strip():
+            cached_at_val = entry["cached_at"].strip()
+        elif entry.get("cache_path"):
+            try:
+                cached_at_val = self._format_utc_iso(Path(str(entry["cache_path"])).stat().st_mtime)
+            except OSError:
+                cached_at_val = None
+        payload: Dict[str, Any] = {
+            "ok": True,
+            "available": bool(exact_models or base_models),
+            "source": source,
+            "stale": bool(stale),
+            "cached_at": cached_at_val,
+            "ttl_seconds": int(MODEL_CATALOG_TTL_SEC),
+            "cooldown_remaining_sec": max(0, int(cooldown_remaining_sec)),
+            "tiers": tiers,
+            "efforts": efforts,
+            "base_models": base_models,
+            "exact_models": exact_models,
+        }
+        if error:
+            payload["error"] = str(error)[:240]
+        return payload
+
+    def _cache_age_seconds(self, raw: Optional[Mapping[str, Any]]) -> float:
+        if not isinstance(raw, Mapping):
+            return float("inf")
+        fetched_at = raw.get("fetched_at")
+        if isinstance(fetched_at, (int, float)) and fetched_at > 0:
+            return max(0.0, time.time() - float(fetched_at))
+        cp = raw.get("cache_path")
+        if cp:
+            try:
+                return max(0.0, time.time() - Path(str(cp)).stat().st_mtime)
+            except OSError:
+                return float("inf")
+        return float("inf")
+
+    def get_council_models(
+        self,
+        *,
+        force: bool = False,
+        timeout: float = 8.0,
+    ) -> Tuple[int, Dict[str, Any], List[Tuple[str, str]]]:
+        """Cache-only by default; `force=True` guarded by global single-flight lock and 60s cooldown."""
+        data_dir = self.db_path.parent
+        now_m = time.monotonic()
+
+        with self._model_catalog_lock:
+            elapsed = now_m - self._model_catalog_last_force_at if self._model_catalog_last_force_at > 0 else float("inf")
+            rem = max(0.0, MODEL_CATALOG_FORCE_COOLDOWN_SEC - elapsed)
+            rem_int = int(rem) + (1 if rem > int(rem) else 0)
+            if not force:
+                cached = load_cached_model_catalog(data_dir=data_dir)
+                if cached and (cached.get("exact_models") or cached.get("base_models")):
+                    age = self._cache_age_seconds(cached)
+                    return (
+                        200,
+                        self._build_council_models_payload(
+                            cached,
+                            source="disk_cache",
+                            stale=age > MODEL_CATALOG_TTL_SEC,
+                            cooldown_remaining_sec=rem_int,
+                        ),
+                        [],
+                    )
+                return (
+                    200,
+                    self._build_council_models_payload(
+                        None,
+                        source="empty_cache",
+                        stale=True,
+                        cooldown_remaining_sec=rem_int,
+                    ),
+                    [],
+                )
+
+            if self._model_catalog_refreshing:
+                return (
+                    429,
+                    {
+                        "ok": False,
+                        "error": "refresh_in_progress",
+                        "retry_after": 5,
+                        "stale": True,
+                    },
+                    [("Retry-After", "5")],
+                )
+            if rem > 0.0:
+                cached = load_cached_model_catalog(data_dir=data_dir)
+                cached_at = (
+                    self._build_council_models_payload(
+                        cached,
+                        source="disk_cache",
+                        stale=True,
+                        cooldown_remaining_sec=rem_int,
+                    ).get("cached_at")
+                    if cached
+                    else None
+                )
+                return (
+                    429,
+                    {
+                        "ok": False,
+                        "error": "rate_limited",
+                        "retry_after": rem_int,
+                        "cached_at": cached_at,
+                        "stale": True,
+                    },
+                    [("Retry-After", str(rem_int))],
+                )
+            self._model_catalog_refreshing = True
+            self._model_catalog_last_force_at = now_m
+
+        err_msg = ""
+        refreshed: Optional[Dict[str, Any]] = None
+        try:
+            refreshed = discover_available_models(
+                force=True,
+                timeout=max(1.0, min(8.0, float(timeout))),
+                data_dir=data_dir,
+            )
+            if not isinstance(refreshed, dict) or not refreshed.get("available"):
+                err_msg = str((refreshed or {}).get("error") or "model_discovery_unavailable")
+                refreshed = None
+        except Exception as exc:
+            err_msg = f"model_discovery_failed:{exc.__class__.__name__}"
+            refreshed = None
+        finally:
+            with self._model_catalog_lock:
+                self._model_catalog_refreshing = False
+
+        if refreshed and (refreshed.get("exact_models") or refreshed.get("base_models")):
+            src = str(refreshed.get("source") or "live")
+            return (
+                200,
+                self._build_council_models_payload(
+                    refreshed,
+                    source=src,
+                    stale=(src == "disk_cache"),
+                    cooldown_remaining_sec=int(MODEL_CATALOG_FORCE_COOLDOWN_SEC),
+                    error=err_msg,
+                ),
+                [],
+            )
+
+        fallback_cached = load_cached_model_catalog(data_dir=data_dir)
+        if fallback_cached and (fallback_cached.get("exact_models") or fallback_cached.get("base_models")):
+            return (
+                200,
+                self._build_council_models_payload(
+                    fallback_cached,
+                    source="disk_cache",
+                    stale=True,
+                    cooldown_remaining_sec=int(MODEL_CATALOG_FORCE_COOLDOWN_SEC),
+                    error=err_msg,
+                ),
+                [],
+            )
+        return (
+            200,
+            self._build_council_models_payload(
+                None,
+                source="empty_cache",
+                stale=True,
+                cooldown_remaining_sec=int(MODEL_CATALOG_FORCE_COOLDOWN_SEC),
+                error=err_msg,
+            ),
+            [],
+        )
 
 
 def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
@@ -1438,6 +1660,26 @@ def _make_handler(state: SidecarState, *, gateway_mode: str = "sidecar"):
             if pathname == "/api/council/detail":
                 detail = state.council_cache.get_detail_payload()
                 self._send_json({"ok": True, "live": detail}, status=200)
+                return
+
+            if pathname == "/api/council/models":
+                force = str(query.get("force") or "").lower() in ("1", "true")
+                if is_remote:
+                    granted = tuple(getattr(state, "remote_scopes", REMOTE_DEFAULT_SCOPES))
+                    if SCOPE_STAGE_READ not in granted:
+                        self._send_json(
+                            {"ok": False, "error": "scope_denied", "required_scope": SCOPE_STAGE_READ},
+                            status=403,
+                        )
+                        return
+                    if force and SCOPE_PERSONA_MODEL not in granted:
+                        self._send_json(
+                            {"ok": False, "error": "scope_denied", "required_scope": SCOPE_PERSONA_MODEL},
+                            status=403,
+                        )
+                        return
+                st_code, payload, extra_hdrs = state.get_council_models(force=force)
+                self._send_json(payload, status=st_code, extra_headers=extra_hdrs)
                 return
 
             if pathname == "/api/daemon/status":
