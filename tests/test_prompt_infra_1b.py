@@ -699,6 +699,217 @@ class TestPromptInfra1bGate(unittest.TestCase):
         self.assertEqual(qa8["tier2_audit_detection_rate"], 1.0)
         self.assertEqual(qa8["false_positives"], 0)
 
+    # ------------------------------------------------------------------
+    # 5. Compaction CHECKPOINT Re-Injection, 4-Gate Isolation, and Helium Guard
+    # ------------------------------------------------------------------
+    def test_pointer_mode_reinjects_prompt_once_after_checkpoint_compaction(self) -> None:
+        marker = "ALPHA_COMPACTION_SURVIVAL_9102"
+        self.store.save_persona(persona_id="alpha", display_name="알파", prompt=f"# Identity\n- {marker}\n")
+        self.store.set_default_persona("alpha")
+
+        art_dir = self.root / "art_compact"
+        tx_path = art_dir / "logs" / "transcript.jsonl"
+        tx_path.parent.mkdir(parents=True, exist_ok=True)
+        tx_path.write_text(
+            json.dumps({"step_index": 0, "type": "USER_INPUT", "content": "안녕 알파"}) + "\n",
+            encoding="utf-8",
+        )
+
+        # Turn 1: initial pointer injection
+        out1 = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-compact",
+                "invocationNum": 0,
+                "initialNumSteps": 1,
+                "lastUserInput": "안녕 알파",
+                "artifactDirectoryPath": str(art_dir),
+                "transcriptPath": str(tx_path),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertIn(marker, out1["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+        # Turn 2: no compaction -> silent
+        with tx_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 2, "type": "USER_INPUT", "content": "계속하자"}) + "\n")
+        out2 = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-compact",
+                "invocationNum": 0,
+                "initialNumSteps": 3,
+                "lastUserInput": "계속하자",
+                "artifactDirectoryPath": str(art_dir),
+                "transcriptPath": str(tx_path),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertEqual(out2, {})
+
+        # Compaction CHECKPOINT arrives at step 42 + later background task message at step 44
+        with tx_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 42, "type": "CHECKPOINT", "status": "DONE"}) + "\n")
+            fh.write(
+                json.dumps(
+                    {
+                        "step_index": 44,
+                        "type": "SYSTEM_MESSAGE",
+                        "content": "[Message] sender=085b4165-6d2e-4602-9376-ceb2e43dc9a3/task-1 done",
+                    }
+                )
+                + "\n"
+            )
+            fh.write(json.dumps({"step_index": 45, "type": "USER_INPUT", "content": "이어서 해줘"}) + "\n")
+
+        # Turn 3: re-injects once with compaction reason (does NOT false-block on late [Message] sender)
+        out3 = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-compact",
+                "invocationNum": 0,
+                "initialNumSteps": 46,
+                "lastUserInput": "이어서 해줘",
+                "artifactDirectoryPath": str(art_dir),
+                "transcriptPath": str(tx_path),
+            },
+            personas_dir=self.personas_dir,
+        )
+        msg3 = out3["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn(marker, msg3)
+        self.assertIn("reason=compaction checkpoint_step=42", msg3)
+
+        # Turn 4: still at checkpoint 42 -> silent
+        with tx_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 48, "type": "USER_INPUT", "content": "다음"}) + "\n")
+        out4 = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-compact",
+                "invocationNum": 0,
+                "initialNumSteps": 49,
+                "lastUserInput": "다음",
+                "artifactDirectoryPath": str(art_dir),
+                "transcriptPath": str(tx_path),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertEqual(out4, {})
+
+        # Turn 5: second compaction at step 90 -> re-injects once more
+        with tx_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"step_index": 90, "type": "CHECKPOINT", "status": "DONE"}) + "\n")
+            fh.write(json.dumps({"step_index": 91, "type": "USER_INPUT", "content": "다시 확인"}) + "\n")
+        out5 = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-compact",
+                "invocationNum": 0,
+                "initialNumSteps": 92,
+                "lastUserInput": "다시 확인",
+                "artifactDirectoryPath": str(art_dir),
+                "transcriptPath": str(tx_path),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertIn("checkpoint_step=90", out5["injectSteps"][0]["systemMessage"]["systemMessage"])
+
+    def test_four_gate_isolation_blocks_subagents_swarm_cli_and_auto_rc_audit(self) -> None:
+        self.store.save_persona(persona_id="alpha", display_name="알파", prompt="# Identity\n- Alpha\n")
+        self.store.set_default_persona("alpha")
+        self.store.set_council_prefs(enabled=True, mode="council", personas=["alpha"], rounds=2)
+
+        # Gate 1: headless antigravity-cli path
+        out_cli = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-cli",
+                "invocationNum": 0,
+                "lastUserInput": "audit something",
+                "transcriptPath": r"C:\Users\demo\.gemini\antigravity-cli\brain\abc\transcript.jsonl",
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertEqual(out_cli, {})
+
+        # Gate 2: [AUTO-RC-AUDIT] pass
+        out_audit = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-audit",
+                "invocationNum": 0,
+                "lastUserInput": "<USER_REQUEST>[AUTO-RC-AUDIT] Cross-audit rc_extract.md</USER_REQUEST>",
+                "artifactDirectoryPath": str(self.root / "art_audit"),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertEqual(out_audit, {})
+
+        # Gate 3: <swarm_worker> and board assignment prompt
+        out_swarm = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-swarm",
+                "invocationNum": 0,
+                "lastUserInput": "You have just started. Your assignment (recorded on the board as #3 for @worker-1)",
+                "artifactDirectoryPath": str(self.root / "art_swarm"),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertEqual(out_swarm, {})
+
+        # Gate 4: subagent genesis transcript starting with [Message] sender=<uuid>
+        sub_art = self.root / "art_sub"
+        sub_tx = sub_art / "transcript.jsonl"
+        sub_tx.parent.mkdir(parents=True, exist_ok=True)
+        sub_tx.write_text(
+            json.dumps(
+                {
+                    "step_index": 0,
+                    "type": "USER_INPUT",
+                    "content": "[Message] sender=085b4165-6d2e-4602-9376-ceb2e43dc9a3 Inspect auth flow",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        out_sub = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-sub",
+                "invocationNum": 0,
+                "lastUserInput": "Inspect auth flow",
+                "artifactDirectoryPath": str(sub_art),
+                "transcriptPath": str(sub_tx),
+            },
+            personas_dir=self.personas_dir,
+        )
+        self.assertEqual(out_sub, {})
+
+        # Wrapped slash command must NOT trigger council mode
+        main_art = self.root / "art_slash"
+        out_slash = persona_switch_hook.handle_hook_event(
+            {
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-slash",
+                "invocationNum": 0,
+                "lastUserInput": "<USER_REQUEST>\n/rc\n</USER_REQUEST>\n<ADDITIONAL_METADATA>t</ADDITIONAL_METADATA>",
+                "artifactDirectoryPath": str(main_art),
+            },
+            personas_dir=self.personas_dir,
+        )
+        msg_slash = out_slash["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("[LOCI_ACTIVE_PERSONA_PROMPT]", msg_slash)
+        self.assertNotIn("[LOCI_COUNCIL_MODE: ON]", msg_slash)
+
+    def test_telemetry_helium_family_classification(self) -> None:
+        from addons.antigravity.telemetry import _classify_model_family
+
+        self.assertEqual(_classify_model_family("Gemini Helium (XHigh)"), "Gemini")
+        self.assertEqual(_classify_model_family("helium"), "Gemini")
+        self.assertEqual(_classify_model_family("gemini-4-neon"), "Gemini")
+        self.assertEqual(_classify_model_family("claude-opus-5-5"), "Claude")
+
 
 if __name__ == "__main__":
     unittest.main()

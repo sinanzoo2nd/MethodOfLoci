@@ -20,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import time
 from datetime import datetime
@@ -28,9 +29,23 @@ from typing import Any, Dict, Optional, Tuple
 
 OVERRIDE_MARKER = "[LOCI_PERSONA_OVERRIDE]"
 ACTIVE_PROMPT_MARKER = "[LOCI_ACTIVE_PERSONA_PROMPT]"
+AUTO_RC_AUDIT_MARKER = "[AUTO-RC-AUDIT]"
 STATE_FILENAME = ".loci_persona_hook.json"
 MAX_FALLBACK_CONVERSATIONS = 200
 DEFAULT_SLOT_MODE = "pointer"
+GENESIS_HEAD_BYTES = 16 * 1024
+
+_CLI_PATH_RE = re.compile(r"(?:^|/)antigravity-cli(?:/|$)", re.IGNORECASE)
+_SWARM_MARKER_RE = re.compile(
+    r"<swarm_worker>|You have just started\.\s*Your assignment\s*\(recorded on the board as #\d+\s+for\s+@[a-z0-9][a-z0-9_-]{0,30}\)",
+    re.IGNORECASE,
+)
+_SUBAGENT_SENDER_RE = re.compile(r"\[Message\][^\r\n]*\bsender=[0-9a-f-]{8,}", re.IGNORECASE)
+_META_BLOCK_RE = re.compile(
+    r"<(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?</(?:ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>",
+    re.IGNORECASE,
+)
+_USER_REQ_RE = re.compile(r"<USER_REQUEST>([\s\S]*?)</USER_REQUEST>", re.IGNORECASE)
 
 DEFAULT_MEMORY_ADDON_FALLBACK = """# Method of Loci — 기억 궁전 연동 규칙
 
@@ -116,14 +131,161 @@ def _compose_active_persona_prompt(personas_dir: Path, pid: str) -> Tuple[str, s
     return body, digest
 
 
-def _build_pointer_prompt_message(personas_dir: Path, pid: str, body: str) -> str:
+def _build_pointer_prompt_message(
+    personas_dir: Path,
+    pid: str,
+    body: str,
+    *,
+    reason: str = "",
+    checkpoint_step: int = -1,
+) -> str:
     disp, _ = _load_persona_display(personas_dir, pid)
-    return (
-        f"{ACTIVE_PROMPT_MARKER} persona={pid} display_name={disp}\n"
-        f"현재 1대1 세션의 활성 페르소나 '{disp}'(id={pid}) 본문을 동적 슬롯 로더로 주입합니다. "
-        f"아래 페르소나 정의와 말투 규칙을 최우선으로 따르십시오.\n\n"
-        f"{body}"
-    )
+    if reason == "compaction" and checkpoint_step >= 0:
+        header = f"{ACTIVE_PROMPT_MARKER} persona={pid} display_name={disp} reason=compaction checkpoint_step={checkpoint_step}"
+        lead = (
+            f"컨텍스트 컴팩션(CHECKPOINT step {checkpoint_step})이 감지되어 "
+            f"활성 페르소나 '{disp}'(id={pid}) 본문을 동적 슬롯 로더로 재주입합니다. "
+            f"아래 페르소나 정의와 말투 규칙을 최우선으로 유지하십시오."
+        )
+    else:
+        header = f"{ACTIVE_PROMPT_MARKER} persona={pid} display_name={disp}"
+        lead = (
+            f"현재 1대1 세션의 활성 페르소나 '{disp}'(id={pid}) 본문을 동적 슬롯 로더로 주입합니다. "
+            f"아래 페르소나 정의와 말투 규칙을 최우선으로 따르십시오."
+        )
+    return f"{header}\n{lead}\n\n{body}"
+
+
+def _strip_user_wrappers(raw: str) -> str:
+    """Strips Antigravity metadata/settings envelopes and unwraps `<USER_REQUEST>`."""
+    text = _META_BLOCK_RE.sub("", str(raw or ""))
+    m = _USER_REQ_RE.search(text)
+    if m:
+        return m.group(1).strip()
+    return text.strip()
+
+
+def _is_non_main_session(payload: Dict[str, Any], clean_input: str) -> bool:
+    """4-Gate isolation: returns True for subagents, swarm workers, headless CLI, or audit passes."""
+    # Explicit metadata flags if supplied by runtime
+    if payload.get("isSubagent") or str(payload.get("parentConversationId") or "").strip():
+        return True
+
+    # Gate 1: Headless `antigravity-cli` paths
+    for pkey in ("transcriptPath", "artifactDirectoryPath"):
+        raw_path = str(payload.get(pkey) or "").replace("\\", "/")
+        if raw_path and _CLI_PATH_RE.search(raw_path):
+            return True
+
+    # Gate 2 & 3: Explicit override, Auto-RC audit, or swarm worker markers in user input
+    raw_input = str(payload.get("lastUserInput") or "")
+    for txt in (clean_input, raw_input):
+        if not txt:
+            continue
+        if OVERRIDE_MARKER in txt or AUTO_RC_AUDIT_MARKER in txt:
+            return True
+        if _SWARM_MARKER_RE.search(txt):
+            return True
+
+    # Gate 4: Inspect genesis head (first 16KB, initial steps <= 1) of transcript.jsonl
+    transcript_path = str(payload.get("transcriptPath") or "").strip()
+    if transcript_path:
+        path = Path(transcript_path)
+        if path.is_file():
+            try:
+                with path.open("rb") as fh:
+                    head = fh.read(GENESIS_HEAD_BYTES).decode("utf-8", errors="ignore")
+                inspected = 0
+                for raw_line in head.splitlines():
+                    line = raw_line.strip()
+                    if not line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except Exception:
+                        continue
+                    if not isinstance(obj, dict):
+                        continue
+                    inspected += 1
+                    try:
+                        sidx = int(obj.get("step_index"))
+                    except (TypeError, ValueError):
+                        sidx = inspected - 1
+                    content = " ".join(
+                        str(obj.get(k) or "") for k in ("content", "text", "message") if obj.get(k)
+                    )
+                    if content:
+                        if OVERRIDE_MARKER in content or AUTO_RC_AUDIT_MARKER in content:
+                            return True
+                        if _SWARM_MARKER_RE.search(content):
+                            return True
+                        if sidx <= 1 and _SUBAGENT_SENDER_RE.search(content):
+                            return True
+                    if inspected >= 6 or sidx > 2:
+                        break
+            except OSError:
+                pass
+    return False
+
+
+def _scan_transcript_checkpoints(
+    transcript_path: str,
+    *,
+    prev_offset: int = 0,
+    prev_cp_step: int = -1,
+) -> Tuple[int, int]:
+    """Incrementally scans `transcript.jsonl` by byte offset for `CHECKPOINT` compaction steps."""
+    if not transcript_path:
+        return max(0, int(prev_offset)), int(prev_cp_step)
+    path = Path(transcript_path)
+    if not path.is_file():
+        return max(0, int(prev_offset)), int(prev_cp_step)
+    try:
+        file_size = path.stat().st_size
+    except OSError:
+        return max(0, int(prev_offset)), int(prev_cp_step)
+
+    start_off = max(0, int(prev_offset))
+    latest_cp = int(prev_cp_step)
+    if file_size < start_off:
+        start_off = 0
+        latest_cp = -1
+    if file_size == start_off:
+        return start_off, latest_cp
+
+    new_off = start_off
+    try:
+        with path.open("rb") as fh:
+            fh.seek(start_off)
+            while True:
+                line_start = fh.tell()
+                raw_line = fh.readline()
+                if not raw_line:
+                    break
+                # Stop before an incomplete trailing line still being written
+                if not raw_line.endswith(b"\n"):
+                    new_off = line_start
+                    break
+                new_off = fh.tell()
+                if b"CHECKPOINT" not in raw_line:
+                    continue
+                try:
+                    obj = json.loads(raw_line.decode("utf-8", errors="ignore"))
+                except Exception:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if str(obj.get("type") or "").strip().upper() != "CHECKPOINT":
+                    continue
+                try:
+                    sidx = int(obj.get("step_index"))
+                except (TypeError, ValueError):
+                    sidx = max(0, latest_cp + 1)
+                if sidx > latest_cp:
+                    latest_cp = sidx
+    except OSError:
+        return start_off, latest_cp
+    return new_off, latest_cp
 
 
 def _existing_persona_ids(personas_dir: Path) -> set[str]:
@@ -250,7 +412,7 @@ def _resolve_state_file(
 
 
 def _is_slash_command_input(text: str) -> bool:
-    stripped = str(text or "").strip()
+    stripped = _strip_user_wrappers(text)
     if not stripped.startswith("/"):
         return False
     cmd = stripped.split(None, 1)[0].lower()
@@ -286,6 +448,9 @@ def _write_conv_state(
     council_meta: Optional[Dict[str, Any]] = None,
     injected_persona: Optional[str] = None,
     injected_prompt_hash: Optional[str] = None,
+    injected_checkpoint_step: Optional[int] = None,
+    transcript_scan_offset: Optional[int] = None,
+    last_checkpoint_step: Optional[int] = None,
 ) -> None:
     now = round(time.time(), 3)
     prev_entry = _read_conv_state(state_path, per_conv, conv_id)
@@ -309,6 +474,18 @@ def _write_conv_state(
         merged["injected_prompt_hash"] = injected_prompt_hash
     elif prev_entry.get("injected_prompt_hash"):
         merged["injected_prompt_hash"] = prev_entry["injected_prompt_hash"]
+    if injected_checkpoint_step is not None:
+        merged["injected_checkpoint_step"] = int(injected_checkpoint_step)
+    elif "injected_checkpoint_step" in prev_entry:
+        merged["injected_checkpoint_step"] = int(prev_entry["injected_checkpoint_step"])
+    if transcript_scan_offset is not None:
+        merged["transcript_scan_offset"] = max(0, int(transcript_scan_offset))
+    elif "transcript_scan_offset" in prev_entry:
+        merged["transcript_scan_offset"] = max(0, int(prev_entry["transcript_scan_offset"]))
+    if last_checkpoint_step is not None:
+        merged["last_checkpoint_step"] = int(last_checkpoint_step)
+    elif "last_checkpoint_step" in prev_entry:
+        merged["last_checkpoint_step"] = int(prev_entry["last_checkpoint_step"])
 
     if per_conv:
         payload: Dict[str, Any] = {
@@ -540,14 +717,30 @@ def handle_hook_event(
     if invocation_num != 0:
         return {}
 
-    # Never interfere with Persona Council / delegated multi-persona sub-sessions
-    last_input = str(payload.get("lastUserInput") or "")
-    if OVERRIDE_MARKER in last_input:
+    # 4-Gate Isolation: never interfere with Persona Council, subagents, swarm workers,
+    # headless `antigravity-cli` invocations, or `[AUTO-RC-AUDIT]` passes.
+    last_input = _strip_user_wrappers(str(payload.get("lastUserInput") or ""))
+    if _is_non_main_session(payload, last_input):
         return {}
 
     messages: list[str] = []
     conv_state_before = _read_conv_state(state_path, per_conv, state_key)
     prev_pid = str(conv_state_before.get("persona") or "").strip()
+
+    transcript_path = str(payload.get("transcriptPath") or "")
+    try:
+        prev_scan_offset = int(conv_state_before.get("transcript_scan_offset") or 0)
+    except (TypeError, ValueError):
+        prev_scan_offset = 0
+    try:
+        prev_cp_step = int(conv_state_before.get("last_checkpoint_step", -1))
+    except (TypeError, ValueError):
+        prev_cp_step = -1
+    new_scan_offset, latest_cp_step = _scan_transcript_checkpoints(
+        transcript_path,
+        prev_offset=prev_scan_offset,
+        prev_cp_step=prev_cp_step,
+    )
 
     if not prev_pid:
         _write_last_persona(state_path, per_conv, state_key, curr_pid)
@@ -564,7 +757,7 @@ def handle_hook_event(
             except (TypeError, ValueError):
                 sw_at = 0.0
             if sw_from and sw_to == curr_pid and sw_from != curr_pid and sw_at > 0.0:
-                start_ts = _estimate_session_start_ts(str(payload.get("transcriptPath") or ""))
+                start_ts = _estimate_session_start_ts(transcript_path)
                 if start_ts is not None and start_ts < sw_at:
                     _write_last_persona(state_path, per_conv, state_key, curr_pid, switched_from=sw_from)
                     messages.append(_build_switch_message(personas_dir, prev_pid=sw_from, curr_pid=curr_pid))
@@ -573,13 +766,33 @@ def handle_hook_event(
         messages.append(_build_switch_message(personas_dir, prev_pid=prev_pid, curr_pid=curr_pid))
 
     # Pointer slot mode (1b P0 isolation): dynamically inject ONLY the active persona's prompt once per
-    # 1:1 session (or upon hotswap / prompt hash change), leaving council/override sessions 0-byte clean.
+    # 1:1 session, upon hotswap / prompt hash change, or once after a new CHECKPOINT compaction.
+    prompt_state_written = False
     if slot_mode == "pointer":
         body, digest = _compose_active_persona_prompt(personas_dir, curr_pid)
         prev_inj_pid = str(conv_state_before.get("injected_persona") or "").strip()
         prev_inj_hash = str(conv_state_before.get("injected_prompt_hash") or "").strip()
-        if body and (prev_inj_pid != curr_pid or prev_inj_hash != digest):
-            messages.append(_build_pointer_prompt_message(personas_dir, curr_pid, body))
+        try:
+            prev_inj_cp = int(conv_state_before.get("injected_checkpoint_step", -1))
+        except (TypeError, ValueError):
+            prev_inj_cp = -1
+        compaction_reinject = (
+            latest_cp_step >= 0
+            and latest_cp_step > prev_inj_cp
+            and bool(prev_inj_pid)
+            and prev_inj_pid == curr_pid
+            and prev_inj_hash == digest
+        )
+        if body and (prev_inj_pid != curr_pid or prev_inj_hash != digest or compaction_reinject):
+            messages.append(
+                _build_pointer_prompt_message(
+                    personas_dir,
+                    curr_pid,
+                    body,
+                    reason="compaction" if compaction_reinject else "",
+                    checkpoint_step=latest_cp_step,
+                )
+            )
             _write_conv_state(
                 state_path,
                 per_conv,
@@ -587,7 +800,21 @@ def handle_hook_event(
                 curr_pid,
                 injected_persona=curr_pid,
                 injected_prompt_hash=digest,
+                injected_checkpoint_step=latest_cp_step,
+                transcript_scan_offset=new_scan_offset,
+                last_checkpoint_step=latest_cp_step,
             )
+            prompt_state_written = True
+
+    if not prompt_state_written and (new_scan_offset != prev_scan_offset or latest_cp_step != prev_cp_step):
+        _write_conv_state(
+            state_path,
+            per_conv,
+            state_key,
+            curr_pid,
+            transcript_scan_offset=new_scan_offset,
+            last_checkpoint_step=latest_cp_step,
+        )
 
     # Stage Council Remote Control: auto-trigger Persona Council on fresh user turns only
     # (never re-trigger on background task wakeup/notification turns or while a council is already active)
@@ -600,7 +827,6 @@ def handle_hook_event(
             except (TypeError, ValueError):
                 cur_steps = 0
 
-            transcript_path = str(payload.get("transcriptPath") or "")
             user_step, tail_type = _inspect_transcript_tail(transcript_path)
 
             already_fired_turn = False

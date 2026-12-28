@@ -466,7 +466,7 @@ class IncrementalTranscriptScanner:
 # =====================================================================
 def _classify_model_family(label: str) -> str:
     low = str(label or "").lower()
-    if "gemini" in low or "orchestrator" in low:
+    if "gemini" in low or "orchestrator" in low or "helium" in low:
         return "Gemini"
     if "claude" in low:
         return "Claude"
@@ -614,7 +614,7 @@ def parse_agy_usage_output(raw_text: str) -> Dict[str, Any]:
         pct = max(0.0, min(100.0, float(pct_match.group(1))))
 
         low_grp = group_raw.lower()
-        if "gemini" in low_grp or "orchestrator" in low_grp:
+        if "gemini" in low_grp or "orchestrator" in low_grp or "helium" in low_grp:
             family = "Gemini"
             display_label = "Gemini"
         elif "claude" in low_grp:
