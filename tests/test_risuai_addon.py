@@ -1142,6 +1142,33 @@ main().catch((e) => {{ console.error(e); process.exit(1); }});
             srv.shutdown()
             srv.server_close()
 
+    def test_slugify_id_preserves_hangul_persona_ids_matching_python(self) -> None:
+        """Regression test: JS `slugifyId` must preserve Korean Hangul (`가-힣`) matching Python `slugify_persona_id`."""
+        addon = RisuAiAddon()
+        addon.sync(
+            store=self.store,
+            addon_cfg={"export_dir": str(self.export_dir), "hub_url": "http://127.0.0.1:8765"},
+            db_path=self.db_path,
+            legacy_json_path=self.root / "personas.json",
+        )
+        plugin_path = str(self.export_dir / "method_of_loci_hub.js")
+        node_script = f"""
+const mod = require({json.dumps(plugin_path)});
+console.log(JSON.stringify({{
+  korean: mod.slugifyId("샘플"),
+  prefixedKorean: mod.slugifyId("persona:샘플"),
+  mixed: mod.slugifyId("Sample_샘플-01"),
+  ascii: mod.slugifyId("Angela"),
+  empty: mod.slugifyId("   "),
+}}));
+"""
+        out = _run_node_json(node_script)
+        self.assertEqual(out["korean"], "샘플")
+        self.assertEqual(out["prefixedKorean"], "샘플")
+        self.assertEqual(out["mixed"], "sample_샘플-01")
+        self.assertEqual(out["ascii"], "angela")
+        self.assertEqual(out["empty"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -119,7 +119,8 @@ def build_loci_plugin_js(
     return String(raw || "")
       .trim()
       .toLowerCase()
-      .replace(/[^a-z0-9_-]+/g, "_")
+      .replace(/^persona:/, "")
+      .replace(/[^a-z0-9가-힣_-]+/g, "_")
       .replace(/^_+|_+$/g, "");
   }}
 
@@ -2315,6 +2316,7 @@ def build_loci_plugin_js(
       PLUGIN_VERSION,
       MODULE_NAMESPACE,
       COMPANION_ORDER,
+      slugifyId,
       detectCardCompanionId,
       resolveOriginMode,
       injectLociMemoryNonInvasive,
