@@ -150,19 +150,22 @@ class SpotifyAddon(AddonPlugin):
 
         scopes = st.get("scopes") or []
         scope_cnt = len(scopes)
+        scope_warning = str(st.get("scope_warning") or "")
         if not st.get("authorized"):
             base.update(
                 {
                     "state": "needs_auth",
                     "badge": "로그인 필요",
                     "summary": f"Client ID 설정됨 · PKCE 로그인 필요 (요청 스코프 {scope_cnt}종)",
+                    "warning": scope_warning,
                 }
             )
             return base
 
         age_days = st.get("authorized_age_days")
         age_txt = f" · 발급 {age_days}일 경과" if age_days is not None else ""
-        warning = str(st.get("lifetime_warning") or "")
+        warning_parts = [w for w in (str(st.get("lifetime_warning") or ""), scope_warning) if w]
+        warning = " / ".join(warning_parts)
         # Distinguish expired 1h access token with live refresh token from real re-auth expiry.
         if age_days is not None and age_days >= REFRESH_TOKEN_MAX_DAYS:
             base.update(

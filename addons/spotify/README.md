@@ -57,7 +57,9 @@ cp addons/spotify/config.example.json addons/spotify/config.local.json
   "scopes": [
     "user-read-playback-state",
     "user-modify-playback-state",
-    "playlist-read-private"
+    "playlist-read-private",
+    "playlist-modify-private",
+    "playlist-modify-public"
   ],
   "market": "KR"
 }
@@ -65,7 +67,7 @@ cp addons/spotify/config.example.json addons/spotify/config.local.json
 
 - `client_id`: Spotify Developer Dashboard 앱의 Client ID입니다.
 - `redirect_uri`: Dashboard에 등록한 루프백 URI와 일치해야 합니다. 포트를 바꾸려면 Dashboard와 설정 파일을 함께 수정하십시오.
-- `scopes`: 기본값은 최소 권한 읽기·제어 스코프 3종입니다. 플레이리스트 조회가 필요 없으면 `playlist-read-private`를 제거할 수 있습니다.
+- `scopes`: 기본값은 재생 제어·플레이리스트 읽기 및 쓰기 권한 5종입니다. 플레이리스트 수정 권한이 필요 없으면 `playlist-modify-private`와 `playlist-modify-public`을 제거할 수 있습니다.
 - `market`: 검색 및 플레이리스트 조회에 사용할 ISO 3166-1 alpha-2 국가 코드입니다. 비워 두면 기본 마켓 규칙을 따릅니다.
 
 환경변수로 덮어쓸 수도 있습니다.
@@ -184,14 +186,24 @@ PowerShell 5.1 또는 명령 프롬프트에서 경로에 공백이나 한글이
 | `spotify_queue` | 대기열 조회 및 트랙·에피소드 URI 추가 | 추가 시 Premium 필요 |
 | `spotify_playlists` | 현재 사용자 소유·팔로우 플레이리스트 목록 조회 | `playlist-read-private` |
 | `spotify_playlist_items` | 사용자 소유 플레이리스트 곡·에피소드 목록 조회 | `playlist-read-private`, 60초 인메모리 캐시, 에디토리얼 목록은 `404` |
+| `spotify_playlist_create` | 현재 사용자 플레이리스트 생성 (`POST /me/playlists`) | 기본 `public=false`, 이름 100자·설명 300자·`collaborative` 상호배타 검증 |
+| `spotify_playlist_update` | 플레이리스트 이름·공개 여부·협업·설명 수정 (`PUT /playlists/{id}`) | 수정 직후 해당 플레이리스트 캐시 자동 무효화 |
+| `spotify_playlist_add_items` | 플레이리스트에 트랙·에피소드 URI 추가 (`POST /playlists/{id}/items`) | 100곡 초과 자동 청킹·`position` 오프셋 누적·부분 실패 구조화 리포트·캐시 무효화 |
+| `spotify_playlist_remove_items` | 플레이리스트에서 트랙·에피소드 URI 삭제 (`DELETE /playlists/{id}/items`) | `destructiveHint=true`, 동일 URI 중복 곡 전량 삭제, 100곡 청킹·`snapshot_id` 체이닝·캐시 무효화 |
 
 ## 사용 스코프
 
 - `user-read-playback-state`: 현재 재생 상태, 장치 목록, 대기열 조회
 - `user-modify-playback-state`: 재생, 정지, 건너뛰기, 볼륨, 셔플, 반복, 장치 전환, 대기열 추가
 - `playlist-read-private`: 내 플레이리스트 목록과 내부 항목 읽기
+- `playlist-modify-private`: 비공개 플레이리스트 생성·수정·항목 추가 및 삭제
+- `playlist-modify-public`: 공개 플레이리스트 생성·수정·항목 추가 및 삭제
 
-플레이리스트 수정이나 삭제 스코프는 기본값에 포함하지 않습니다.
+기존에 구 3종 스코프만 들어 있는 `addons/spotify/config.local.json`을 사용 중이었다면, 로컬 설정 파일은 자동으로 덮어쓰지 않으므로 아래 순서로 권한을 확장하십시오.
+
+- `addons/spotify/config.local.json`의 `scopes` 배열에 `"playlist-modify-private"`와 `"playlist-modify-public"`을 추가합니다.
+- 저장소 루트에서 `py -3 addons/spotify/auth.py --show-dialog`를 실행해 브라우저 동의 화면에서 새 권한을 승인합니다.
+- Persona Studio `03 애드온` 상태창에서 스코프 드리프트 경고가 사라졌는지 확인한 뒤 MCP 클라이언트를 재시작합니다.
 
 ## 자주 겪는 오류와 해결 방법
 
@@ -199,7 +211,7 @@ PowerShell 5.1 또는 명령 프롬프트에서 경로에 공백이나 한글이
 | :--- | :--- | :--- |
 | `INVALID_CLIENT: Invalid redirect URI` | `localhost` 사용, 포트 누락, Dashboard 등록 값 불일치 | Dashboard와 `config.local.json` 양쪽 모두 `http://127.0.0.1:8888/callback`으로 일치시킵니다. |
 | `401 Unauthorized` / `invalid_grant` | 액세스 토큰 또는 리프레시 토큰 만료·폐기 | `py -3 addons/spotify/auth.py --show-dialog`로 재인증합니다. |
-| `403 Forbidden` | allowlist 미등록, 앱 소유자 Premium 아님, 스코프 누락, 재생 제어 사용자 Premium 아님 | Dashboard의 Premium 상태와 User Management 목록을 확인하고, 스코프를 바꿨으면 `--show-dialog`로 재인증합니다. |
+| `403 Forbidden` / `INSUFFICIENT_SCOPE` | allowlist 미등록, 앱 소유자 Premium 아님, 구 3종 스코프 고정 또는 수정 스코프 누락, 재생 제어 사용자 Premium 아님 | `config.local.json`의 `scopes`에 `playlist-modify-private`·`playlist-modify-public`이 있는지 확인한 뒤 `py -3 addons/spotify/auth.py --show-dialog`로 재인증하고, Dashboard의 Premium 상태와 User Management 목록을 확인합니다. |
 | `404 NO_ACTIVE_DEVICE` | 활성 Spotify Connect 기기가 없음 | PC나 모바일 Spotify 앱을 열고 `spotify_devices`로 기기 ID를 확인해 전달합니다. |
 | `404` 플레이리스트 조회 실패 | Spotify 공식 에디토리얼 플레이리스트 조회 | Personal Tier API는 Spotify 소유 에디토리얼 플레이리스트 항목 조회를 허용하지 않습니다. 사용자 소유 플레이리스트를 사용하십시오. |
 | `429 QUOTA_EXCEEDED` | Personal Tier 계정 할당량 초과 | 자동 재시도하지 않고 `Retry-After` 시간 동안 해당 엔드포인트 호출을 차단합니다. 시간이 지난 뒤 다시 호출하십시오. |

@@ -182,6 +182,73 @@ SPOTIFY_MCP_TOOLS: List[Dict[str, Any]] = [
             "required": ["playlist"],
         },
     },
+    {
+        "name": "spotify_playlist_create",
+        "description": "Create a new playlist for the current user via POST /me/playlists. Defaults to public=false (requires playlist-modify-private or playlist-modify-public scope).",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "Playlist name (required, max 100 chars)"},
+                "public": {"type": "boolean", "description": "Public visibility (default: false for safety)"},
+                "collaborative": {"type": "boolean", "description": "Collaborative playlist flag (default: false; requires public=false)"},
+                "description": {"type": "string", "description": "Optional playlist description (max 300 chars)"},
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "spotify_playlist_update",
+        "description": "Update a user-owned playlist's name, visibility, collaborative flag, or description via PUT /playlists/{id}. Automatically invalidates cached items.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "playlist": {"type": "string", "description": "Playlist ID, spotify:playlist:... URI, or open.spotify.com/playlist/... URL"},
+                "name": {"type": "string", "description": "New playlist name (max 100 chars)"},
+                "public": {"type": "boolean", "description": "New public/private visibility"},
+                "collaborative": {"type": "boolean", "description": "New collaborative flag (requires public=false)"},
+                "description": {"type": "string", "description": "New playlist description (max 300 chars)"},
+            },
+            "required": ["playlist"],
+        },
+    },
+    {
+        "name": "spotify_playlist_add_items",
+        "description": "Add track/episode URIs to a user-owned playlist via POST /playlists/{id}/items. Automatically chunks requests over 100 URIs with position offset tracking and invalidates cached items.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "playlist": {"type": "string", "description": "Playlist ID, spotify:playlist:... URI, or open.spotify.com/playlist/... URL"},
+                "uris": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Non-empty list of spotify:track:... or spotify:episode:... URIs",
+                },
+                "position": {"type": "integer", "description": "Optional zero-based insert position (auto-offset across 100-item chunks)"},
+            },
+            "required": ["playlist", "uris"],
+        },
+    },
+    {
+        "name": "spotify_playlist_remove_items",
+        "description": "Remove track/episode URIs from a user-owned playlist via DELETE /playlists/{id}/items. Removes ALL occurrences of each matching URI in the playlist (single-position deletion is not supported). Automatically deduplicates inputs, chunks over 100 URIs with snapshot_id chaining, and invalidates cached items.",
+        "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "playlist": {"type": "string", "description": "Playlist ID, spotify:playlist:... URI, or open.spotify.com/playlist/... URL"},
+                "uris": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Non-empty list of spotify:track:... or spotify:episode:... URIs to remove (all matching occurrences removed)",
+                },
+                "snapshot_id": {"type": "string", "description": "Optional playlist snapshot_id for optimistic concurrency"},
+            },
+            "required": ["playlist", "uris"],
+        },
+    },
 ]
 
 
@@ -332,6 +399,42 @@ class SpotifyMCPServer:
                     )
                 ), False
 
+            if name == "spotify_playlist_create":
+                res = client.create_playlist(
+                    str(args.get("name") or ""),
+                    public=False if args.get("public") is None else bool(args["public"]),
+                    collaborative=False if args.get("collaborative") is None else bool(args["collaborative"]),
+                    description=str(args.get("description") or ""),
+                )
+                return _format_json(res), not bool(res.get("ok", True))
+
+            if name == "spotify_playlist_update":
+                res = client.update_playlist(
+                    str(args.get("playlist") or ""),
+                    name=args.get("name"),
+                    public=None if args.get("public") is None else bool(args["public"]),
+                    collaborative=None if args.get("collaborative") is None else bool(args["collaborative"]),
+                    description=args.get("description"),
+                )
+                return _format_json(res), not bool(res.get("ok", True))
+
+            if name == "spotify_playlist_add_items":
+                pos = int(args["position"]) if args.get("position") is not None else None
+                res = client.add_playlist_items(
+                    str(args.get("playlist") or ""),
+                    args.get("uris"),  # type: ignore[arg-type]
+                    position=pos,
+                )
+                return _format_json(res), not bool(res.get("ok", True))
+
+            if name == "spotify_playlist_remove_items":
+                res = client.remove_playlist_items(
+                    str(args.get("playlist") or ""),
+                    args.get("uris"),  # type: ignore[arg-type]
+                    snapshot_id=args.get("snapshot_id"),
+                )
+                return _format_json(res), not bool(res.get("ok", True))
+
             return f"Unknown tool: {name}", True
         except (SpotifyAuthError, SpotifyApiError) as exc:
             return str(exc), True
@@ -354,10 +457,11 @@ class SpotifyMCPServer:
                 "result": {
                     "protocolVersion": ver,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "loci-spotify-addon", "version": "0.1.0"},
+                    "serverInfo": {"name": "loci-spotify-addon", "version": "0.2.0"},
                     "instructions": (
                         "Private Spotify Web API (Personal Tier) controller. Playback control requires Spotify Premium. "
-                        "Use spotify_play with query for one-step search-and-play, or spotify_devices if no active device exists."
+                        "Use spotify_play with query for one-step search-and-play, spotify_devices if no active device exists, "
+                        "and spotify_playlist_* tools to read or modify user-owned playlists (playlist creation defaults to public=false)."
                     ),
                 },
             }

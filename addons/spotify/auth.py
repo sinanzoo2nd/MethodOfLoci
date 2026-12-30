@@ -4,7 +4,7 @@ Strictly follows the Spotify Web API Personal Tier guidelines:
 - Authorization Code with PKCE (`S256`), no Client Secret stored or required.
 - Explicit loopback Redirect URI validation (`127.0.0.1` / `[::1]` with port, never `localhost` or wildcards).
 - Cryptographic `state` verification on callback (`hmac.compare_digest`).
-- Least-privilege default scopes: `user-read-playback-state user-modify-playback-state`.
+- Least-privilege default scopes: playback read/modify + playlist read/modify (private & public).
 - Atomic local token storage (`tokens.local.json`) with 6-month refresh lifetime awareness.
 - On `invalid_grant` refresh failure, discards stored tokens and requests re-authorization.
 """
@@ -36,10 +36,15 @@ DEFAULT_CONFIG_PATH = ADDON_DIR / "config.local.json"
 DEFAULT_TOKENS_PATH = ADDON_DIR / "tokens.local.json"
 
 DEFAULT_REDIRECT_URI = "http://127.0.0.1:8888/callback"
+PLAYLIST_MODIFY_SCOPES = (
+    "playlist-modify-private",
+    "playlist-modify-public",
+)
 DEFAULT_SCOPES = (
     "user-read-playback-state",
     "user-modify-playback-state",
     "playlist-read-private",
+    *PLAYLIST_MODIFY_SCOPES,
 )
 AUTH_URL = "https://accounts.spotify.com/authorize"
 TOKEN_URL = "https://accounts.spotify.com/api/token"
@@ -288,6 +293,18 @@ class SpotifyTokenStore:
             pass
         return existed
 
+    def granted_scopes(self) -> Optional[Tuple[str, ...]]:
+        """Returns scopes recorded in stored tokens, or None if unavailable/unrecorded."""
+        tokens = self.load()
+        raw = str(tokens.get("scope") or "").strip()
+        if not raw:
+            return None
+        seen = []
+        for part in raw.split():
+            if part not in seen:
+                seen.append(part)
+        return tuple(seen) if seen else None
+
     def _parse_token_response(
         self,
         code: int,
@@ -437,13 +454,22 @@ class SpotifyTokenStore:
     def status_summary(self) -> Dict[str, Any]:
         tokens = self.load()
         now = self._clock()
+        cfg_scopes = list(self.config.scopes)
+        cfg_scope_set = set(cfg_scopes)
+        missing_config_scopes = [s for s in DEFAULT_SCOPES if s not in cfg_scope_set]
         if not self.config.configured:
             return {
                 "configured": False,
                 "authorized": False,
                 "config_path": str(self.config.config_path),
                 "redirect_uri": self.config.redirect_uri,
-                "scopes": list(self.config.scopes),
+                "scopes": cfg_scopes,
+                "configured_scopes": cfg_scopes,
+                "default_scopes": list(DEFAULT_SCOPES),
+                "missing_config_scopes": missing_config_scopes,
+                "missing_token_scopes": [],
+                "missing_default_token_scopes": [],
+                "scope_warning": "",
             }
         authorized = bool(tokens.get("refresh_token"))
         auth_at = float(tokens.get("authorized_at") or 0.0)
@@ -454,13 +480,34 @@ class SpotifyTokenStore:
                 lifetime_warning = "리프레시 토큰이 6개월 수명 근처 또는 경과 상태입니다. 재인증을 권장합니다."
             elif age_days >= REFRESH_TOKEN_WARN_DAYS:
                 lifetime_warning = f"리프레시 토큰 발급 후 {age_days}일 경과 (6개월 만료 임박)."
+        granted = self.granted_scopes() if authorized else None
+        granted_set = set(granted or ())
+        missing_token_scopes = [s for s in cfg_scopes if s not in granted_set] if granted is not None else []
+        missing_default_token_scopes = [s for s in DEFAULT_SCOPES if s not in granted_set] if granted is not None else []
+        scope_warnings = []
+        if missing_config_scopes:
+            scope_warnings.append(
+                f"config.local.json scopes에 기본 권한 누락({', '.join(missing_config_scopes)}). "
+                "플레이리스트 쓰기 기능을 쓰려면 config.local.json에 추가한 뒤 `py -3 addons/spotify/auth.py --show-dialog`로 재인증하십시오."
+            )
+        if missing_token_scopes:
+            scope_warnings.append(
+                f"저장된 토큰에 설정 스코프 미반영({', '.join(missing_token_scopes)}). "
+                "`py -3 addons/spotify/auth.py --show-dialog`로 재인증하십시오."
+            )
         return {
             "configured": True,
             "authorized": authorized,
             "config_path": str(self.config.config_path),
             "tokens_path": str(self.config.tokens_path),
             "redirect_uri": self.config.redirect_uri,
-            "scopes": sorted(set((tokens.get("scope") or "").split())) if authorized else list(self.config.scopes),
+            "scopes": sorted(granted_set) if granted is not None else cfg_scopes,
+            "configured_scopes": cfg_scopes,
+            "default_scopes": list(DEFAULT_SCOPES),
+            "missing_config_scopes": missing_config_scopes,
+            "missing_token_scopes": missing_token_scopes,
+            "missing_default_token_scopes": missing_default_token_scopes,
+            "scope_warning": " ".join(scope_warnings),
             "access_token_valid": bool(tokens.get("access_token")) and float(tokens.get("expires_at") or 0.0) > now + 60.0,
             "authorized_age_days": age_days,
             "lifetime_warning": lifetime_warning,
@@ -593,6 +640,12 @@ def run_pkce_login(
     try:
         print(f"Redirect URI: {redirect_uri}")
         print(f"요청 스코프: {' '.join(config.scopes)}")
+        missing_defaults = [s for s in DEFAULT_SCOPES if s not in set(config.scopes)]
+        if missing_defaults:
+            print(
+                f"[안내] config.local.json에 기본 스코프 일부가 빠져 있습니다({', '.join(missing_defaults)}). "
+                "플레이리스트 쓰기 권한이 필요하면 설정 파일의 scopes를 수정한 뒤 --show-dialog로 재인증하십시오."
+            )
         print("브라우저에서 Spotify 로그인 및 권한 승인을 진행하십시오.")
         if not open_browser or not _open_browser(auth_url):
             print(f"\n브라우저가 자동으로 열리지 않으면 아래 주소를 직접 여십시오:\n{auth_url}\n")

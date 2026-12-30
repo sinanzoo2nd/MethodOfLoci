@@ -14,6 +14,7 @@ Implements:
 from __future__ import annotations
 
 import json
+import logging
 import re
 import threading
 import time
@@ -22,7 +23,9 @@ import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from .auth import SpotifyAuthError, SpotifyTokenStore
+from .auth import DEFAULT_SCOPES, PLAYLIST_MODIFY_SCOPES, SpotifyAuthError, SpotifyTokenStore
+
+logger = logging.getLogger(__name__)
 
 API_BASE = "https://api.spotify.com/v1"
 SEARCH_LIMIT_MIN = 1
@@ -32,6 +35,10 @@ SEARCH_CACHE_MAX_ENTRIES = 32
 RATE_LIMIT_MAX_RETRIES = 3
 RATE_LIMIT_MAX_SLEEP_SEC = 10.0
 DEFAULT_HTTP_TIMEOUT_SEC = 10.0
+PLAYLIST_ITEMS_BATCH_MAX = 100
+PLAYLIST_NAME_MAX_LEN = 100
+PLAYLIST_DESCRIPTION_MAX_LEN = 300
+NON_JSON_PREVIEW_MAX_CHARS = 120
 
 VALID_SEARCH_TYPES = ("track", "album", "artist", "playlist")
 VALID_REPEAT_STATES = ("track", "context", "off")
@@ -206,6 +213,25 @@ def validate_spotify_uri(uri: str) -> str:
     return cleaned
 
 
+def _validate_playlist_item_uris(uris: Any) -> List[str]:
+    if not isinstance(uris, (list, tuple)) or not uris:
+        raise SpotifyApiError("uris는 비어 있지 않은 track 또는 episode URI 배열이어야 합니다.", status=400)
+    validated: List[str] = []
+    for raw in uris:
+        clean = validate_spotify_uri(str(raw or ""))
+        if not clean.startswith(("spotify:track:", "spotify:episode:")):
+            raise SpotifyApiError(
+                f"플레이리스트 항목 조작에는 track 또는 episode URI만 넣을 수 있습니다: {clean}",
+                status=400,
+            )
+        validated.append(clean)
+    return validated
+
+
+def _truncate_preview(text: str, limit: int = NON_JSON_PREVIEW_MAX_CHARS) -> str:
+    return " ".join(text.strip().split())[:limit]
+
+
 class SpotifyClient:
     """Zero-dependency Spotify Web API client aligned with Personal Tier OpenAPI spec."""
 
@@ -244,6 +270,49 @@ class SpotifyClient:
         with self._lock:
             self._quota_blocked_until[endpoint_key] = self._clock() + wait_s
 
+    def _invalidate_playlist_cache(self, playlist_id: str) -> int:
+        pid = str(playlist_id or "").strip()
+        if not pid:
+            return 0
+        with self._lock:
+            keys = [k for k in self._playlist_cache if k[0] == pid]
+            for k in keys:
+                self._playlist_cache.pop(k, None)
+            return len(keys)
+
+    def _scope_reauth_hint(self, missing_scopes: List[str]) -> str:
+        cfg_set = set(self.tokens.config.scopes)
+        missing_in_cfg = [s for s in missing_scopes if s not in cfg_set]
+        if missing_in_cfg:
+            return (
+                f"config.local.json의 scopes에 {', '.join(missing_in_cfg)}을 추가한 뒤 "
+                "`py -3 addons/spotify/auth.py --show-dialog`로 재인증하십시오."
+            )
+        return "`py -3 addons/spotify/auth.py --show-dialog`로 재인증하십시오."
+
+    def _preflight_playlist_write_scope(self, *, required_scope: Optional[str] = None) -> None:
+        granted = self.tokens.granted_scopes()
+        if not granted:
+            return
+        granted_set = set(granted)
+        if required_scope is not None:
+            if required_scope not in granted_set:
+                hint = self._scope_reauth_hint([required_scope])
+                raise SpotifyApiError(
+                    f"Spotify 플레이리스트 쓰기 권한이 부족합니다(누락 스코프: {required_scope}). {hint}",
+                    status=403,
+                    reason="INSUFFICIENT_SCOPE",
+                )
+            return
+        if not (granted_set & set(PLAYLIST_MODIFY_SCOPES)):
+            missing = list(PLAYLIST_MODIFY_SCOPES)
+            hint = self._scope_reauth_hint(missing)
+            raise SpotifyApiError(
+                f"Spotify 플레이리스트 쓰기 권한이 없습니다(누락 스코프: {', '.join(missing)}). {hint}",
+                status=403,
+                reason="INSUFFICIENT_SCOPE",
+            )
+
     def _request(
         self,
         method: str,
@@ -251,6 +320,7 @@ class SpotifyClient:
         *,
         params: Optional[Dict[str, Any]] = None,
         json_body: Optional[Dict[str, Any]] = None,
+        expect_json: bool = True,
     ) -> Optional[Dict[str, Any]]:
         endpoint_key = f"{method.upper()} {path}"
         self._check_quota_cooldown(endpoint_key)
@@ -281,13 +351,26 @@ class SpotifyClient:
             if status == 204:
                 return None
             if 200 <= status < 300:
-                if not raw:
+                if not raw or not raw.strip():
                     return None
+                text = raw.decode("utf-8", errors="replace")
                 try:
-                    data = json.loads(raw.decode("utf-8", errors="replace"))
+                    data = json.loads(text)
                     return data if isinstance(data, dict) else {"data": data}
                 except Exception as exc:
-                    raise SpotifyApiError(f"Spotify API JSON 파싱 실패: {exc}", status=status)
+                    preview = _truncate_preview(text)
+                    if not expect_json:
+                        logger.debug(
+                            "Spotify API %s returned non-JSON HTTP %s body (ignored): %r",
+                            endpoint_key,
+                            status,
+                            preview,
+                        )
+                        return None
+                    raise SpotifyApiError(
+                        f"Spotify API JSON 파싱 실패 (HTTP {status}, {endpoint_key}): {exc} [body={preview!r}]",
+                        status=status,
+                    )
 
             api_msg, reason = _parse_error_payload(raw)
             retry_after = _parse_retry_after(resp_hdrs)
@@ -327,7 +410,11 @@ class SpotifyClient:
                 continue
 
             if status == 403:
+                upper_method = method.upper()
                 is_player = path.startswith("/me/player")
+                is_playlist_write = (path == "/me/playlists" and upper_method == "POST") or (
+                    path.startswith("/playlists/") and upper_method in ("POST", "PUT", "DELETE")
+                )
                 causes = [
                     "사용자가 앱 User Management allowlist(최대 5명)에 없음",
                     "앱 소유자 계정이 Spotify Premium이 아님",
@@ -335,9 +422,29 @@ class SpotifyClient:
                 ]
                 if is_player:
                     causes.append("재생 제어 대상 계정이 Spotify Premium이 아님")
+                if is_playlist_write:
+                    causes.append("플레이리스트 소유자가 아니거나 공개/비공개 수정 스코프가 일치하지 않음")
+
+                granted = self.tokens.granted_scopes()
+                cfg_set = set(self.tokens.config.scopes)
+                missing_scopes: List[str] = []
+                if granted is not None:
+                    granted_set = set(granted)
+                    target_scopes = PLAYLIST_MODIFY_SCOPES if is_playlist_write else DEFAULT_SCOPES
+                    missing_scopes = [s for s in target_scopes if s not in granted_set]
+                else:
+                    target_scopes = PLAYLIST_MODIFY_SCOPES if is_playlist_write else DEFAULT_SCOPES
+                    missing_scopes = [s for s in target_scopes if s not in cfg_set]
+
+                reauth_tail = ""
+                if missing_scopes:
+                    reauth_tail = f" | 누락 가능 스코프: {', '.join(missing_scopes)} — {self._scope_reauth_hint(missing_scopes)}"
+                elif is_playlist_write:
+                    reauth_tail = " | `py -3 addons/spotify/auth.py --show-dialog`로 스코프 재승인을 확인하십시오."
+
                 detail = f" ({api_msg})" if api_msg else ""
                 raise SpotifyApiError(
-                    f"Spotify 접근 거부(403){detail}. 확인 항목: " + " / ".join(causes),
+                    f"Spotify 접근 거부(403){detail}. 확인 항목: " + " / ".join(causes) + reauth_tail,
                     status=403,
                     reason=reason,
                 )
@@ -439,7 +546,7 @@ class SpotifyClient:
         did = str(device_id or "").strip()
         if not did:
             raise SpotifyApiError("device_id가 비어 있습니다.", status=400)
-        self._request("PUT", "/me/player", json_body={"device_ids": [did], "play": bool(play)})
+        self._request("PUT", "/me/player", json_body={"device_ids": [did], "play": bool(play)}, expect_json=False)
         return {"ok": True, "device_id": did, "play": bool(play)}
 
     def get_playback_state(self) -> Optional[Dict[str, Any]]:
@@ -493,7 +600,7 @@ class SpotifyClient:
             body["position_ms"] = max(0, int(position_ms))
 
         params = {"device_id": str(device_id).strip()} if device_id else None
-        self._request("PUT", "/me/player/play", params=params, json_body=body or None)
+        self._request("PUT", "/me/player/play", params=params, json_body=body or None, expect_json=False)
         return {"ok": True, "uri": uri or "", "uris": body.get("uris"), "device_id": device_id or ""}
 
     def play_query(
@@ -522,17 +629,17 @@ class SpotifyClient:
 
     def pause(self, *, device_id: Optional[str] = None) -> Dict[str, Any]:
         params = {"device_id": str(device_id).strip()} if device_id else None
-        self._request("PUT", "/me/player/pause", params=params)
+        self._request("PUT", "/me/player/pause", params=params, expect_json=False)
         return {"ok": True}
 
     def next_track(self, *, device_id: Optional[str] = None) -> Dict[str, Any]:
         params = {"device_id": str(device_id).strip()} if device_id else None
-        self._request("POST", "/me/player/next", params=params)
+        self._request("POST", "/me/player/next", params=params, expect_json=False)
         return {"ok": True}
 
     def previous_track(self, *, device_id: Optional[str] = None) -> Dict[str, Any]:
         params = {"device_id": str(device_id).strip()} if device_id else None
-        self._request("POST", "/me/player/previous", params=params)
+        self._request("POST", "/me/player/previous", params=params, expect_json=False)
         return {"ok": True}
 
     def seek(self, position_ms: int, *, device_id: Optional[str] = None) -> Dict[str, Any]:
@@ -540,7 +647,7 @@ class SpotifyClient:
         params: Dict[str, Any] = {"position_ms": pos}
         if device_id:
             params["device_id"] = str(device_id).strip()
-        self._request("PUT", "/me/player/seek", params=params)
+        self._request("PUT", "/me/player/seek", params=params, expect_json=False)
         return {"ok": True, "position_ms": pos}
 
     def set_volume(self, volume_percent: int, *, device_id: Optional[str] = None) -> Dict[str, Any]:
@@ -548,14 +655,14 @@ class SpotifyClient:
         params: Dict[str, Any] = {"volume_percent": vol}
         if device_id:
             params["device_id"] = str(device_id).strip()
-        self._request("PUT", "/me/player/volume", params=params)
+        self._request("PUT", "/me/player/volume", params=params, expect_json=False)
         return {"ok": True, "volume_percent": vol}
 
     def set_shuffle(self, state: bool, *, device_id: Optional[str] = None) -> Dict[str, Any]:
         params: Dict[str, Any] = {"state": "true" if state else "false"}
         if device_id:
             params["device_id"] = str(device_id).strip()
-        self._request("PUT", "/me/player/shuffle", params=params)
+        self._request("PUT", "/me/player/shuffle", params=params, expect_json=False)
         return {"ok": True, "shuffle": bool(state)}
 
     def set_repeat(self, state: str, *, device_id: Optional[str] = None) -> Dict[str, Any]:
@@ -565,7 +672,7 @@ class SpotifyClient:
         params: Dict[str, Any] = {"state": st}
         if device_id:
             params["device_id"] = str(device_id).strip()
-        self._request("PUT", "/me/player/repeat", params=params)
+        self._request("PUT", "/me/player/repeat", params=params, expect_json=False)
         return {"ok": True, "repeat": st}
 
     def get_queue(self) -> Dict[str, Any]:
@@ -590,7 +697,7 @@ class SpotifyClient:
         params: Dict[str, Any] = {"uri": clean}
         if device_id:
             params["device_id"] = str(device_id).strip()
-        self._request("POST", "/me/player/queue", params=params)
+        self._request("POST", "/me/player/queue", params=params, expect_json=False)
         return {"ok": True, "uri": clean}
 
     def get_my_playlists(self, *, limit: int = 20, offset: int = 0) -> Dict[str, Any]:
@@ -690,3 +797,276 @@ class SpotifyClient:
                 self._playlist_cache.pop(oldest, None)
             self._playlist_cache[cache_key] = (now, dict(payload))
         return payload
+
+    def create_playlist(
+        self,
+        name: str,
+        *,
+        public: bool = False,
+        collaborative: bool = False,
+        description: str = "",
+    ) -> Dict[str, Any]:
+        clean_name = str(name or "").strip()
+        if not clean_name:
+            raise SpotifyApiError("플레이리스트 이름(name)이 비어 있습니다.", status=400)
+        if len(clean_name) > PLAYLIST_NAME_MAX_LEN:
+            raise SpotifyApiError(
+                f"플레이리스트 이름은 최대 {PLAYLIST_NAME_MAX_LEN}자까지 허용됩니다(현재 {len(clean_name)}자).",
+                status=400,
+            )
+        clean_desc = str(description or "").strip()
+        if len(clean_desc) > PLAYLIST_DESCRIPTION_MAX_LEN:
+            raise SpotifyApiError(
+                f"플레이리스트 설명은 최대 {PLAYLIST_DESCRIPTION_MAX_LEN}자까지 허용됩니다(현재 {len(clean_desc)}자).",
+                status=400,
+            )
+        is_public = bool(public)
+        is_collab = bool(collaborative)
+        if is_collab and is_public:
+            raise SpotifyApiError("collaborative=True인 플레이리스트는 public=False여야 합니다.", status=400)
+
+        required_scope = "playlist-modify-public" if is_public else "playlist-modify-private"
+        self._preflight_playlist_write_scope(required_scope=required_scope)
+
+        body: Dict[str, Any] = {
+            "name": clean_name,
+            "public": is_public,
+            "collaborative": is_collab,
+        }
+        if clean_desc:
+            body["description"] = clean_desc
+
+        data = self._request("POST", "/me/playlists", json_body=body, expect_json=True)
+        if not isinstance(data, dict) or not str(data.get("id") or "").strip():
+            raise SpotifyApiError("Spotify 플레이리스트 생성 응답에 id가 없습니다.", status=502)
+
+        pid = str(data.get("id") or "").strip()
+        actual_public = data.get("public")
+        out: Dict[str, Any] = {
+            "ok": True,
+            "id": pid,
+            "uri": str(data.get("uri") or f"spotify:playlist:{pid}"),
+            "name": str(data.get("name") or clean_name),
+            "public": actual_public,
+            "collaborative": bool(data.get("collaborative", is_collab)),
+            "description": str(data.get("description") or clean_desc),
+            "snapshot_id": str(data.get("snapshot_id") or ""),
+            "url": str((data.get("external_urls") or {}).get("spotify") or ""),
+        }
+        if actual_public is not None and bool(actual_public) != is_public:
+            out["warning"] = (
+                f"요청한 public={is_public}과 서버 응답 public={bool(actual_public)}이 다릅니다. "
+                "Spotify 앱에서 공개 상태를 확인하십시오."
+            )
+        return out
+
+    def update_playlist(
+        self,
+        playlist: str,
+        *,
+        name: Optional[str] = None,
+        public: Optional[bool] = None,
+        collaborative: Optional[bool] = None,
+        description: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        pid = validate_playlist_id(playlist)
+        body: Dict[str, Any] = {}
+        if name is not None:
+            clean_name = str(name).strip()
+            if not clean_name:
+                raise SpotifyApiError("플레이리스트 이름(name)은 비어 있을 수 없습니다.", status=400)
+            if len(clean_name) > PLAYLIST_NAME_MAX_LEN:
+                raise SpotifyApiError(
+                    f"플레이리스트 이름은 최대 {PLAYLIST_NAME_MAX_LEN}자까지 허용됩니다(현재 {len(clean_name)}자).",
+                    status=400,
+                )
+            body["name"] = clean_name
+        if description is not None:
+            clean_desc = str(description).strip()
+            if len(clean_desc) > PLAYLIST_DESCRIPTION_MAX_LEN:
+                raise SpotifyApiError(
+                    f"플레이리스트 설명은 최대 {PLAYLIST_DESCRIPTION_MAX_LEN}자까지 허용됩니다(현재 {len(clean_desc)}자).",
+                    status=400,
+                )
+            body["description"] = clean_desc
+        if public is not None:
+            body["public"] = bool(public)
+        if collaborative is not None:
+            body["collaborative"] = bool(collaborative)
+        if body.get("collaborative") is True and body.get("public") is True:
+            raise SpotifyApiError("collaborative=True인 플레이리스트는 public=False여야 합니다.", status=400)
+        if not body:
+            raise SpotifyApiError(
+                "변경할 항목(name, public, collaborative, description)을 하나 이상 지정하십시오.",
+                status=400,
+            )
+
+        required_scope: Optional[str] = None
+        if "public" in body:
+            required_scope = "playlist-modify-public" if body["public"] else "playlist-modify-private"
+        self._preflight_playlist_write_scope(required_scope=required_scope)
+
+        try:
+            self._request("PUT", f"/playlists/{pid}", json_body=body, expect_json=False)
+        finally:
+            self._invalidate_playlist_cache(pid)
+
+        out: Dict[str, Any] = {"ok": True, "playlist_id": pid, "updated_fields": sorted(body.keys())}
+        out.update(body)
+        return out
+
+    def add_playlist_items(
+        self,
+        playlist: str,
+        uris: List[str],
+        *,
+        position: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        pid = validate_playlist_id(playlist)
+        validated = _validate_playlist_item_uris(uris)
+        base_pos: Optional[int] = None
+        if position is not None:
+            base_pos = int(position)
+            if base_pos < 0:
+                raise SpotifyApiError("position은 0 이상의 정수여야 합니다.", status=400)
+
+        self._preflight_playlist_write_scope(required_scope=None)
+
+        chunks = [
+            validated[i : i + PLAYLIST_ITEMS_BATCH_MAX]
+            for i in range(0, len(validated), PLAYLIST_ITEMS_BATCH_MAX)
+        ]
+        completed_chunks = 0
+        applied_count = 0
+        last_snapshot_id = ""
+
+        try:
+            for idx, chunk in enumerate(chunks):
+                body: Dict[str, Any] = {"uris": chunk}
+                if base_pos is not None:
+                    body["position"] = base_pos + applied_count
+                try:
+                    data = self._request("POST", f"/playlists/{pid}/items", json_body=body, expect_json=True)
+                    if not isinstance(data, dict):
+                        raise SpotifyApiError("Spotify 플레이리스트 항목 추가 응답이 유효한 JSON 객체가 아닙니다.", status=502)
+                except SpotifyApiError as exc:
+                    if completed_chunks == 0:
+                        raise
+                    return {
+                        "ok": False,
+                        "partial": True,
+                        "playlist_id": pid,
+                        "total_requested": len(validated),
+                        "total_chunks": len(chunks),
+                        "completed_chunks": completed_chunks,
+                        "applied_count": applied_count,
+                        "failed_chunk_index": idx,
+                        "failed_from_index": applied_count,
+                        "remaining_count": len(validated) - applied_count,
+                        "last_snapshot_id": last_snapshot_id,
+                        "error_status": exc.status,
+                        "error_code": exc.reason or f"HTTP_{exc.status}",
+                        "error": str(exc),
+                        "note": (
+                            "앞선 청크는 이미 플레이리스트에 반영되었으므로 자동 롤백하지 않았습니다. "
+                            "중복 추가를 막으려면 failed_from_index 이후 항목만 재시도하십시오."
+                        ),
+                    }
+                snap = str(data.get("snapshot_id") or "").strip()
+                if snap:
+                    last_snapshot_id = snap
+                completed_chunks += 1
+                applied_count += len(chunk)
+        finally:
+            self._invalidate_playlist_cache(pid)
+
+        out: Dict[str, Any] = {
+            "ok": True,
+            "playlist_id": pid,
+            "added_count": applied_count,
+            "chunks": completed_chunks,
+            "snapshot_id": last_snapshot_id,
+        }
+        if base_pos is not None:
+            out["position"] = base_pos
+        if not last_snapshot_id:
+            out["warning"] = "Spotify 응답에 snapshot_id가 포함되지 않았습니다."
+        return out
+
+    def remove_playlist_items(
+        self,
+        playlist: str,
+        uris: List[str],
+        *,
+        snapshot_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        pid = validate_playlist_id(playlist)
+        validated = _validate_playlist_item_uris(uris)
+        unique_uris = list(dict.fromkeys(validated))
+        dedup_removed = len(validated) - len(unique_uris)
+
+        self._preflight_playlist_write_scope(required_scope=None)
+
+        chunks = [
+            unique_uris[i : i + PLAYLIST_ITEMS_BATCH_MAX]
+            for i in range(0, len(unique_uris), PLAYLIST_ITEMS_BATCH_MAX)
+        ]
+        current_snapshot = str(snapshot_id or "").strip() or None
+        completed_chunks = 0
+        applied_count = 0
+        last_snapshot_id = current_snapshot or ""
+
+        try:
+            for idx, chunk in enumerate(chunks):
+                body: Dict[str, Any] = {"items": [{"uri": u} for u in chunk]}
+                if current_snapshot:
+                    body["snapshot_id"] = current_snapshot
+                try:
+                    data = self._request("DELETE", f"/playlists/{pid}/items", json_body=body, expect_json=True)
+                    if not isinstance(data, dict):
+                        raise SpotifyApiError("Spotify 플레이리스트 항목 삭제 응답이 유효한 JSON 객체가 아닙니다.", status=502)
+                except SpotifyApiError as exc:
+                    if completed_chunks == 0:
+                        raise
+                    return {
+                        "ok": False,
+                        "partial": True,
+                        "playlist_id": pid,
+                        "total_requested_unique": len(unique_uris),
+                        "deduplicated_input_count": dedup_removed,
+                        "total_chunks": len(chunks),
+                        "completed_chunks": completed_chunks,
+                        "applied_count": applied_count,
+                        "failed_chunk_index": idx,
+                        "failed_from_index": applied_count,
+                        "remaining_count": len(unique_uris) - applied_count,
+                        "last_snapshot_id": last_snapshot_id,
+                        "error_status": exc.status,
+                        "error_code": exc.reason or f"HTTP_{exc.status}",
+                        "error": str(exc),
+                        "note": (
+                            "앞선 청크의 삭제는 이미 플레이리스트에 반영되었으므로 자동 롤백하지 않았습니다. "
+                            "남은 항목은 last_snapshot_id와 함께 failed_from_index 이후부터 재시도하십시오."
+                        ),
+                    }
+                snap = str(data.get("snapshot_id") or "").strip()
+                if snap:
+                    current_snapshot = snap
+                    last_snapshot_id = snap
+                completed_chunks += 1
+                applied_count += len(chunk)
+        finally:
+            self._invalidate_playlist_cache(pid)
+
+        out: Dict[str, Any] = {
+            "ok": True,
+            "playlist_id": pid,
+            "removed_uri_count": applied_count,
+            "deduplicated_input_count": dedup_removed,
+            "chunks": completed_chunks,
+            "snapshot_id": last_snapshot_id,
+            "note": "Spotify API 정책상 지정한 URI와 일치하는 플레이리스트 내 모든 중복 항목이 함께 삭제됩니다.",
+        }
+        if not last_snapshot_id:
+            out["warning"] = "Spotify 응답에 snapshot_id가 포함되지 않았습니다."
+        return out
