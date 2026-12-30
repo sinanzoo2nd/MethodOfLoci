@@ -9,6 +9,7 @@ data/persona_mood.json.lock
 data/council_state.json
 data/council_replays/
 data/council_artifacts/
+data/council_metrics.jsonl
 data/casual_sessions.json
 data/.agy_models_cache.json
 data/.studio_update_cache.json

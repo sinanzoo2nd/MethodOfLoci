@@ -686,7 +686,10 @@ async def run_agy_turn_async(
         out = dict(parsed)
         out["wall_ms"] = wall_ms
         if api_dur_ms > 0:
-            out["startup_overhead_ms"] = max(0, wall_ms - api_dur_ms)
+            if not cur_resume and api_dur_ms <= wall_ms:
+                out["startup_overhead_ms"] = max(0, wall_ms - api_dur_ms)
+            else:
+                out["startup_overhead_ms"] = None
         return out
 
     for attempt in range(retries + 1):

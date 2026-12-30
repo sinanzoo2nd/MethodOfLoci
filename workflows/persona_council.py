@@ -71,10 +71,12 @@ from loci.council import (  # noqa: E402
     ROUND3_SCHEMA,
     CouncilStateStore,
     _build_absent_member_result,
+    append_council_metrics_record,
     apply_casual_efforts,
     build_casual_standing_prompt,
     build_casual_turn_prompt,
     build_consensus_prompt,
+    build_council_metrics_record,
     build_round1_turn_prompt,
     build_round2_turn_prompt,
     build_round3_turn_prompt,
@@ -278,7 +280,7 @@ if is_casual and use_runner:
 elif is_casual:
     import time as _t
 
-    replay_logger = CouncilReplayLogger(data_dir / "council_replays", session_id=session_id) if save_state else None
+    replay_logger = CouncilReplayLogger(data_dir / "council_replays" / "casual", session_id=session_id) if save_state else None
     casual_session_store = CasualSessionStore(data_dir / "casual_sessions.json")
     prior_sess = casual_session_store.get_session(casual_conv_key) if reuse_session else {}
     turn_index = int(prior_sess.get("turn_index") or 0)
@@ -789,11 +791,36 @@ else:
                 log(f"[beta][SNAPSHOT WARNING] readonly 변경 탐지({len(wf_snap_report['violations'])}건): {viol_paths}")
             if replay_logger is not None:
                 replay_logger.record("workspace_snapshot", round_id=rounds, profile=council_profile, extra=wf_snap_report)
+        else:
+            wf_snap_report = None
 
         if save_state:
             st_fin = council_store.finish_session(status="completed", consensus=consensus_result)
             if replay_logger is not None:
                 replay_logger.record("session_finish", round_id=rounds, seq=st_fin.get("seq"), state="completed", profile=council_profile)
+            try:
+                wf_bm = {
+                    "snapshot_violations": len((wf_snap_report or {}).get("violations") or []),
+                    "context_offloaded": bool(is_beta and context_text and len(eff_context_wf) < len(context_text)),
+                }
+                append_council_metrics_record(
+                    data_dir / "council_metrics.jsonl",
+                    build_council_metrics_record(
+                        session_id=session_id,
+                        profile=council_profile,
+                        backend="workflow",
+                        status="completed",
+                        topic=topic,
+                        rounds_planned=rounds,
+                        rounds_data=rounds_data,
+                        participants=participants,
+                        chair_id=chair_id,
+                        beta_metrics=wf_bm,
+                        replay_file=str(replay_logger.log_path) if replay_logger else "",
+                    ),
+                )
+            except OSError:
+                pass
 
         report = format_council_report(
             topic=topic,
@@ -809,6 +836,25 @@ else:
             st_err = council_store.finish_session(status="error", error=str(exc))
             if replay_logger is not None:
                 replay_logger.record("session_finish", round_id=rounds, seq=st_err.get("seq"), state="error", error=str(exc))
+            try:
+                append_council_metrics_record(
+                    data_dir / "council_metrics.jsonl",
+                    build_council_metrics_record(
+                        session_id=session_id,
+                        profile=council_profile,
+                        backend="workflow",
+                        status="error",
+                        topic=topic,
+                        rounds_planned=rounds,
+                        rounds_data=rounds_data,
+                        participants=participants,
+                        chair_id=chair_id,
+                        replay_file=str(replay_logger.log_path) if replay_logger else "",
+                        error=str(exc),
+                    ),
+                )
+            except OSError:
+                pass
         raise
     finally:
         for pid in list(member_agents.keys()):

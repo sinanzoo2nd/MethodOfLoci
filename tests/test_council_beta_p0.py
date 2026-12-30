@@ -29,13 +29,19 @@ from loci.council import (
     COUNCIL_PROFILE_ALPHA,
     COUNCIL_PROFILE_BETA,
     CouncilExecutionCounters,
+    CouncilReplayLogger,
+    REPLAY_MAX_FILES,
     build_immutable_council_prefix,
     build_standing_prompt,
     capture_workspace_snapshot,
+    compute_resumed_turn_telemetry,
     diff_workspace_snapshots,
     extract_turn_telemetry,
+    load_council_metrics,
     resolve_council_participants,
+    run_agy_casual_async,
     run_agy_council_async,
+    summarize_council_metrics,
     truncate_context_with_offload,
 )
 from loci.registry import DEFAULT_COUNCIL_PROFILE, normalize_council_profile
@@ -514,6 +520,230 @@ class TestCouncilBetaP0(unittest.TestCase):
         self.assertEqual(res_cum["beta_metrics"]["total_api_duration_ms"], 60000)
         # Each member cache_read stays 500 -> delta 0 on R2/R3 -> total 1000
         self.assertEqual(res_cum["beta_metrics"]["total_cached_tokens"], 1000)
+
+    def test_resumed_telemetry_guards_session_elapsed_pollution_and_preserves_raw_audit(self) -> None:
+        # R1 normal: api_ms <= wall_ms
+        r1_raw = extract_turn_telemetry(
+            {"input_tokens": 18214, "output_tokens": 31, "cache_read_tokens": 13989, "thinking_tokens": 0},
+            wall_ms=14873,
+            api_duration_sec=10.625,
+            prefix_sha256="165e423f",
+        )
+        t1 = compute_resumed_turn_telemetry(r1_raw, None, is_resumed=False)
+        self.assertEqual(t1["api_duration_ms"], 10625)
+        self.assertFalse(t1["api_duration_polluted"])
+        self.assertEqual(t1["estimated_startup_ms"], 4248)
+        self.assertEqual(t1["raw_cached_tokens"], 13989)
+
+        # R2 agy --resume with peer wait gap baked into duration_seconds (delta 72776ms > wall 21836ms)
+        prev = {
+            "api_duration_ms": 30769,
+            "input_tokens": 45482,
+            "output_tokens": 4260,
+            "thinking_tokens": 0,
+            "cached_tokens": 26520,
+        }
+        r2_raw = extract_turn_telemetry(
+            {"input_tokens": 91640, "output_tokens": 6301, "cache_read_tokens": 26520, "thinking_tokens": 0},
+            wall_ms=21836,
+            api_duration_sec=103.545,
+            prefix_sha256="165e423f",
+        )
+        t2 = compute_resumed_turn_telemetry(r2_raw, prev, is_resumed=True)
+        self.assertIsNone(t2["api_duration_ms"])
+        self.assertTrue(t2["api_duration_polluted"])
+        self.assertEqual(t2["session_elapsed_ms"], 103545)
+        self.assertIsNone(t2["estimated_startup_ms"])
+        self.assertEqual(t2["input_tokens"], 46158)
+        self.assertEqual(t2["cached_tokens"], 0)
+        self.assertEqual(t2["raw_cached_tokens"], 26520)
+        self.assertEqual(t2["prev_cached_tokens"], 26520)
+
+        # R3 where cumulative cache_read_tokens grows larger than delta input_tokens (real agy 1.5.31 behavior)
+        r3_raw = extract_turn_telemetry(
+            {"input_tokens": 41900, "output_tokens": 93, "cache_read_tokens": 58577, "thinking_tokens": 0},
+            wall_ms=13326,
+            api_duration_sec=44.232,
+        )
+        t3 = compute_resumed_turn_telemetry(
+            r3_raw,
+            {"api_duration_ms": 28836, "input_tokens": 36803, "output_tokens": 62, "thinking_tokens": 0, "cached_tokens": 28369},
+            is_resumed=True,
+        )
+        self.assertIsNone(t3["api_duration_ms"])
+        self.assertTrue(t3["api_duration_polluted"])
+        self.assertEqual(t3["input_tokens"], 5097)
+        self.assertEqual(t3["cached_tokens"], 30208)
+        self.assertEqual(t3["raw_cached_tokens"], 58577)
+
+        # E2E: polluted R2/R3 session_elapsed must NOT inflate total_api_duration_ms above total_wall_ms
+        class _PollutedSessionElapsedRunner(_BetaTestRunner):
+            def __init__(self) -> None:
+                super().__init__()
+                self._seen: Dict[str, int] = {}
+
+            async def run_turn_async(self, prompt: str, schema_path: Path, **kwargs: Any) -> Dict[str, Any]:
+                kwargs.pop("locked_persona", None)
+                kwargs.pop("isolated_worker", None)
+                res = await super().run_turn_async(prompt, schema_path, **kwargs)
+                pid = str(kwargs.get("persona_label") or "")
+                n = self._seen.get(pid, 0) + 1
+                self._seen[pid] = n
+                res["usage"] = {
+                    "input_tokens": 20000 * n,
+                    "output_tokens": 1000 * n,
+                    "cache_read_tokens": 14000 * n,
+                    "thinking_tokens": 500 * n,
+                }
+                # R1: 30s api inside 35s wall; R2: 103s elapsed (73s delta > 22s wall); R3: 150s elapsed (47s delta > 18s wall)
+                res["duration_seconds"] = {1: 30.0, 2: 103.0, 3: 150.0}[n]
+                res["wall_ms"] = {1: 35000, 2: 22000, 3: 18000}[n]
+                return res
+
+        parts = resolve_council_participants(self.store, requested=["angela", "helena"])
+        mood_store = PersonaMoodStore(self.data_dir / "persona_mood.json", personas_dir=self.personas_dir)
+        cstore = CouncilStateStore(self.data_dir / "council_state.json")
+        res = asyncio.run(
+            run_agy_council_async(
+                topic="세션 경과시간 오염 차단 검증",
+                participants=parts,
+                chair_id="angela",
+                mood_store=mood_store,
+                council_store=cstore,
+                rounds=3,
+                include_consensus=False,
+                turn_runner=_PollutedSessionElapsedRunner(),
+                replays_dir=self.data_dir / "replays_polluted",
+                metrics_path=self.data_dir / "council_metrics_polluted.jsonl",
+                retry_backoff_sec=0.0,
+                profile=COUNCIL_PROFILE_BETA,
+                workspace_snapshot_guard=False,
+            )
+        )
+        bm = res["beta_metrics"]
+        self.assertEqual(bm["total_wall_ms"], (35000 + 22000 + 18000) * 2)
+        # Only R1 (2 valid turns * 30000ms = 60000ms) counted; 4 polluted R2/R3 turns excluded
+        self.assertEqual(bm["total_api_duration_ms"], 60000)
+        self.assertEqual(bm["valid_api_duration_turns"], 2)
+        self.assertEqual(bm["polluted_api_duration_turns"], 4)
+        self.assertLessEqual(bm["total_api_duration_ms"], bm["total_wall_ms"])
+        self.assertEqual(bm["total_cached_tokens"], 14000 * 3 * 2)
+        self.assertEqual(bm["total_thinking_tokens"], 500 * 3 * 2)
+        self.assertEqual(bm["shifts"], {"refine": 2})
+
+    def test_casual_replays_isolated_from_council_and_permanent_metrics_ledger(self) -> None:
+        parts = resolve_council_participants(self.store, requested=["angela", "helena"])
+        mood_store = PersonaMoodStore(self.data_dir / "persona_mood.json", personas_dir=self.personas_dir)
+        cstore = CouncilStateStore(self.data_dir / "council_state.json")
+
+        # 1. Run 2 formal council sessions (1 alpha, 1 beta) -> stored under data/council_replays/*.jsonl
+        res_a = asyncio.run(
+            run_agy_council_async(
+                topic="정식 알파 안건 api_key=sk-live-1234567890abcdef1234",
+                participants=parts,
+                chair_id="angela",
+                mood_store=mood_store,
+                council_store=cstore,
+                rounds=2,
+                include_consensus=False,
+                turn_runner=_BetaTestRunner(),
+                retry_backoff_sec=0.0,
+                profile=COUNCIL_PROFILE_ALPHA,
+                workspace_snapshot_guard=False,
+            )
+        )
+        res_b = asyncio.run(
+            run_agy_council_async(
+                topic="정식 베타 안건",
+                participants=parts,
+                chair_id="angela",
+                mood_store=mood_store,
+                council_store=cstore,
+                rounds=2,
+                include_consensus=False,
+                turn_runner=_BetaTestRunner(),
+                retry_backoff_sec=0.0,
+                profile=COUNCIL_PROFILE_BETA,
+                workspace_snapshot_guard=False,
+            )
+        )
+        council_replay_a = Path(res_a["replay_file"])
+        council_replay_b = Path(res_b["replay_file"])
+        self.assertEqual(council_replay_a.parent, self.data_dir / "council_replays")
+        self.assertEqual(council_replay_b.parent, self.data_dir / "council_replays")
+
+        # 2. Flood casual replays past REPLAY_MAX_FILES (25 files) -> must stay in council_replays/casual/
+        casual_dir = self.data_dir / "council_replays" / "casual"
+        for i in range(REPLAY_MAX_FILES + 5):
+            cl = CouncilReplayLogger(casual_dir, session_id=f"tea-{i}")
+            cl.record("session_start", round_id=1, extra={"mode": "casual", "turn": i})
+
+        class _CasualRunner(_BetaTestRunner):
+            async def run_turn_async(self, prompt: str, schema_path: Path, **kwargs: Any) -> Dict[str, Any]:
+                payload = {"speak": True, "speech": "홍차 한 잔 하시지요.", "mood": "gentle", "reply_to": "user", "escalate": False}
+                return {
+                    "conversation_id": "cid-casual",
+                    "structured_output": payload,
+                    "response": json.dumps(payload, ensure_ascii=False),
+                    "usage": {"input_tokens": 100, "output_tokens": 20},
+                    "duration_seconds": 0.3,
+                    "wall_ms": 400,
+                }
+
+        res_c = asyncio.run(
+            run_agy_casual_async(
+                topic="티타임 격리 검증",
+                participants=parts,
+                chair_id="angela",
+                mood_store=mood_store,
+                council_store=cstore,
+                rounds=1,
+                turn_runner=_CasualRunner(),
+                reuse_session=False,
+            )
+        )
+        casual_replay = Path(res_c["replay_file"])
+        self.assertEqual(casual_replay.parent, casual_dir)
+        self.assertLessEqual(len(list(casual_dir.glob("*.jsonl"))), REPLAY_MAX_FILES)
+
+        # Formal council replay files must remain untouched in parent directory
+        self.assertTrue(council_replay_a.is_file())
+        self.assertTrue(council_replay_b.is_file())
+
+        # 3. Permanent metrics ledger retains both alpha & beta summaries without leaking secrets or speeches
+        metrics_file = self.data_dir / "council_metrics.jsonl"
+        self.assertTrue(metrics_file.is_file())
+        raw_ledger = metrics_file.read_text(encoding="utf-8")
+        self.assertNotIn("sk-live-1234567890abcdef1234", raw_ledger)
+        self.assertNotIn("독립 발제입니다.", raw_ledger)
+        rows = load_council_metrics(metrics_file)
+        self.assertEqual(len(rows), 2)
+        summary = summarize_council_metrics(rows)
+        self.assertEqual(summary["total_sessions"], 2)
+        self.assertEqual(summary["by_profile"]["alpha"]["completed"], 1)
+        self.assertEqual(summary["by_profile"]["beta"]["completed"], 1)
+        self.assertEqual(summary["by_profile"]["beta"]["shifts"], {"refine": 2})
+        self.assertEqual(summary["by_profile"]["beta"]["open_blockers_count"], 1)
+
+        # 4. Snapshot guard allows both council_metrics.jsonl and council_replays/casual/*.jsonl
+        repo = self.root / "repo_metrics_allow"
+        repo.mkdir()
+        _git(repo, "init")
+        _git(repo, "config", "user.email", "test@example.com")
+        _git(repo, "config", "user.name", "Test")
+        (repo / "README.md").write_text("hi\n", encoding="utf-8")
+        _git(repo, "add", "README.md")
+        _git(repo, "commit", "-m", "init")
+        snap0 = capture_workspace_snapshot(repo)
+        (repo / "data" / "council_replays" / "casual").mkdir(parents=True)
+        (repo / "data" / "council_replays" / "casual" / "tea.jsonl").write_text("{}\n", encoding="utf-8")
+        (repo / "data" / "council_metrics.jsonl").write_text("{}\n", encoding="utf-8")
+        snap1 = capture_workspace_snapshot(repo)
+        diff = diff_workspace_snapshots(snap0, snap1)
+        self.assertTrue(diff["clean"])
+        allowed = {x["path"] for x in diff["ignored_allowed"]}
+        self.assertIn("data/council_metrics.jsonl", allowed)
+        self.assertIn("data/council_replays/casual/tea.jsonl", allowed)
 
 
 if __name__ == "__main__":

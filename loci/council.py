@@ -53,6 +53,8 @@ from .storage import DEFAULT_DB_PATH
 
 DEFAULT_COUNCIL_STATE_PATH = DEFAULT_DB_PATH.parent / "council_state.json"
 DEFAULT_COUNCIL_REPLAYS_DIR = DEFAULT_DB_PATH.parent / "council_replays"
+DEFAULT_CASUAL_REPLAYS_DIR = DEFAULT_COUNCIL_REPLAYS_DIR / "casual"
+DEFAULT_COUNCIL_METRICS_PATH = DEFAULT_DB_PATH.parent / "council_metrics.jsonl"
 DEFAULT_CASUAL_SESSIONS_PATH = DEFAULT_DB_PATH.parent / "casual_sessions.json"
 DEFAULT_MODEL_CATALOG_CACHE_DIR = DEFAULT_DB_PATH.parent / "model_catalog_cache"
 # Legacy single-file cache path kept as read fallback throughout v4.x (v5.0.0 sunset)
@@ -96,6 +98,7 @@ DEFAULT_COUNCIL_ARTIFACTS_DIR = DEFAULT_DB_PATH.parent / "council_artifacts"
 DEFAULT_WORKSPACE_ALLOW_PREFIXES: Tuple[str, ...] = (
     "data/council_replays/",
     "data/council_state.json",
+    "data/council_metrics.jsonl",
     "data/persona_mood.json",
     "data/casual_sessions.json",
     "data/council_artifacts/",
@@ -402,6 +405,311 @@ def extract_turn_telemetry(
     if prefix_sha256:
         out["prefix_sha256"] = str(prefix_sha256)
     return out
+
+
+def compute_resumed_turn_telemetry(
+    raw_tel: Mapping[str, Any],
+    prev_usage: Optional[Mapping[str, Any]] = None,
+    *,
+    is_resumed: bool = False,
+) -> Dict[str, Any]:
+    """Computes per-turn telemetry deltas while guarding against session-elapsed duration pollution.
+
+    In `agy --resume` sessions, `duration_seconds` reflects total elapsed wall-clock time since
+    session creation (including idle gaps waiting on slower peers in parallel rounds), so
+    `raw_api_ms - prev_api_ms` can exceed `wall_ms`. Whenever an API duration delta exceeds
+    the measured turn `wall_ms`, we preserve `session_elapsed_ms` for auditability and mark
+    `api_duration_ms = None` (`api_duration_polluted = True`) instead of inflating totals.
+    """
+    wall_ms = _safe_int(raw_tel.get("wall_ms"))
+    raw_api_ms = _safe_int(raw_tel.get("api_duration_ms"))
+    raw_in = _safe_int(raw_tel.get("input_tokens"))
+    raw_out = _safe_int(raw_tel.get("output_tokens"))
+    raw_think = _safe_int(raw_tel.get("thinking_tokens"))
+    raw_cache = _safe_int(raw_tel.get("cached_tokens"))
+    prefix_sha = str(raw_tel.get("prefix_sha256") or "")
+
+    if is_resumed and isinstance(prev_usage, Mapping):
+        prev_api = _safe_int(prev_usage.get("api_duration_ms"))
+        prev_in = _safe_int(prev_usage.get("input_tokens"))
+        prev_out = _safe_int(prev_usage.get("output_tokens"))
+        prev_think = _safe_int(prev_usage.get("thinking_tokens"))
+        prev_cache = _safe_int(prev_usage.get("cached_tokens"))
+
+        delta_api_ms = max(0, raw_api_ms - prev_api) if raw_api_ms >= prev_api else raw_api_ms
+        delta_in = max(0, raw_in - prev_in) if raw_in >= prev_in else raw_in
+        delta_out = max(0, raw_out - prev_out) if raw_out >= prev_out else raw_out
+        delta_think = max(0, raw_think - prev_think) if raw_think >= prev_think else raw_think
+        delta_cache = max(0, raw_cache - prev_cache) if raw_cache >= prev_cache else raw_cache
+
+        api_polluted = bool(wall_ms > 0 and delta_api_ms > wall_ms)
+        eff_api_ms: Optional[int] = None if api_polluted else delta_api_ms
+        eff_startup_ms: Optional[int] = (
+            max(0, wall_ms - delta_api_ms) if (not api_polluted and delta_api_ms > 0 and wall_ms > 0) else None
+        )
+        out: Dict[str, Any] = {
+            "wall_ms": wall_ms,
+            "api_duration_ms": eff_api_ms,
+            "api_duration_polluted": api_polluted,
+            "session_elapsed_ms": raw_api_ms if raw_api_ms > 0 else None,
+            "estimated_startup_ms": eff_startup_ms,
+            "input_tokens": delta_in,
+            "output_tokens": delta_out,
+            "thinking_tokens": delta_think,
+            "cached_tokens": delta_cache,
+            "raw_input_tokens": raw_in,
+            "raw_output_tokens": raw_out,
+            "raw_thinking_tokens": raw_think,
+            "raw_cached_tokens": raw_cache,
+            "prev_cached_tokens": prev_cache,
+            "cumulative": True,
+        }
+    else:
+        api_polluted = bool(wall_ms > 0 and raw_api_ms > wall_ms)
+        eff_api_ms = None if api_polluted else raw_api_ms
+        if api_polluted:
+            eff_startup_ms = None
+        elif raw_tel.get("estimated_startup_ms") is not None:
+            eff_startup_ms = _safe_int(raw_tel.get("estimated_startup_ms"))
+        elif raw_api_ms > 0 and wall_ms > 0:
+            eff_startup_ms = max(0, wall_ms - raw_api_ms)
+        else:
+            eff_startup_ms = None
+        out = {
+            "wall_ms": wall_ms,
+            "api_duration_ms": eff_api_ms,
+            "api_duration_polluted": api_polluted,
+            "session_elapsed_ms": raw_api_ms if raw_api_ms > 0 else None,
+            "estimated_startup_ms": eff_startup_ms,
+            "input_tokens": raw_in,
+            "output_tokens": raw_out,
+            "thinking_tokens": raw_think,
+            "cached_tokens": raw_cache,
+            "raw_input_tokens": raw_in,
+            "raw_output_tokens": raw_out,
+            "raw_thinking_tokens": raw_think,
+            "raw_cached_tokens": raw_cache,
+            "cumulative": False,
+        }
+
+    if prefix_sha:
+        out["prefix_sha256"] = prefix_sha
+    return out
+
+
+_COUNCIL_METRICS_LOCK = threading.Lock()
+
+
+def _collect_round_shift_counts(rounds_data: Sequence[Mapping[str, Any]]) -> Dict[str, int]:
+    counts: Dict[str, int] = {}
+    for rinfo in rounds_data:
+        for entry in rinfo.get("entries") or ():
+            res = entry.get("result") if isinstance(entry, Mapping) else None
+            if not isinstance(res, Mapping) or res.get("_absent"):
+                continue
+            shift = str(res.get("shift") or "").strip().lower()
+            if shift:
+                counts[shift] = counts.get(shift, 0) + 1
+    return counts
+
+
+def build_council_metrics_record(
+    *,
+    session_id: str,
+    profile: str,
+    backend: str,
+    status: str,
+    topic: str,
+    rounds_planned: int,
+    rounds_data: Sequence[Mapping[str, Any]],
+    participants: Sequence[Mapping[str, Any]],
+    chair_id: str = "",
+    beta_metrics: Optional[Mapping[str, Any]] = None,
+    telemetry_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+    replay_file: str = "",
+    error: str = "",
+) -> Dict[str, Any]:
+    """Builds a compact, privacy-safe 1-line permanent summary record for a council session."""
+    turns_ok = 0
+    turns_failed = 0
+    for rinfo in rounds_data:
+        for entry in rinfo.get("entries") or ():
+            res = entry.get("result") if isinstance(entry, Mapping) else None
+            if not isinstance(res, Mapping):
+                continue
+            if res.get("_absent"):
+                turns_failed += 1
+            else:
+                turns_ok += 1
+
+    shifts = _collect_round_shift_counts(rounds_data)
+    bm = beta_metrics if isinstance(beta_metrics, Mapping) else {}
+    trows = list(telemetry_rows or ())
+    total_wall_ms = int(bm.get("total_wall_ms") or sum(_safe_int(r.get("wall_ms")) for r in trows))
+    valid_api_rows = [r for r in trows if r.get("api_duration_ms") is not None and not r.get("api_duration_polluted")]
+    polluted_api_turns = int(
+        bm.get("polluted_api_duration_turns")
+        if bm.get("polluted_api_duration_turns") is not None
+        else sum(1 for r in trows if r.get("api_duration_polluted"))
+    )
+    valid_api_turns = int(
+        bm.get("valid_api_duration_turns")
+        if bm.get("valid_api_duration_turns") is not None
+        else len(valid_api_rows)
+    )
+    total_api_ms = int(
+        bm.get("total_api_duration_ms")
+        if bm.get("total_api_duration_ms") is not None
+        else sum(_safe_int(r.get("api_duration_ms")) for r in valid_api_rows)
+    )
+    total_in = int(bm.get("total_input_tokens") or sum(_safe_int(r.get("input_tokens")) for r in trows))
+    total_out = int(bm.get("total_output_tokens") or sum(_safe_int(r.get("output_tokens")) for r in trows))
+    total_think = int(bm.get("total_thinking_tokens") or sum(_safe_int(r.get("thinking_tokens")) for r in trows))
+    total_cache = int(bm.get("total_cached_tokens") or sum(_safe_int(r.get("cached_tokens")) for r in trows))
+
+    rec: Dict[str, Any] = {
+        "schema_version": 1,
+        "ts": round(time.time(), 3),
+        "session_id": str(session_id or ""),
+        "profile": normalize_council_profile(profile, strict=False),
+        "backend": str(backend or ""),
+        "status": str(status or ""),
+        "topic": mask_sensitive_text(topic)[:160],
+        "chair_id": str(chair_id or ""),
+        "rounds_planned": int(rounds_planned),
+        "rounds_completed": len(rounds_data),
+        "participant_count": len(participants),
+        "participants": [
+            {
+                "id": str(p.get("id") or ""),
+                "model": str(p.get("model") or ""),
+                "effort": str(p.get("effort") or DEFAULT_COUNCIL_EFFORT),
+            }
+            for p in participants
+        ],
+        "turns_ok": turns_ok,
+        "turns_failed": turns_failed,
+        "shifts": shifts,
+        "turns_recorded": int(bm.get("turns_recorded") or len(trows)),
+        "total_wall_ms": total_wall_ms,
+        "total_api_duration_ms": total_api_ms,
+        "valid_api_duration_turns": valid_api_turns,
+        "polluted_api_duration_turns": polluted_api_turns,
+        "total_input_tokens": total_in,
+        "total_output_tokens": total_out,
+        "total_thinking_tokens": total_think,
+        "total_cached_tokens": total_cache,
+        "circuit_breaks": int(bm.get("circuit_breaks") or 0),
+        "context_offloaded": bool(bm.get("context_offloaded")),
+        "open_blockers_count": int(bm.get("open_blockers_count") or 0),
+        "minority_dissent_count": int(bm.get("minority_dissent_count") or 0),
+        "snapshot_violations": int(bm.get("snapshot_violations") or 0),
+        "replay_file": Path(replay_file).name if replay_file else "",
+    }
+    if error:
+        rec["error"] = mask_sensitive_text(error)[:240]
+    return rec
+
+
+def append_council_metrics_record(
+    metrics_path: Path | str,
+    record: Mapping[str, Any],
+) -> Path:
+    """Appends one permanent summary JSONL line for a council session (never pruned by casual turns)."""
+    path = Path(metrics_path)
+    line = json.dumps(_mask_recursive(dict(record), max_str=300), ensure_ascii=False) + "\n"
+    with _COUNCIL_METRICS_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+    return path
+
+
+def load_council_metrics(
+    metrics_path: Path | str = DEFAULT_COUNCIL_METRICS_PATH,
+) -> List[Dict[str, Any]]:
+    """Loads persisted council metrics summary lines, skipping blank or corrupted lines."""
+    path = Path(metrics_path)
+    if not path.is_file():
+        return []
+    rows: List[Dict[str, Any]] = []
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            if isinstance(obj, dict):
+                rows.append(obj)
+        except Exception:
+            continue
+    return rows
+
+
+def summarize_council_metrics(records: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Aggregates permanent council metrics records grouped by profile (`alpha` / `beta`)."""
+    by_profile: Dict[str, Dict[str, Any]] = {}
+    for rec in records:
+        prof = normalize_council_profile(rec.get("profile"), strict=False)
+        bucket = by_profile.setdefault(
+            prof,
+            {
+                "sessions": 0,
+                "completed": 0,
+                "errors": 0,
+                "turns_ok": 0,
+                "turns_failed": 0,
+                "turns_recorded": 0,
+                "total_wall_ms": 0,
+                "total_api_duration_ms": 0,
+                "valid_api_duration_turns": 0,
+                "polluted_api_duration_turns": 0,
+                "total_input_tokens": 0,
+                "total_output_tokens": 0,
+                "total_thinking_tokens": 0,
+                "total_cached_tokens": 0,
+                "circuit_breaks": 0,
+                "open_blockers_count": 0,
+                "minority_dissent_count": 0,
+                "snapshot_violations": 0,
+                "shifts": {},
+            },
+        )
+        bucket["sessions"] += 1
+        if str(rec.get("status") or "") == "completed":
+            bucket["completed"] += 1
+        else:
+            bucket["errors"] += 1
+        for key in (
+            "turns_ok",
+            "turns_failed",
+            "turns_recorded",
+            "total_wall_ms",
+            "total_api_duration_ms",
+            "valid_api_duration_turns",
+            "polluted_api_duration_turns",
+            "total_input_tokens",
+            "total_output_tokens",
+            "total_thinking_tokens",
+            "total_cached_tokens",
+            "circuit_breaks",
+            "open_blockers_count",
+            "minority_dissent_count",
+            "snapshot_violations",
+        ):
+            bucket[key] += _safe_int(rec.get(key))
+        raw_shifts = rec.get("shifts")
+        if isinstance(raw_shifts, Mapping):
+            for sk, sv in raw_shifts.items():
+                bucket["shifts"][str(sk)] = bucket["shifts"].get(str(sk), 0) + _safe_int(sv)
+    return {
+        "total_sessions": len(records),
+        "by_profile": by_profile,
+    }
 
 
 def _normalize_rel_posix(path_text: str) -> str:
@@ -2364,6 +2672,7 @@ async def run_agy_council_async(
     turn_timeout: int = DEFAULT_AGY_TURN_TIMEOUT_SEC,
     retry_backoff_sec: float = DEFAULT_RETRY_BACKOFF_SEC,
     replays_dir: Optional[Path | str] = None,
+    metrics_path: Optional[Path | str] = None,
     cwd: Optional[Path | str] = None,
     agy_bin: Optional[str] = None,
     preferred_runner: Optional[str] = None,
@@ -2394,6 +2703,15 @@ async def run_agy_council_async(
     )
     replay_logger = CouncilReplayLogger(replay_base, session_id=resolved_sid, profile=norm_profile) if save_state else None
     replay_file_str = str(replay_logger.log_path) if replay_logger is not None else ""
+    eff_metrics_path = (
+        Path(metrics_path)
+        if metrics_path is not None
+        else (
+            council_store.state_path.parent / "council_metrics.jsonl"
+            if council_store is not None
+            else replay_base.parent / "council_metrics.jsonl"
+        )
+    )
 
     eff_artifacts_dir = (
         Path(artifacts_dir)
@@ -2608,46 +2926,11 @@ async def run_agy_council_async(
                         startup_overhead_ms=out.get("startup_overhead_ms"),
                         prefix_sha256=prefix_sha,
                     )
-                    if use_resume and pid in member_prev_usage:
-                        prev_u = member_prev_usage[pid]
-                        delta_api_ms = (
-                            max(0, raw_tel["api_duration_ms"] - prev_u["api_duration_ms"])
-                            if raw_tel["api_duration_ms"] >= prev_u["api_duration_ms"]
-                            else raw_tel["api_duration_ms"]
-                        )
-                        delta_in = (
-                            max(0, raw_tel["input_tokens"] - prev_u["input_tokens"])
-                            if raw_tel["input_tokens"] >= prev_u["input_tokens"]
-                            else raw_tel["input_tokens"]
-                        )
-                        delta_out = (
-                            max(0, raw_tel["output_tokens"] - prev_u["output_tokens"])
-                            if raw_tel["output_tokens"] >= prev_u["output_tokens"]
-                            else raw_tel["output_tokens"]
-                        )
-                        delta_think = (
-                            max(0, raw_tel["thinking_tokens"] - prev_u["thinking_tokens"])
-                            if raw_tel["thinking_tokens"] >= prev_u["thinking_tokens"]
-                            else raw_tel["thinking_tokens"]
-                        )
-                        delta_cache = (
-                            max(0, raw_tel["cached_tokens"] - prev_u["cached_tokens"])
-                            if raw_tel["cached_tokens"] >= prev_u["cached_tokens"]
-                            else raw_tel["cached_tokens"]
-                        )
-                        turn_tel = {
-                            "wall_ms": raw_tel["wall_ms"],
-                            "api_duration_ms": delta_api_ms,
-                            "estimated_startup_ms": max(0, raw_tel["wall_ms"] - delta_api_ms) if delta_api_ms > 0 else None,
-                            "input_tokens": delta_in,
-                            "output_tokens": delta_out,
-                            "thinking_tokens": delta_think,
-                            "cached_tokens": delta_cache,
-                            "cumulative": True,
-                            "prefix_sha256": prefix_sha,
-                        }
-                    else:
-                        turn_tel = raw_tel
+                    turn_tel = compute_resumed_turn_telemetry(
+                        raw_tel,
+                        member_prev_usage.get(pid),
+                        is_resumed=bool(use_resume),
+                    )
                     member_prev_usage[pid] = {
                         "api_duration_ms": raw_tel["api_duration_ms"],
                         "input_tokens": raw_tel["input_tokens"],
@@ -2969,14 +3252,22 @@ async def run_agy_council_async(
 
             beta_metrics: Optional[Dict[str, Any]] = None
             if is_beta:
+                valid_api_rows = [
+                    r for r in telemetry_rows if r.get("api_duration_ms") is not None and not r.get("api_duration_polluted")
+                ]
+                polluted_api_count = sum(1 for r in telemetry_rows if r.get("api_duration_polluted"))
                 beta_metrics = {
                     "profile": norm_profile,
                     "turns_recorded": len(telemetry_rows),
                     "total_wall_ms": sum(int(r.get("wall_ms") or 0) for r in telemetry_rows),
-                    "total_api_duration_ms": sum(int(r.get("api_duration_ms") or 0) for r in telemetry_rows),
+                    "total_api_duration_ms": sum(int(r.get("api_duration_ms") or 0) for r in valid_api_rows),
+                    "valid_api_duration_turns": len(valid_api_rows),
+                    "polluted_api_duration_turns": polluted_api_count,
                     "total_cached_tokens": sum(int(r.get("cached_tokens") or 0) for r in telemetry_rows),
                     "total_input_tokens": sum(int(r.get("input_tokens") or 0) for r in telemetry_rows),
                     "total_output_tokens": sum(int(r.get("output_tokens") or 0) for r in telemetry_rows),
+                    "total_thinking_tokens": sum(int(r.get("thinking_tokens") or 0) for r in telemetry_rows),
+                    "shifts": _collect_round_shift_counts(rounds_data),
                     "circuit_breaks": circuit_breaks,
                     "context_offloaded": bool(offloaded_context_path),
                     "context_offload_path": offloaded_context_path,
@@ -2998,6 +3289,27 @@ async def run_agy_council_async(
                         profile=norm_profile,
                         extra=beta_metrics,
                     )
+            if save_state:
+                try:
+                    append_council_metrics_record(
+                        eff_metrics_path,
+                        build_council_metrics_record(
+                            session_id=resolved_sid,
+                            profile=norm_profile,
+                            backend=backend_label,
+                            status="completed",
+                            topic=topic,
+                            rounds_planned=rounds,
+                            rounds_data=rounds_data,
+                            participants=participants,
+                            chair_id=chair_id,
+                            beta_metrics=beta_metrics,
+                            telemetry_rows=telemetry_rows,
+                            replay_file=replay_file_str,
+                        ),
+                    )
+                except OSError:
+                    pass
 
             report = format_council_report(
                 topic=topic,
@@ -3017,6 +3329,7 @@ async def run_agy_council_async(
                 "rounds": rounds_data,
                 "consensus": consensus_result,
                 "replay_file": replay_file_str,
+                "metrics_file": str(eff_metrics_path) if save_state else "",
                 "report": report,
             }
             if is_beta:
@@ -3035,6 +3348,27 @@ async def run_agy_council_async(
                         error=str(exc),
                         profile=norm_profile,
                     )
+            if save_state:
+                try:
+                    append_council_metrics_record(
+                        eff_metrics_path,
+                        build_council_metrics_record(
+                            session_id=resolved_sid,
+                            profile=norm_profile,
+                            backend=backend_label,
+                            status="error",
+                            topic=topic,
+                            rounds_planned=rounds,
+                            rounds_data=rounds_data,
+                            participants=participants,
+                            chair_id=chair_id,
+                            telemetry_rows=telemetry_rows,
+                            replay_file=replay_file_str,
+                            error=str(exc),
+                        ),
+                    )
+                except OSError:
+                    pass
             raise
 
 
@@ -3061,6 +3395,7 @@ async def run_agy_casual_async(
     memory_personas_dir: Optional[Path | str] = None,
     memory_max_chars: int = DEFAULT_CASUAL_MEMORY_MAX_CHARS,
     replays_dir: Optional[Path | str] = None,
+    metrics_path: Optional[Path | str] = None,
     cwd: Optional[Path | str] = None,
     agy_bin: Optional[str] = None,
     preferred_runner: Optional[str] = None,
@@ -3104,7 +3439,11 @@ async def run_agy_casual_async(
     replay_base = (
         Path(replays_dir)
         if replays_dir is not None
-        else (council_store.state_path.parent / "council_replays" if council_store is not None else DEFAULT_COUNCIL_REPLAYS_DIR)
+        else (
+            council_store.state_path.parent / "council_replays" / "casual"
+            if council_store is not None
+            else DEFAULT_CASUAL_REPLAYS_DIR
+        )
     )
     replay_logger = CouncilReplayLogger(replay_base, session_id=resolved_sid) if save_state else None
     replay_file_str = str(replay_logger.log_path) if replay_logger is not None else ""
